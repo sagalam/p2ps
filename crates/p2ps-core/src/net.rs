@@ -1,0 +1,208 @@
+//! iroh 엔드포인트, 티켓, 현재 연결 경로 판별.
+
+use std::net::IpAddr;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+use iroh::endpoint::{Connection, ConnectionError, VarInt, presets};
+use iroh::{Endpoint, EndpointAddr, RelayMode, SecretKey, TransportAddr, Watcher};
+use iroh_tickets::{Ticket, endpoint::EndpointTicket};
+use tokio::sync::mpsc;
+
+use crate::ALPN;
+use crate::relays::RelayChoice;
+
+/// 정상 종료.
+pub const CLOSE_OK: VarInt = VarInt::from_u32(0);
+/// SP가 첫 연결 승인을 거절함 (D20).
+pub const CLOSE_REJECTED: VarInt = VarInt::from_u32(2);
+/// 오류로 종료.
+pub const CLOSE_ERROR: VarInt = VarInt::from_u32(3);
+
+/// 네트워크 동작 방식.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NetMode {
+    /// 기본: n0 프리셋(공용 릴레이 + 주소 조회). 직통이 되면 직통으로 옮겨 간다.
+    Normal,
+    /// 이 기기의 IP 전송을 꺼서 **중계 서버 경유만** 쓴다 (시연·T4 보조용).
+    ForceRelay,
+    /// 릴레이·주소 조회 없이 같은 네트워크 직통만 쓴다 (인터넷 없는 LAN·개발 테스트용).
+    LocalOnly,
+}
+
+/// 엔드포인트를 만든다. `listen`이면 P2PS ALPN으로 들어오는 연결을 받는다 (SP).
+///
+/// mDNS(LAN 기기 발견)는 켜지 않는다 (D34).
+pub async fn bind(secret: SecretKey, mode: NetMode, relays: &RelayChoice, listen: bool) -> Result<Endpoint> {
+    let mut b = match mode {
+        NetMode::LocalOnly => Endpoint::builder(presets::Minimal).relay_mode(RelayMode::Disabled),
+        NetMode::Normal | NetMode::ForceRelay => {
+            let mut b = Endpoint::builder(presets::N0);
+            if let RelayChoice::Remote { urls } = relays {
+                b = b.relay_mode(RelayMode::custom(urls.clone()));
+            }
+            b
+        }
+    };
+    if mode == NetMode::ForceRelay {
+        b = b.clear_ip_transports();
+    }
+    b = b.secret_key(secret);
+    if listen {
+        b = b.alpns(vec![ALPN.to_vec()]);
+    }
+    b.bind().await.context("iroh 엔드포인트를 열지 못했어요")
+}
+
+/// 티켓을 만들기 전에 주소가 모일 때까지 잠깐 기다린다.
+pub async fn wait_ready(ep: &Endpoint, mode: NetMode) {
+    if mode != NetMode::LocalOnly {
+        // 홈 릴레이 연결 (중계 경로와 홀 펀칭 조율에 필요)
+        let _ = tokio::time::timeout(Duration::from_secs(8), ep.online()).await;
+    }
+    if mode != NetMode::ForceRelay {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while ep.addr().ip_addrs().next().is_none() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+}
+
+/// 이 엔드포인트의 티켓 (D51: `iroh-tickets`의 엔드포인트 티켓 그대로).
+pub fn make_ticket(ep: &Endpoint) -> String {
+    EndpointTicket::new(ep.addr()).encode_string()
+}
+
+/// 티켓 문자열을 해석한다. 앞뒤 공백·따옴표는 무시한다.
+pub fn parse_ticket(s: &str) -> Result<EndpointAddr> {
+    let s = s.trim().trim_matches(|c| c == '"' || c == '\'' || c == '`');
+    let t = EndpointTicket::decode_string(s).context("티켓 형식이 틀려요. 보내는 PC에 나온 문자열을 통째로 복사했는지 확인해 주세요")?;
+    Ok(t.endpoint_addr().clone())
+}
+
+/// 연결 경로 종류 (§2.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PathKind {
+    /// 같은 LAN에서 TS 없이.
+    Lan,
+    /// 같은 LAN이 아닌 환경에서 TS 없이 (공인 주소 직접 / 홀 펀칭).
+    Direct,
+    /// TS를 거쳐서.
+    Relay,
+    Other,
+}
+
+impl PathKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            PathKind::Lan => "LAN 직통 연결",
+            PathKind::Direct => "기기 간 직통",
+            PathKind::Relay => "중계 서버 경유",
+            PathKind::Other => "기타 경로",
+        }
+    }
+}
+
+fn is_lan_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v) => v.is_private() || v.is_loopback() || v.is_link_local(),
+        IpAddr::V6(v) => {
+            if let Some(v4) = v.to_ipv4_mapped() {
+                return is_lan_ip(IpAddr::V4(v4));
+            }
+            let s0 = v.segments()[0];
+            v.is_loopback() || (s0 & 0xfe00) == 0xfc00 || (s0 & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+/// 주소 하나를 경로 종류로 분류한다.
+pub fn classify(addr: &TransportAddr) -> (PathKind, String) {
+    match addr {
+        TransportAddr::Relay(url) => (PathKind::Relay, url.to_string()),
+        TransportAddr::Ip(sa) => {
+            let kind = if is_lan_ip(sa.ip()) { PathKind::Lan } else { PathKind::Direct };
+            (kind, sa.to_string())
+        }
+        other => (PathKind::Other, format!("{other:?}")),
+    }
+}
+
+/// 지금 데이터가 오가는(선택된) 경로.
+pub fn selected_path(conn: &Connection) -> Option<(PathKind, String)> {
+    let paths = conn.paths();
+    let p = paths.iter().find(|p| p.is_selected())?;
+    Some(classify(p.remote_addr()))
+}
+
+/// 경로가 바뀔 때마다 알려 준다. `elapsed`는 연결 시작부터의 시간.
+#[derive(Debug, Clone)]
+pub struct PathChange {
+    pub elapsed: Duration,
+    pub kind: PathKind,
+    pub addr: String,
+}
+
+/// 연결의 선택 경로를 200ms마다 확인해, 바뀌면 `tx`로 보낸다. 연결이 닫히면 끝난다.
+pub fn spawn_path_monitor(conn: Connection, start: Instant, tx: mpsc::UnboundedSender<PathChange>) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut last: Option<(PathKind, String)> = None;
+        loop {
+            if conn.close_reason().is_some() {
+                break;
+            }
+            let cur = selected_path(&conn);
+            if cur.is_some() && cur != last {
+                let (kind, addr) = cur.clone().expect("checked");
+                if tx.send(PathChange { elapsed: start.elapsed(), kind, addr }).is_err() {
+                    break;
+                }
+                last = cur;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    })
+}
+
+/// iroh 진단 리포트(NAT 종류, UDP 가능 여부, 릴레이 지연 등)를 글자로. 최대 `wait`만큼 기다린다.
+pub async fn net_report_text(ep: &Endpoint, wait: Duration) -> Option<String> {
+    let mut w = ep.net_report();
+    let deadline = Instant::now() + wait;
+    loop {
+        if let Some(r) = w.get() {
+            return Some(format!("{r:#?}"));
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// 연결 종료 이유를 사람이 읽을 문장으로.
+pub fn explain_close(err: &ConnectionError) -> String {
+    match err {
+        ConnectionError::ApplicationClosed(c) if c.error_code == CLOSE_REJECTED => "보내는 PC가 연결을 거절했어요".into(),
+        ConnectionError::ApplicationClosed(c) => {
+            format!("상대가 연결을 닫았어요 (코드 {}, {})", c.error_code, String::from_utf8_lossy(&c.reason))
+        }
+        ConnectionError::TimedOut => "응답이 없어 연결이 끊겼어요 (시간 초과)".into(),
+        other => format!("연결이 끊겼어요: {other}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lan_classification() {
+        for ip in ["192.168.0.10", "10.1.2.3", "172.16.5.5", "127.0.0.1", "169.254.1.1", "::1", "fe80::1", "fd00::5"] {
+            assert!(is_lan_ip(ip.parse().unwrap()), "{ip}");
+        }
+        for ip in ["8.8.8.8", "100.64.1.1", "2001:db8::1", "1.1.1.1"] {
+            assert!(!is_lan_ip(ip.parse().unwrap()), "{ip}");
+        }
+        assert!(is_lan_ip("::ffff:192.168.1.1".parse().unwrap()));
+    }
+}

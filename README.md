@@ -1,0 +1,58 @@
+# P2PS
+
+PC끼리 파일을 **서버에 맡기지 않고 바로** 주고받는 도구예요. 고등학교 동아리 프로젝트예요.
+
+- 가까우면 최고속(같은 네트워크 직통), 멀어도 연결(홀 펀칭, 안 되면 중계 서버).
+- 모든 경로가 종단 간 암호화돼요. 중계 서버도 내용을 볼 수 없어요.
+- 연결 엔진은 [iroh](https://github.com/n0-computer/iroh)(QUIC)를 써요.
+
+> ⚠️ **지금은 부스 시연용 테스트 빌드(CLI)예요.** 코드 서명이 없고, 이후 버전과 호환되지 않아요.
+
+## 사용법 (Windows)
+
+GitHub Actions의 `windows-build` 실행 결과(Artifacts)에서 `p2ps.exe`를 받을 수 있어요(7일 보관).
+
+```powershell
+# 보내는 PC
+.\p2ps.exe send 보낼파일.zip
+# → 출력된 "p2ps receive <티켓>"을 받는 PC로 전달
+
+# 받는 PC
+.\p2ps.exe receive <티켓>
+```
+
+1. 받는 PC가 연결하면 양쪽 화면에 **확인 코드 6자리**가 떠요. 같을 때만 보내는 PC에서 `y`를 눌러 허용해요.
+2. 전송 중에 현재 경로(**LAN 직통 연결 / 기기 간 직통 / 중계 서버 경유**)와 속도가 표시돼요.
+3. 청크마다 BLAKE3 해시를 확인하고, 끝나면 파일 전체(루트 해시)를 비교해요.
+
+자세한 내용은 [`dist-assets/USAGE-ko.txt`](dist-assets/USAGE-ko.txt).
+
+## 구성
+
+| 경로 | 내용 |
+|---|---|
+| `crates/p2ps-core` | iroh 연결, 전송 프로토콜(`p2ps/xfer/0`, CBOR), 청크·BLAKE3, 확인 코드, 파일명 안전 규칙, 기기 키 |
+| `crates/p2ps-cli` | 터미널 도구 `p2ps.exe` |
+| `docs/` | GitHub Pages (`sagalam.github.io/p2ps`). 앱이 읽는 `relays.json` |
+
+## 보안 메모
+
+- 첫 연결 승인 + 확인 코드로 티켓이 엉뚱한 사람에게 가도 막아요.
+- 받은 파일 이름은 정리해요(경로 탈출 차단, 제어 문자·방향 제어 문자 제거, Windows 예약 이름 처리). Windows에서는 받은 파일에 Mark-of-the-Web을 붙여요.
+- 기기 키는 `%LOCALAPPDATA%\P2PS\device.key`에 Windows DPAPI로 암호화해 저장해요.
+- 받는 PC·보내는 PC가 이미 감염된 경우, 일부러 악성 파일을 보내는 경우는 막지 못해요.
+
+## 라이선스
+
+Licensed under either of
+
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE) or <http://www.apache.org/licenses/LICENSE-2.0>)
+- MIT license ([LICENSE-MIT](LICENSE-MIT) or <http://opensource.org/licenses/MIT>)
+
+at your option.
+
+### Contribution
+
+Unless you explicitly state otherwise, any contribution intentionally submitted
+for inclusion in the work by you, as defined in the Apache-2.0 license, shall be
+dual licensed as above, without any additional terms or conditions.

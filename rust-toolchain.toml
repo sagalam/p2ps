@@ -1,0 +1,5 @@
+[toolchain]
+# 모두(나, 친구, CI)가 같은 버전으로 빌드하도록 고정한다.
+# iroh 1.6.0은 Rust 1.91, Tauri 2.13은 1.92 이상이 필요하다.
+channel = "1.97.0"
+profile = "minimal"

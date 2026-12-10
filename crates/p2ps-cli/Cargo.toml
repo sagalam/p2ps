@@ -1,0 +1,22 @@
+[package]
+name = "p2ps-cli"
+description = "P2PS 터미널 송수신 도구 (1단계 테스트·부스 시연용)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "p2ps"
+path = "src/main.rs"
+
+[dependencies]
+p2ps-core = { path = "../p2ps-core" }
+iroh.workspace = true
+tokio.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+tracing-subscriber.workspace = true
+chrono = { version = "0.4", default-features = false, features = ["clock"] }

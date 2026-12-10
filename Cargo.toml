@@ -1,0 +1,32 @@
+[workspace]
+resolver = "3"
+members = ["crates/p2ps-core", "crates/p2ps-cli"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/sagalam/p2ps"
+publish = false
+
+[workspace.dependencies]
+iroh = { version = "=1.6.0", features = ["unstable-net-report"] }
+iroh-tickets = "=1.0.0"
+blake3 = "1.8"
+ciborium = "0.2.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+clap = { version = "4", features = ["derive"] }
+n0-future = "0.3"
+unicode-normalization = "0.1"
+reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+strip = "symbols"

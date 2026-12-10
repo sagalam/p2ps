@@ -1,0 +1,7 @@
+# Windows(MSVC) 빌드에 C 런타임을 정적으로 넣는다.
+# VC++ 재배포 패키지가 없는 학교·친구 PC에서도 p2ps.exe 하나로 실행되게 하기 위함.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.aarch64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

@@ -1,0 +1,32 @@
+//! P2PS 핵심 라이브러리.
+//!
+//! - [`net`]: iroh 엔드포인트 만들기, 티켓, 현재 연결 경로(LAN 직통 / 기기 간 직통 / 중계) 판별
+//! - [`proto`]: 프레이밍(`u32 길이 | u8 종류 | 페이로드`)과 CBOR 메시지 (D3, D50)
+//! - [`chunk`]: 청크 크기 공식(D14)과 루트 해시 방식 A(D50)
+//! - [`confirm`]: PC↔PC 확인 코드 6자리(D20, D50)
+//! - [`transfer`]: 보내기·받기 흐름
+//! - [`sanitize`]: 받은 파일 안전 규칙(D17)
+//! - [`device_key`]: 기기 키 저장(D45)
+//! - [`relays`]: TS 원격 설정 파일(D47)
+//!
+//! UI(CLI, 나중에 Tauri)와 무관하게 동작하도록 만든다.
+
+pub mod chunk;
+pub mod confirm;
+pub mod device_key;
+pub mod net;
+pub mod proto;
+pub mod relays;
+pub mod sanitize;
+pub mod transfer;
+
+/// 전송 프로토콜의 ALPN. major 버전이 들어간다. (§9.3)
+///
+/// 부스·베타 빌드는 이후 빌드와의 호환을 보장하지 않는다 (D48).
+pub const ALPN: &[u8] = b"p2ps/xfer/0";
+
+/// HELLO에 넣는 minor 버전.
+pub const PROTOCOL_MINOR: u32 = 0;
+
+/// 이 빌드의 버전 (Cargo.toml).
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");

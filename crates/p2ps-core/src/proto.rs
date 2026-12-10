@@ -1,0 +1,319 @@
+//! 프레이밍과 메시지 (D3, D8, D50, §9.3·§9.4).
+//!
+//! 프레임: `u32 length(BE) | u8 type | payload` — length는 type + payload 바이트 수.
+//! 메시지 페이로드는 CBOR. 모르는 필드는 무시한다(serde 기본 동작).
+//! CHUNK 페이로드만 예외: `u16 header_len(BE) | CBOR 헤더 | 원본 데이터`.
+
+use std::collections::BTreeMap;
+
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+/// 프레임 최대 크기. 청크 16 MiB + 헤더 여유.
+pub const MAX_FRAME: u32 = 17 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum FrameType {
+    Hello = 1,
+    Offer = 2,
+    Accept = 3,
+    Chunk = 4,
+    Nack = 5,
+    Progress = 6,
+    Cancel = 7,
+    Error = 8,
+    Done = 9,
+    Verified = 10,
+}
+
+impl FrameType {
+    pub fn from_u8(v: u8) -> Result<Self> {
+        Ok(match v {
+            1 => Self::Hello,
+            2 => Self::Offer,
+            3 => Self::Accept,
+            4 => Self::Chunk,
+            5 => Self::Nack,
+            6 => Self::Progress,
+            7 => Self::Cancel,
+            8 => Self::Error,
+            9 => Self::Done,
+            10 => Self::Verified,
+            _ => bail!("알 수 없는 프레임 종류: {v}"),
+        })
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Hello {
+    pub minor: u32,
+    #[serde(default)]
+    pub caps: Vec<String>,
+    /// 사람이 읽는 앱 이름·버전 (로그용).
+    #[serde(default)]
+    pub app: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FileEntry {
+    pub file_id: u32,
+    /// UTF-8, `/` 구분 상대 경로.
+    pub rel_path: String,
+    pub size: u64,
+    pub mtime_ns: i64,
+    pub chunk_size: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Offer {
+    #[serde(with = "serde_bytes_16")]
+    pub transfer_id: [u8; 16],
+    pub files: Vec<FileEntry>,
+    /// SP가 열 데이터 스트림 개수. RP는 정확히 이만큼 받는다.
+    pub data_streams: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Accept {
+    pub accepted_ids: Vec<u32>,
+    /// 이어받기용. 부스 빌드에서는 항상 비어 있다.
+    #[serde(default)]
+    pub have_ranges: BTreeMap<u32, Vec<(u64, u64)>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChunkHeader {
+    pub file_id: u32,
+    pub chunk_index: u64,
+    pub offset: u64,
+    pub len: u32,
+    #[serde(with = "serde_bytes_32")]
+    pub blake3: [u8; 32],
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Cancel {
+    #[serde(with = "serde_bytes_16")]
+    pub transfer_id: [u8; 16],
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ErrorMsg {
+    pub code: String,
+    pub reason: String,
+}
+
+/// 확정 에러 코드 (§9.9).
+pub const ERR_FILE_CHANGED: &str = "FILE_CHANGED";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Done {
+    pub file_id: u32,
+    #[serde(with = "serde_bytes_32")]
+    pub root_hash: [u8; 32],
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Verified {
+    pub file_id: u32,
+    pub ok: bool,
+    #[serde(default)]
+    pub failed_chunks: Vec<u64>,
+}
+
+/// 받은 프레임 하나.
+pub struct Frame {
+    pub ty: FrameType,
+    pub payload: Vec<u8>,
+}
+
+impl Frame {
+    pub fn decode<T: DeserializeOwned>(&self) -> Result<T> {
+        ciborium::from_reader(self.payload.as_slice()).with_context(|| format!("{:?} 메시지를 해석하지 못했어요", self.ty))
+    }
+}
+
+pub fn encode<T: Serialize>(msg: &T) -> Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    ciborium::into_writer(msg, &mut buf).context("CBOR 인코딩 실패")?;
+    Ok(buf)
+}
+
+async fn write_raw<W: AsyncWrite + Unpin>(w: &mut W, ty: FrameType, parts: &[&[u8]]) -> Result<()> {
+    let len: usize = 1 + parts.iter().map(|p| p.len()).sum::<usize>();
+    if len > MAX_FRAME as usize {
+        bail!("프레임이 너무 커요: {len}");
+    }
+    w.write_all(&(len as u32).to_be_bytes()).await?;
+    w.write_all(&[ty as u8]).await?;
+    for p in parts {
+        w.write_all(p).await?;
+    }
+    Ok(())
+}
+
+/// 메시지 프레임 하나를 쓴다.
+pub async fn write_msg<W: AsyncWrite + Unpin, T: Serialize>(w: &mut W, ty: FrameType, msg: &T) -> Result<()> {
+    let body = encode(msg)?;
+    write_raw(w, ty, &[&body]).await
+}
+
+/// CHUNK 프레임을 쓴다.
+pub async fn write_chunk<W: AsyncWrite + Unpin>(w: &mut W, header: &ChunkHeader, data: &[u8]) -> Result<()> {
+    let h = encode(header)?;
+    let hlen = u16::try_from(h.len()).context("청크 헤더가 너무 커요")?;
+    write_raw(w, FrameType::Chunk, &[&hlen.to_be_bytes(), &h, data]).await
+}
+
+/// 프레임 하나를 읽는다. 스트림이 깨끗하게 끝났으면 `None`.
+pub async fn read_frame<R: AsyncRead + Unpin>(r: &mut R) -> Result<Option<Frame>> {
+    let mut len = [0u8; 4];
+    match r.read_exact(&mut len).await {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(e) => return Err(e.into()),
+    }
+    let len = u32::from_be_bytes(len);
+    if len == 0 || len > MAX_FRAME {
+        bail!("프레임 길이가 이상해요: {len}");
+    }
+    let mut ty = [0u8; 1];
+    r.read_exact(&mut ty).await?;
+    let ty = FrameType::from_u8(ty[0])?;
+    let mut payload = vec![0u8; (len - 1) as usize];
+    r.read_exact(&mut payload).await?;
+    Ok(Some(Frame { ty, payload }))
+}
+
+/// 특정 종류의 메시지를 기다린다. ERROR·CANCEL이 오면 에러로 바꾼다.
+pub async fn expect<R: AsyncRead + Unpin, T: DeserializeOwned>(r: &mut R, ty: FrameType) -> Result<T> {
+    let f = read_frame(r).await?.with_context(|| format!("{ty:?}를 기다리는데 상대가 스트림을 닫았어요"))?;
+    match f.ty {
+        t if t == ty => f.decode(),
+        FrameType::Error => {
+            let e: ErrorMsg = f.decode()?;
+            bail!("상대가 에러를 보냈어요: {} ({})", e.reason, e.code)
+        }
+        FrameType::Cancel => {
+            let c: Cancel = f.decode()?;
+            bail!("상대가 전송을 취소했어요: {}", c.reason)
+        }
+        other => bail!("{ty:?}를 기다렸는데 {other:?}가 왔어요"),
+    }
+}
+
+/// CHUNK 페이로드를 헤더와 데이터로 나눈다.
+pub fn split_chunk(payload: &[u8]) -> Result<(ChunkHeader, &[u8])> {
+    if payload.len() < 2 {
+        bail!("CHUNK가 너무 짧아요");
+    }
+    let hlen = u16::from_be_bytes([payload[0], payload[1]]) as usize;
+    if payload.len() < 2 + hlen {
+        bail!("CHUNK 헤더 길이가 이상해요");
+    }
+    let header: ChunkHeader = ciborium::from_reader(&payload[2..2 + hlen]).context("CHUNK 헤더 해석 실패")?;
+    Ok((header, &payload[2 + hlen..]))
+}
+
+macro_rules! fixed_bytes {
+    ($name:ident, $n:expr) => {
+        mod $name {
+            use serde::{Deserialize, Deserializer, Serializer, de::Error};
+            pub fn serialize<S: Serializer>(v: &[u8; $n], s: S) -> Result<S::Ok, S::Error> {
+                s.serialize_bytes(v)
+            }
+            pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<[u8; $n], D::Error> {
+                let v: super::serde_bytes_buf::Buf = Deserialize::deserialize(d)?;
+                v.0.as_slice().try_into().map_err(|_| D::Error::custom(concat!("expected ", $n, " bytes")))
+            }
+        }
+    };
+}
+
+/// CBOR byte string으로 직렬화되는 바이트 버퍼 (serde_bytes 없이).
+mod serde_bytes_buf {
+    use serde::{Deserialize, Deserializer, de::Visitor};
+    pub struct Buf(pub Vec<u8>);
+    impl<'de> Deserialize<'de> for Buf {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            struct V;
+            impl<'de> Visitor<'de> for V {
+                type Value = Buf;
+                fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                    f.write_str("byte string")
+                }
+                fn visit_bytes<E: serde::de::Error>(self, v: &[u8]) -> Result<Buf, E> {
+                    Ok(Buf(v.to_vec()))
+                }
+                fn visit_byte_buf<E: serde::de::Error>(self, v: Vec<u8>) -> Result<Buf, E> {
+                    Ok(Buf(v))
+                }
+                fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Buf, A::Error> {
+                    let mut out = Vec::new();
+                    while let Some(b) = seq.next_element::<u8>()? {
+                        out.push(b);
+                    }
+                    Ok(Buf(out))
+                }
+            }
+            d.deserialize_bytes(V)
+        }
+    }
+}
+
+fixed_bytes!(serde_bytes_16, 16);
+fixed_bytes!(serde_bytes_32, 32);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn roundtrip_and_unknown_fields() {
+        let mut buf = Vec::new();
+        let offer = Offer {
+            transfer_id: [7; 16],
+            files: vec![FileEntry { file_id: 1, rel_path: "a/b.txt".into(), size: 10, mtime_ns: 5, chunk_size: 131072 }],
+            data_streams: 4,
+        };
+        write_msg(&mut buf, FrameType::Offer, &offer).await.unwrap();
+        let hdr = ChunkHeader { file_id: 1, chunk_index: 0, offset: 0, len: 3, blake3: [9; 32] };
+        write_chunk(&mut buf, &hdr, b"abc").await.unwrap();
+
+        let mut r = buf.as_slice();
+        let got: Offer = expect(&mut r, FrameType::Offer).await.unwrap();
+        assert_eq!(got.transfer_id, [7; 16]);
+        assert_eq!(got.files[0].rel_path, "a/b.txt");
+        let f = read_frame(&mut r).await.unwrap().unwrap();
+        assert_eq!(f.ty, FrameType::Chunk);
+        let (h, data) = split_chunk(&f.payload).unwrap();
+        assert_eq!((h.len, h.blake3, data), (3, [9; 32], &b"abc"[..]));
+        assert!(read_frame(&mut r).await.unwrap().is_none());
+
+        // 미래 버전이 필드를 더해도 구버전이 읽을 수 있어야 한다 (D50).
+        #[derive(Serialize)]
+        struct HelloV1 {
+            minor: u32,
+            caps: Vec<String>,
+            app: String,
+            future_field: u64,
+        }
+        let bytes = encode(&HelloV1 { minor: 3, caps: vec![], app: "x".into(), future_field: 42 }).unwrap();
+        let h: Hello = ciborium::from_reader(bytes.as_slice()).unwrap();
+        assert_eq!(h.minor, 3);
+    }
+
+    #[tokio::test]
+    async fn error_frame_becomes_error() {
+        let mut buf = Vec::new();
+        write_msg(&mut buf, FrameType::Error, &ErrorMsg { code: ERR_FILE_CHANGED.into(), reason: "바뀜".into() })
+            .await
+            .unwrap();
+        let mut r = buf.as_slice();
+        let e = expect::<_, Done>(&mut r, FrameType::Done).await.unwrap_err();
+        assert!(e.to_string().contains("FILE_CHANGED"));
+    }
+}

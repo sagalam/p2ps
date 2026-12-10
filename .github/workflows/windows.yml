@@ -1,0 +1,62 @@
+name: windows-build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Rust 설치 (rust-toolchain.toml 버전)
+        shell: pwsh
+        run: |
+          rustup show active-toolchain
+          rustc --version
+
+      - name: 빌드 캐시
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: windows-cargo-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: windows-cargo-
+
+      - name: 테스트 (DPAPI 기기 키 테스트 포함)
+        run: cargo test --workspace --locked
+
+      - name: 릴리스 빌드 (C 런타임 정적 링크, .cargo/config.toml)
+        run: cargo build --release -p p2ps-cli --locked
+
+      - name: 묶기 + SHA-256
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target/release/p2ps.exe dist/
+          Copy-Item dist-assets/USAGE-ko.txt dist/
+          $h = (Get-FileHash dist/p2ps.exe -Algorithm SHA256).Hash.ToLower()
+          "$h  p2ps.exe" | Out-File -Encoding ascii dist/p2ps.exe.sha256
+          & dist/p2ps.exe --version
+          Write-Host "SHA-256: $h"
+          "### p2ps.exe SHA-256`n``$h``" | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
+
+      - name: 실행 파일 올리기 (7일 보관, 릴리스는 만들지 않음)
+        uses: actions/upload-artifact@v6
+        with:
+          name: p2ps-windows-x64-${{ github.sha }}
+          path: dist/
+          retention-days: 7
+          if-no-files-found: error

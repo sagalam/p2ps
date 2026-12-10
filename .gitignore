@@ -1,0 +1,17 @@
+# Rust 빌드 결과
+/target/
+
+# 실측 로그: 공인 IP가 들어 있으므로 저장소에 올리지 않는다 (bench/results에는 IP를 지운 정리본만)
+p2ps-log-*.txt
+/logs/
+
+# 받는 중인 임시 파일
+*.p2ps-part
+*.p2ps-state
+
+# 편집기·OS
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
