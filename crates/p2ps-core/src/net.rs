@@ -116,13 +116,31 @@ fn is_lan_ip(ip: IpAddr) -> bool {
     }
 }
 
+/// `100.64.0.0/10` (통신사 공유 주소 CGNAT). Tailscale, Cloudflare WARP(Zero Trust) 같은
+/// VPN도 이 대역을 가상 주소로 쓴다.
+pub fn is_shared_or_vpn_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v) => {
+            let o = v.octets();
+            o[0] == 100 && (o[1] & 0xc0) == 64
+        }
+        IpAddr::V6(v) => v.to_ipv4_mapped().is_some_and(|v4| is_shared_or_vpn_ip(IpAddr::V4(v4))),
+    }
+}
+
+/// 엔드포인트 주소 중 VPN으로 보이는 게 있는지 (측정 전에 경고하려고).
+pub fn looks_like_vpn(ep: &Endpoint) -> bool {
+    ep.addr().ip_addrs().any(|sa| is_shared_or_vpn_ip(sa.ip()))
+}
+
 /// 주소 하나를 경로 종류로 분류한다.
 pub fn classify(addr: &TransportAddr) -> (PathKind, String) {
     match addr {
         TransportAddr::Relay(url) => (PathKind::Relay, url.to_string()),
         TransportAddr::Ip(sa) => {
             let kind = if is_lan_ip(sa.ip()) { PathKind::Lan } else { PathKind::Direct };
-            (kind, sa.to_string())
+            let note = if is_shared_or_vpn_ip(sa.ip()) { " · VPN 또는 통신사 공유 주소" } else { "" };
+            (kind, format!("{sa}{note}"))
         }
         other => (PathKind::Other, format!("{other:?}")),
     }
@@ -204,5 +222,18 @@ mod tests {
             assert!(!is_lan_ip(ip.parse().unwrap()), "{ip}");
         }
         assert!(is_lan_ip("::ffff:192.168.1.1".parse().unwrap()));
+    }
+
+    #[test]
+    fn vpn_range() {
+        for ip in ["100.64.0.1", "100.108.117.33", "100.127.255.255"] {
+            assert!(is_shared_or_vpn_ip(ip.parse().unwrap()), "{ip}");
+        }
+        for ip in ["100.63.255.255", "100.128.0.0", "192.168.0.1", "8.8.8.8"] {
+            assert!(!is_shared_or_vpn_ip(ip.parse().unwrap()), "{ip}");
+        }
+        let (k, s) = classify(&TransportAddr::Ip("100.108.117.33:60492".parse().unwrap()));
+        assert_eq!(k, PathKind::Direct);
+        assert!(s.contains("VPN"));
     }
 }

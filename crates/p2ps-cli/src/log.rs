@@ -23,6 +23,8 @@ struct Inner {
     /// 진행률 줄이 화면에 떠 있는지 (다음 출력 전에 줄을 바꿔야 함)
     progress_shown: bool,
     last_progress: String,
+    /// 질문(y/n)이 떠 있는 동안 화면 출력을 모아 둔다. 로그 파일에는 바로 쓴다.
+    held: Option<Vec<String>>,
 }
 
 impl Log {
@@ -37,7 +39,14 @@ impl Log {
             (None, None)
         };
         let log = Self {
-            inner: Arc::new(Mutex::new(Inner { file, path, start: Instant::now(), progress_shown: false, last_progress: String::new() })),
+            inner: Arc::new(Mutex::new(Inner {
+                file,
+                path,
+                start: Instant::now(),
+                progress_shown: false,
+                last_progress: String::new(),
+                held: None,
+            })),
         };
         log.header(&format!("시작: {}", chrono::Local::now().format("%Y-%m-%d %H:%M:%S %z")));
         Ok(log)
@@ -76,9 +85,27 @@ impl Log {
         Self::write_file(&mut g, line);
     }
 
+    /// 질문을 띄우기 직전에 부른다. 그동안 들어오는 알림은 화면에 바로 찍지 않고 모아 둔다.
+    pub fn hold(&self) {
+        self.inner.lock().expect("lock").held = Some(Vec::new());
+    }
+
+    /// 질문이 끝나면 부른다. 모아 둔 알림을 화면에 찍는다.
+    pub fn release(&self) {
+        let held = self.inner.lock().expect("lock").held.take();
+        for line in held.unwrap_or_default() {
+            println!("{line}");
+        }
+    }
+
     /// 진행률 줄을 덮어쓰고 있었다면 지우고 한 줄 쓴다 (경로 변경 알림용).
     pub fn say_clear(&self, line: &str) {
         let mut g = self.inner.lock().expect("lock");
+        if let Some(h) = g.held.as_mut() {
+            h.push(line.to_string());
+            Self::write_file(&mut g, line);
+            return;
+        }
         if g.progress_shown {
             print!("\r{}\r", " ".repeat(g.last_progress.chars().count() + 4));
             g.progress_shown = false;
@@ -95,6 +122,9 @@ impl Log {
     /// 진행률 한 줄 (같은 줄에 덮어쓴다). 로그 파일에는 2초마다 남는다.
     pub fn progress(&self, line: &str) {
         let mut g = self.inner.lock().expect("lock");
+        if g.held.is_some() {
+            return;
+        }
         let pad = g.last_progress.chars().count().saturating_sub(line.chars().count());
         print!("\r{line}{}", " ".repeat(pad));
         let _ = std::io::stdout().flush();

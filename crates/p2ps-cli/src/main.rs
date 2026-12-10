@@ -135,7 +135,23 @@ async fn run(cli: Cli) -> Result<bool> {
 
 fn banner() {
     println!("P2PS {} · iroh 1.6.0", p2ps_core::VERSION);
-    println!("※ 부스 테스트 빌드예요. 서명이 없고, 이후 버전과 호환되지 않아요.\n");
+    println!("※ 부스 테스트 빌드예요. 서명이 없고, 이후 버전과 호환되지 않아요.");
+    // D29: iroh가 소켓을 열기 전에 방화벽 창을 먼저 설명한다.
+    #[cfg(windows)]
+    println!(
+        "※ 곧 Windows 방화벽 창이 뜰 수 있어요. 관리자 권한이 있으면 [액세스 허용]을 눌러 주세요.\n   \
+         권한이 없으면 [취소]해도 중계 서버로 전송은 돼요. (허용해야 같은 공유기 안 직통이 열려요)"
+    );
+    println!();
+}
+
+fn warn_if_vpn(ep: &Endpoint, log: &Log) {
+    if net::looks_like_vpn(ep) {
+        log.say(
+            "※ VPN(Tailscale, Cloudflare WARP 등)이 켜져 있는 것 같아요. 연결이 VPN을 탈 수 있어서,\n   \
+             속도를 재거나 경로를 시연할 땐 VPN을 꺼 주세요.",
+        );
+    }
 }
 
 fn load_key(c: &Common) -> Result<(SecretKey, Option<PathBuf>)> {
@@ -296,6 +312,7 @@ async fn cmd_send(paths: Vec<PathBuf>, c: Common) -> Result<bool> {
     }
     log.say("\n주소를 준비하는 중...");
     net::wait_ready(&ep, c.mode()).await;
+    warn_if_vpn(&ep, &log);
     let ticket = net::make_ticket(&ep);
     log.header(&format!("티켓: {ticket}"));
     println!("\n받는 PC에서 아래 명령을 실행하세요 ─────────────────────");
@@ -324,7 +341,7 @@ async fn cmd_send(paths: Vec<PathBuf>, c: Common) -> Result<bool> {
             log.say("거절했어요. 다른 연결을 기다려요.\n");
             continue;
         }
-        log.say("허용했어요. 보내기 시작!\n");
+        log.say("허용했어요. 받는 PC에서 \"받을까요?\"에 답하면 보내기 시작해요.\n");
         let tracker = track_paths(&conn, start, &log);
         let progress = Arc::new(Progress::default());
         let ticker = spawn_progress(progress.clone(), tracker.current.clone(), log.clone());
@@ -361,6 +378,7 @@ async fn cmd_receive(ticket: String, out: PathBuf, yes: bool, c: Common) -> Resu
         .context("30초 동안 연결하지 못했어요. 보내는 PC가 켜져 있는지, 티켓이 맞는지 확인해 주세요")?
         .context("연결하지 못했어요")?;
     log.say(&format!("연결됐어요 ({:.2}초)", start.elapsed().as_secs_f64()));
+    warn_if_vpn(&ep, &log);
     let code = confirm::format_code(confirm::confirm_code(addr.id.as_bytes(), ep.id().as_bytes()));
     log.say(&format!("\n  확인 코드: {code}"));
     log.say("  보내는 PC 화면의 확인 코드와 같은지 확인하세요. 보내는 PC에서 승인을 기다리는 중...\n");
@@ -377,7 +395,20 @@ async fn cmd_receive(ticket: String, out: PathBuf, yes: bool, c: Common) -> Resu
             log2.say(&format!("  - {} ({}) → {}", f.rel_path, human_bytes(f.size), t.display()));
         }
         log2.say(&format!("  합계 {}", human_bytes(total)));
-        async move { if yes { true } else { ask_yes_no("받을까요? [Y/n]: ", true).await } }
+        let log3 = log2.clone();
+        async move {
+            if yes {
+                return true;
+            }
+            // 질문이 묻히지 않게, 답할 때까지 경로 알림은 모아 뒀다가 찍는다.
+            log3.hold();
+            let answer = ask_yes_no("받을까요? 엔터 = 받기, n = 안 받기 [Y/n]: ", true).await;
+            log3.release();
+            if answer {
+                log3.say("받기 시작!\n");
+            }
+            answer
+        }
     };
     let result = transfer::receive(&conn, &out, decide, progress).await;
     ticker.abort();
