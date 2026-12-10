@@ -18,6 +18,8 @@ pub const CLOSE_OK: VarInt = VarInt::from_u32(0);
 pub const CLOSE_REJECTED: VarInt = VarInt::from_u32(2);
 /// 오류로 종료.
 pub const CLOSE_ERROR: VarInt = VarInt::from_u32(3);
+/// 사용자가 그만둠 (Ctrl+C, 나중 UI의 [취소]). 상대에게 바로 알린다 (v0.1.2~).
+pub const CLOSE_CANCELED: VarInt = VarInt::from_u32(4);
 
 /// 네트워크 동작 방식.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,9 +75,21 @@ pub fn make_ticket(ep: &Endpoint) -> String {
     EndpointTicket::new(ep.addr()).encode_string()
 }
 
+fn strip_quotes(s: &str) -> &str {
+    s.trim().trim_matches(|c| c == '"' || c == '\'' || c == '`')
+}
+
+/// 티켓처럼 보이는 문자열인지 (해석까지는 안 한다). 명령 입력 실수 안내·UI 붙여넣기 확인용.
+///
+/// iroh-tickets 엔드포인트 티켓은 `endpoint` + 소문자 base32 문자열이다.
+pub fn looks_like_ticket(s: &str) -> bool {
+    let s = strip_quotes(s);
+    s.len() >= 40 && s.starts_with("endpoint") && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+}
+
 /// 티켓 문자열을 해석한다. 앞뒤 공백·따옴표는 무시한다.
 pub fn parse_ticket(s: &str) -> Result<EndpointAddr> {
-    let s = s.trim().trim_matches(|c| c == '"' || c == '\'' || c == '`');
+    let s = strip_quotes(s);
     let t = EndpointTicket::decode_string(s).context("티켓 형식이 틀려요. 보내는 PC에 나온 문자열을 통째로 복사했는지 확인해 주세요")?;
     Ok(t.endpoint_addr().clone())
 }
@@ -197,14 +211,28 @@ pub async fn net_report_text(ep: &Endpoint, wait: Duration) -> Option<String> {
     }
 }
 
+/// 중계 서버가 "속도 제한 중"(RateLimited)이라고 알린 적이 있는지.
+///
+/// iroh 1.6.0은 릴레이가 보낸 `Status::RateLimited`를 연결마다 한 번 세어
+/// `relay_conns_ratelimited` 지표에 남긴다(경고 로그도 남김). n0 공용 릴레이는 속도 제한이 있다(실측 약 1 Mbps, L4).
+pub fn relay_rate_limited(ep: &Endpoint) -> u64 {
+    ep.metrics().socket.relay_conns_ratelimited.get()
+}
+
 /// 연결 종료 이유를 사람이 읽을 문장으로.
 pub fn explain_close(err: &ConnectionError) -> String {
     match err {
         ConnectionError::ApplicationClosed(c) if c.error_code == CLOSE_REJECTED => "보내는 PC가 연결을 거절했어요".into(),
+        ConnectionError::ApplicationClosed(c) if c.error_code == CLOSE_CANCELED => "상대가 전송을 그만뒀어요 (Ctrl+C 또는 취소)".into(),
+        ConnectionError::ApplicationClosed(c) if c.error_code == CLOSE_ERROR => {
+            format!("상대 쪽에서 오류가 나서 연결을 닫았어요 ({})", String::from_utf8_lossy(&c.reason))
+        }
+        ConnectionError::ApplicationClosed(c) if c.error_code == CLOSE_OK => "상대가 연결을 닫았어요 (정상 종료)".into(),
         ConnectionError::ApplicationClosed(c) => {
             format!("상대가 연결을 닫았어요 (코드 {}, {})", c.error_code, String::from_utf8_lossy(&c.reason))
         }
-        ConnectionError::TimedOut => "응답이 없어 연결이 끊겼어요 (시간 초과)".into(),
+        ConnectionError::TimedOut => "응답이 없어 연결이 끊겼어요 (시간 초과 — 상대 창이 꺼졌거나 네트워크가 끊겼을 수 있어요)".into(),
+        ConnectionError::LocallyClosed => "이쪽에서 연결을 닫았어요".into(),
         other => format!("연결이 끊겼어요: {other}"),
     }
 }
@@ -222,6 +250,16 @@ mod tests {
             assert!(!is_lan_ip(ip.parse().unwrap()), "{ip}");
         }
         assert!(is_lan_ip("::ffff:192.168.1.1".parse().unwrap()));
+    }
+
+    #[test]
+    fn ticket_shape() {
+        let t = "endpointaalddi4gr5fcl32xp2dulfwhp55qpjzjefugicl7pjt6bohvwxda6ayaenuhi5dqom5c6l3bobztcljrfzzgk3dbpexg4mbon";
+        assert!(looks_like_ticket(t));
+        assert!(looks_like_ticket(&format!("\"{t}\"")));
+        assert!(!looks_like_ticket("receive"));
+        assert!(!looks_like_ticket("endpoint"));
+        assert!(!looks_like_ticket("C:\\Users\\endpoint-file-name-that-is-long-enough-to-pass.txt"));
     }
 
     #[test]

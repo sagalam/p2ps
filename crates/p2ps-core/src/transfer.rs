@@ -13,13 +13,14 @@
 //! ```
 //!
 //! 부스 빌드 범위: 이어받기·NACK 재요청·진행률 메시지는 아직 없다. 해시가 틀린 청크가 있으면
-//! VERIFIED(failed)로 알리고 임시 파일을 지운다.
+//! VERIFIED(failed)로 알리고 임시 파일을 지운다. 받기가 오류·취소로 끝나도 임시 파일(`.p2ps-part`)을
+//! 지운다(이어받기가 없으니 남겨 봐야 디스크만 차지한다).
 
 use std::collections::{HashMap, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
@@ -29,6 +30,7 @@ use tokio::task::JoinSet;
 
 use crate::chunk::{self, chunk_count, chunk_hash, chunk_len, root_hash};
 use crate::net::explain_close;
+pub use crate::progress::{Phase, Progress};
 use crate::proto::{
     self, Accept, ChunkHeader, Done, ERR_FILE_CHANGED, ErrorMsg, FileEntry, FrameType, Hello, Offer, Verified,
 };
@@ -43,13 +45,6 @@ const MAX_DATA_STREAMS: u32 = 16;
 pub struct LocalFile {
     pub path: PathBuf,
     pub entry: FileEntry,
-}
-
-/// 진행률 (UI가 주기적으로 읽는다).
-#[derive(Debug, Default)]
-pub struct Progress {
-    pub done: AtomicU64,
-    pub total: AtomicU64,
 }
 
 /// 파일 하나의 결과.
@@ -70,7 +65,10 @@ pub struct Report {
     pub files: Vec<FileResult>,
     /// 데이터를 주고받은 바이트 수 (수락된 파일 합계).
     pub bytes: u64,
-    /// 첫 청크부터 마지막 청크까지 걸린 시간.
+    /// 데이터 시간.
+    /// - SP: ACCEPT를 받은 때부터 받는 쪽 VERIFIED를 모두 받을 때까지 (**실제로 도착·확인된 시간**, v0.1.2~).
+    ///   v0.1.1까지는 마지막 청크를 스트림에 넘긴 때까지라 느린 경로에서 과대였다(실측 L8).
+    /// - RP: ACCEPT를 보낸 때부터 마지막 청크를 받아 쓴 때까지.
     pub data_elapsed: Duration,
     pub peer_app: String,
     pub declined: bool,
@@ -84,6 +82,10 @@ impl Report {
     pub fn mb_per_s(&self) -> f64 {
         let s = self.data_elapsed.as_secs_f64();
         if s <= 0.0 { 0.0 } else { self.bytes as f64 / s / 1e6 }
+    }
+    /// 속도 숫자를 보여 줄 만한 크기·시간인지.
+    pub fn speed_meaningful(&self) -> bool {
+        crate::progress::speed_is_meaningful(self.bytes, self.data_elapsed)
     }
 }
 
@@ -133,8 +135,30 @@ fn random_id() -> [u8; 16] {
     k[..16].try_into().expect("16 bytes")
 }
 
+/// 전송 중 오류가 났을 때, 곧 도착할 **연결 종료 이유**(상대의 Ctrl+C·거절·오류)가 있으면 그걸로 설명한다.
+///
+/// 상대가 그만두면 스트림 오류(`sending stopped by peer: error 0` 등)가 종료 이유보다 먼저 도착하는 경우가 있어서,
+/// 잠깐(0.7초) 기다려 본다. 연결과 무관한 오류(파일 읽기 등)는 그대로 돌려준다.
+async fn explain_failure(conn: &Connection, err: anyhow::Error) -> anyhow::Error {
+    let reason = match conn.close_reason() {
+        Some(r) => Some(r),
+        None => tokio::time::timeout(Duration::from_millis(700), conn.closed()).await.ok(),
+    };
+    match reason {
+        Some(r) => anyhow::anyhow!(explain_close(&r)),
+        None => err,
+    }
+}
+
 /// SP: 승인된 연결로 파일을 보낸다.
 pub async fn send(conn: &Connection, files: Arc<Vec<LocalFile>>, progress: Arc<Progress>) -> Result<Report> {
+    match send_inner(conn, files, progress).await {
+        Ok(r) => Ok(r),
+        Err(e) => Err(explain_failure(conn, e).await),
+    }
+}
+
+async fn send_inner(conn: &Connection, files: Arc<Vec<LocalFile>>, progress: Arc<Progress>) -> Result<Report> {
     let (mut ctl_tx, mut ctl_rx) = conn.open_bi().await.map_err(|e| anyhow::anyhow!(explain_close(&e)))?;
     proto::write_msg(&mut ctl_tx, FrameType::Hello, &Hello { minor: crate::PROTOCOL_MINOR, caps: vec![], app: app_string() })
         .await?;
@@ -157,11 +181,13 @@ pub async fn send(conn: &Connection, files: Arc<Vec<LocalFile>>, progress: Arc<P
         .collect();
     if accepted.is_empty() {
         report.declined = true;
+        progress.set_phase(Phase::Done);
         let _ = ctl_tx.finish();
         return Ok(report);
     }
     let total: u64 = accepted.iter().map(|&i| files[i].entry.size).sum();
     progress.total.store(total, Ordering::Relaxed);
+    progress.set_phase(Phase::Transferring);
     report.bytes = total;
 
     // 작업 목록: (파일 번호, 청크 번호)
@@ -217,7 +243,8 @@ pub async fn send(conn: &Connection, files: Arc<Vec<LocalFile>>, progress: Arc<P
     while let Some(r) = workers.join_next().await {
         r.context("보내기 작업이 중단됐어요")??;
     }
-    report.data_elapsed = start.elapsed();
+    // 여기까지는 QUIC에 넘긴 것뿐이다. 받는 쪽이 다 받았는지는 VERIFIED로 안다.
+    progress.set_phase(Phase::Finishing);
 
     // 원본 변경 감지 (§9.9) + DONE
     for &i in &accepted {
@@ -251,8 +278,25 @@ pub async fn send(conn: &Connection, files: Arc<Vec<LocalFile>>, progress: Arc<P
             r.failed_chunks = v.failed_chunks;
         }
     }
+    report.data_elapsed = start.elapsed();
+    progress.set_phase(Phase::Done);
     let _ = ctl_tx.finish();
     Ok(report)
+}
+
+/// 받기가 끝나기 전에 오류·취소(퓨처가 버려짐)로 빠져나가면 임시 파일을 지운다.
+/// 성공한 파일은 이미 이름이 바뀌어 `.p2ps-part`가 없으므로 지울 것이 없다.
+/// Windows에서 다른 작업이 아직 파일을 열고 있으면 못 지울 수 있다(최선 노력).
+struct PartCleanup(Vec<PathBuf>);
+
+impl Drop for PartCleanup {
+    fn drop(&mut self) {
+        for p in &self.0 {
+            if p.exists() {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+    }
 }
 
 /// RP가 받는 중인 파일 하나의 상태.
@@ -274,6 +318,17 @@ pub struct OfferView<'a> {
 
 /// RP: 연결된 SP로부터 파일을 받는다. `decide`가 false를 돌려주면 받지 않는다.
 pub async fn receive<F, Fut>(conn: &Connection, out_dir: &Path, decide: F, progress: Arc<Progress>) -> Result<Report>
+where
+    F: FnOnce(OfferView<'_>) -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    match receive_inner(conn, out_dir, decide, progress).await {
+        Ok(r) => Ok(r),
+        Err(e) => Err(explain_failure(conn, e).await),
+    }
+}
+
+async fn receive_inner<F, Fut>(conn: &Connection, out_dir: &Path, decide: F, progress: Arc<Progress>) -> Result<Report>
 where
     F: FnOnce(OfferView<'_>) -> Fut,
     Fut: std::future::Future<Output = bool>,
@@ -307,6 +362,7 @@ where
     let yes = decide(OfferView { offer: &offer, targets: &targets, peer_app: &peer.app }).await;
     if !yes {
         report.declined = true;
+        progress.set_phase(Phase::Done);
         proto::write_msg(&mut ctl_tx, FrameType::Accept, &Accept { accepted_ids: vec![], have_ranges: Default::default() }).await?;
         let _ = ctl_tx.finish();
         let _ = tokio::time::timeout(Duration::from_secs(3), conn.closed()).await;
@@ -315,11 +371,13 @@ where
 
     // 임시 파일 준비
     let mut state: HashMap<u32, Arc<RecvFile>> = HashMap::new();
+    let mut cleanup = PartCleanup(Vec::new());
     for (f, target) in offer.files.iter().zip(&targets) {
         if let Some(parent) = target.parent() {
             std::fs::create_dir_all(parent).with_context(|| format!("폴더를 만들 수 없어요: {}", parent.display()))?;
         }
         let part = sanitize::part_path(target);
+        cleanup.0.push(part.clone());
         let file = File::create(&part).with_context(|| format!("임시 파일을 만들 수 없어요: {}", part.display()))?;
         file.set_len(f.size).context("저장 공간이 부족하거나 파일 크기를 정할 수 없어요")?;
         let n = chunk_count(f.size, f.chunk_size) as usize;
@@ -336,6 +394,7 @@ where
     }
     let total: u64 = offer.files.iter().map(|f| f.size).sum();
     progress.total.store(total, Ordering::Relaxed);
+    progress.set_phase(Phase::Transferring);
     report.bytes = total;
     let accepted_ids: Vec<u32> = offer.files.iter().map(|f| f.file_id).collect();
     proto::write_msg(&mut ctl_tx, FrameType::Accept, &Accept { accepted_ids: accepted_ids.clone(), have_ranges: Default::default() })
@@ -383,6 +442,7 @@ where
         r.context("받기 작업이 중단됐어요")??;
     }
     report.data_elapsed = start.elapsed();
+    progress.set_phase(Phase::Finishing);
 
     // DONE → 루트 해시 검사 → VERIFIED
     for _ in &accepted_ids {
@@ -420,6 +480,8 @@ where
             failed_chunks: failed,
         });
     }
+    progress.set_phase(Phase::Done);
+    drop(cleanup);
     let _ = ctl_tx.finish();
     let _ = tokio::time::timeout(Duration::from_secs(5), conn.closed()).await;
     Ok(report)

@@ -25,6 +25,8 @@ struct Inner {
     last_progress: String,
     /// 질문(y/n)이 떠 있는 동안 화면 출력을 모아 둔다. 로그 파일에는 바로 쓴다.
     held: Option<Vec<String>>,
+    /// 진행률 줄을 마지막으로 로그 파일에 쓴 때 (2초마다 한 줄).
+    last_file_progress: Option<Instant>,
 }
 
 impl Log {
@@ -46,6 +48,7 @@ impl Log {
                 progress_shown: false,
                 last_progress: String::new(),
                 held: None,
+                last_file_progress: None,
             })),
         };
         log.header(&format!("시작: {}", chrono::Local::now().format("%Y-%m-%d %H:%M:%S %z")));
@@ -130,19 +133,25 @@ impl Log {
         let _ = std::io::stdout().flush();
         g.progress_shown = true;
         g.last_progress = line.to_string();
-        let t = g.start.elapsed().as_secs();
-        if t % 2 == 0 {
+        let now = Instant::now();
+        if g.last_file_progress.is_none_or(|t| now.duration_since(t).as_secs_f64() >= 1.95) {
+            g.last_file_progress = Some(now);
             Self::write_file(&mut g, line.trim());
         }
     }
 
-    /// 진행률 줄을 끝낸다.
+    /// 진행률 줄을 끝낸다. 마지막 진행률은 로그 파일에도 남긴다.
     pub fn end_progress(&self) {
         let mut g = self.inner.lock().expect("lock");
         if g.progress_shown {
             println!();
             g.progress_shown = false;
         }
+        if !g.last_progress.is_empty() {
+            let last = g.last_progress.trim().to_string();
+            Self::write_file(&mut g, &last);
+        }
         g.last_progress.clear();
+        g.last_file_progress = None;
     }
 }

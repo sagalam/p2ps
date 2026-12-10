@@ -15,14 +15,15 @@ GitHub Actions의 `windows-build` 실행 결과(Artifacts)에서 `p2ps.exe`를 �
 ```powershell
 # 보내는 PC
 .\p2ps.exe send 보낼파일.zip
-# → 출력된 "p2ps receive <티켓>"을 받는 PC로 전달
+# → 화면에 나온 ".\p2ps.exe receive <티켓>" 한 줄을 통째로 받는 PC로 전달
 
-# 받는 PC
+# 받는 PC (그 한 줄을 그대로 붙여 넣기)
 .\p2ps.exe receive <티켓>
 ```
 
 1. 받는 PC가 연결하면 양쪽 화면에 **확인 코드 6자리**가 떠요. 같을 때만 보내는 PC에서 `y`를 눌러 허용해요.
-2. 전송 중에 현재 경로(**LAN 직통 연결 / 기기 간 직통 / 중계 서버 경유**)와 속도가 표시돼요.
+2. 전송 중에 현재 경로(**LAN 직통 연결 / 기기 간 직통 / 중계 서버 경유**)와 속도(최근 3초 평균), 남은 시간이 표시돼요.
+   Ctrl+C로 그만두면 상대에게도 바로 알리고, 받다 만 임시 파일은 지워요.
 3. 청크마다 BLAKE3 해시를 확인하고, 끝나면 파일 전체(루트 해시)를 비교해요.
 
 자세한 내용은 [`dist-assets/USAGE-ko.txt`](dist-assets/USAGE-ko.txt).
@@ -31,7 +32,7 @@ GitHub Actions의 `windows-build` 실행 결과(Artifacts)에서 `p2ps.exe`를 �
 
 | 경로 | 내용 |
 |---|---|
-| `crates/p2ps-core` | iroh 연결, 전송 프로토콜(`p2ps/xfer/0`, CBOR), 청크·BLAKE3, 확인 코드, 파일명 안전 규칙, 기기 키 |
+| `crates/p2ps-core` | iroh 연결, 전송 프로토콜(`p2ps/xfer/0`, CBOR), 청크·BLAKE3, 확인 코드, 파일명 안전 규칙, 기기 키, 진행률·속도 계산(CLI·UI 공용) |
 | `crates/p2ps-cli` | 터미널 도구 `p2ps.exe` |
 | `docs/` | GitHub Pages (`sagalam.github.io/p2ps`). 앱이 읽는 `relays.json` |
 

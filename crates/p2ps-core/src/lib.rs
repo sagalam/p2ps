@@ -5,6 +5,7 @@
 //! - [`chunk`]: 청크 크기 공식(D14)과 루트 해시 방식 A(D50)
 //! - [`confirm`]: PC↔PC 확인 코드 6자리(D20, D50)
 //! - [`transfer`]: 보내기·받기 흐름
+//! - [`progress`]: 진행률·단계, 이동 평균 속도, 남은 시간 (CLI·UI 공용)
 //! - [`sanitize`]: 받은 파일 안전 규칙(D17)
 //! - [`device_key`]: 기기 키 저장(D45)
 //! - [`relays`]: TS 원격 설정 파일(D47)
@@ -15,6 +16,7 @@ pub mod chunk;
 pub mod confirm;
 pub mod device_key;
 pub mod net;
+pub mod progress;
 pub mod proto;
 pub mod relays;
 pub mod sanitize;
