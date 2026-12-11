@@ -1,0 +1,329 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>P2PS</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<!-- 앱 안 로고 = E8 (타일 없는 S 징검다리). 색은 테마 변수(--logo-s, --logo-node)로 바뀐다. -->
+
+<header class="topbar">
+  <div class="brand">
+    <svg class="brand-logo" width="29" height="30" viewBox="12 10 42 44" aria-hidden="true"><path class="lg-s" d="M43 16H27.5a8 8 0 0 0 0 16h9a8 8 0 0 1 0 16H21"/><circle class="lg-n" cx="47.5" cy="16" r="5.5"/><circle class="lg-n" cx="16.5" cy="48" r="5.5"/></svg>
+    <div class="brand-text">
+      <span class="brand-name">P2PS</span>
+      <span class="brand-sub" id="top-sub">PC끼리 바로 주고받기</span>
+    </div>
+  </div>
+  <div class="top-right">
+    <div class="chip" id="net-chip" data-state="off"><span class="dot"></span><span id="net-text">시작 전</span></div>
+    <button type="button" class="icon-btn" id="menu-btn" aria-label="메뉴" aria-haspopup="menu" aria-expanded="false">
+      <svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="12" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="19" cy="12" r="1.8"/></svg>
+    </button>
+    <div class="menu" id="menu" role="menu" hidden>
+      <button type="button" role="menuitem" data-act="open-logs">로그 폴더 열기</button>
+      <button type="button" role="menuitem" data-act="clear-recent">최근 전송 기록 지우기</button>
+      <div class="menu-note" id="menu-note"></div>
+    </div>
+  </div>
+</header>
+
+<main id="main">
+
+  <!-- 첫 실행 안내 (D29): 네트워크를 열기 전에 방화벽 창을 미리 알린다 -->
+  <section class="screen" id="screen-firstrun" hidden>
+    <div class="firstrun card">
+      <svg class="firstrun-logo" width="54" height="56" viewBox="12 10 42 44" aria-hidden="true"><path class="lg-s" d="M43 16H27.5a8 8 0 0 0 0 16h9a8 8 0 0 1 0 16H21"/><circle class="lg-n" cx="47.5" cy="16" r="5.5"/><circle class="lg-n" cx="16.5" cy="48" r="5.5"/></svg>
+      <h1>곧 Windows 보안 창이 뜰 수 있어요</h1>
+      <p class="lead">P2PS가 네트워크를 쓰기 시작하면 Windows 방화벽이 물어볼 수 있어요. 안 뜰 수도 있어요.</p>
+      <div class="two-col">
+        <div class="note-box">
+          <strong>관리자 권한이 있으면</strong>
+          <span><b>[액세스 허용]</b>을 눌러 주세요. 같은 공유기에 있는 PC끼리 가장 빠른 길(LAN 직통)이 열려요.</span>
+        </div>
+        <div class="note-box">
+          <strong>권한이 없으면</strong>
+          <span><b>[취소]</b>를 눌러도 괜찮아요. 전송은 그대로 돼요. 다만 직통이 안 열려 느릴 수 있어요.</span>
+        </div>
+      </div>
+      <p class="muted small">이 안내는 처음 한 번만 나와요. 아래 버튼을 누르면 연결을 시작해요.</p>
+      <button type="button" class="btn primary lg" id="firstrun-ok">확인했어요, 시작하기</button>
+    </div>
+  </section>
+
+  <!-- 메인 -->
+  <section class="screen" id="screen-home" hidden>
+    <div class="home-grid">
+      <section class="card action-card" id="send-card">
+        <div class="card-head">
+          <div class="badge-icon send"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 16V4"/><path d="M7 9l5-5 5 5"/><path d="M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3"/></svg></div>
+          <div>
+            <h2>파일 보내기</h2>
+            <p class="muted">파일을 고르면 받는 PC에 보낼 티켓이 생겨요</p>
+          </div>
+        </div>
+        <div class="dropzone" id="dropzone">
+          <span>여기에 파일을 끌어다 놓거나</span>
+          <button type="button" class="btn primary" id="pick-files">파일 고르기</button>
+          <span class="muted small">폴더는 아직 안 돼요 · 압축해서 보내 주세요</span>
+        </div>
+      </section>
+
+      <section class="card action-card">
+        <div class="card-head">
+          <div class="badge-icon recv"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v12"/><path d="M7 11l5 5 5-5"/><path d="M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3"/></svg></div>
+          <div>
+            <h2>파일 받기</h2>
+            <p class="muted">보내는 PC에서 받은 티켓을 붙여 넣으세요</p>
+          </div>
+        </div>
+        <form id="recv-form" class="stack" autocomplete="off">
+          <label class="field-label" for="ticket-input">티켓</label>
+          <textarea id="ticket-input" class="ticket-input" rows="2" spellcheck="false" placeholder="endpoint…로 시작하는 긴 글자 (Ctrl+V)"></textarea>
+          <span class="muted small">명령어 한 줄을 통째로 붙여 넣어도 티켓만 골라내요</span>
+          <div class="folder-row">
+            <span class="field-label">저장 위치</span>
+            <span class="folder-path" id="out-dir" title=""></span>
+            <button type="button" class="btn ghost sm" id="change-dir">바꾸기</button>
+          </div>
+          <div class="form-error" id="recv-error" role="alert" hidden></div>
+          <button type="submit" class="btn recv" id="recv-go">받기</button>
+        </form>
+      </section>
+    </div>
+
+    <section class="card recent-card">
+      <div class="row-between">
+        <h2 class="h-sm">최근 전송</h2>
+        <span class="muted small" id="recent-count"></span>
+      </div>
+      <div id="recent-list" class="recent-list"></div>
+    </section>
+  </section>
+
+  <!-- 보내기: 파일 + 티켓 + 기다리기 -->
+  <section class="screen" id="screen-send" hidden>
+    <div class="screen-head">
+      <div>
+        <h1>파일 보내기</h1>
+        <p class="muted" id="send-status-line">주소를 준비하는 중…</p>
+      </div>
+      <button type="button" class="btn ghost" id="send-cancel">그만두기</button>
+    </div>
+    <div class="send-grid">
+      <section class="card">
+        <div class="row-between">
+          <h2 class="h-sm" id="send-files-title">보낼 파일</h2>
+          <span class="muted" id="send-total"></span>
+        </div>
+        <ul class="file-list" id="send-files"></ul>
+        <button type="button" class="btn ghost sm" id="send-add">+ 파일 더하기</button>
+      </section>
+      <section class="card ticket-card">
+        <h2 class="h-sm">받는 PC에 이 티켓을 보내 주세요</h2>
+        <p class="muted small">카톡·메신저로 보내도 돼요. 엉뚱한 사람이 받아도 확인 코드로 막아요.</p>
+        <div class="ticket-box" id="ticket-box" aria-live="polite"><span class="spinner"></span> 주소를 준비하는 중…</div>
+        <div class="row-wrap">
+          <button type="button" class="btn primary" id="copy-ticket" disabled>티켓 복사</button>
+          <button type="button" class="btn ghost" id="copy-cli" disabled>CLI 명령어로 복사</button>
+        </div>
+        <div class="wait-line" id="send-wait"><span class="spinner"></span><span id="send-wait-text">받는 PC의 연결을 기다리는 중…</span></div>
+        <div class="warn-box" id="send-vpn" hidden>VPN 주소가 보여요. 연결이 느리거나 안 되면 VPN을 끄고 다시 해 보세요.</div>
+        <p class="muted small">이 화면을 닫으면 티켓을 못 써요. 다 받을 때까지 켜 두세요.</p>
+      </section>
+    </div>
+  </section>
+
+  <!-- 받기: 연결 → 확인 코드 → 받을 파일 확인 -->
+  <section class="screen" id="screen-recv" hidden>
+    <div class="screen-head">
+      <div>
+        <h1>파일 받기</h1>
+        <p class="muted" id="recv-status-line">보내는 PC에 연결하는 중…</p>
+      </div>
+      <button type="button" class="btn ghost" id="recv-cancel">그만두기</button>
+    </div>
+    <ol class="steps" id="recv-steps">
+      <li data-step="1"><span class="step-dot">1</span><span class="step-label">연결</span></li>
+      <li data-step="2"><span class="step-dot">2</span><span class="step-label">보내는 PC가 허용</span></li>
+      <li data-step="3"><span class="step-dot">3</span><span class="step-label">받을 파일 확인</span></li>
+    </ol>
+    <div class="recv-grid">
+      <section class="card code-card" id="recv-code-card">
+        <span class="muted small">확인 코드</span>
+        <div class="big-code" id="recv-code">··· ···</div>
+        <p class="small" id="recv-code-help">연결되면 확인 코드가 나와요.</p>
+        <div class="kv"><span class="muted small">보내는 기기</span><span class="mono" id="recv-device">-</span></div>
+        <div class="kv"><span class="muted small">지금 경로</span><span id="recv-path">-</span></div>
+        <div class="warn-box" id="recv-vpn" hidden>VPN 주소가 보여요. 느리거나 끊기면 VPN을 끄고 다시 해 보세요.</div>
+      </section>
+      <section class="card" id="recv-main-card">
+        <div id="recv-wait" class="center-wait">
+          <span class="spinner lg"></span>
+          <strong id="recv-wait-title">보내는 PC에 연결하는 중…</strong>
+          <span class="muted small" id="recv-wait-sub">보통 몇 초면 돼요</span>
+        </div>
+        <div id="recv-offer" hidden>
+          <div class="row-between">
+            <h2 class="h-sm" id="offer-title">보내는 PC가 보낸 파일</h2>
+            <span class="muted" id="offer-total"></span>
+          </div>
+          <ul class="file-list" id="offer-files"></ul>
+          <div class="kv folder-kv"><span class="muted small">저장 위치</span><span class="folder-path" id="offer-folder"></span></div>
+          <ul class="checks" id="offer-checks"></ul>
+          <div class="row-end">
+            <button type="button" class="btn ghost" id="offer-no">안 받기</button>
+            <button type="button" class="btn recv" id="offer-yes">받기</button>
+          </div>
+        </div>
+      </section>
+    </div>
+  </section>
+
+  <!-- 전송 중 (보내기·받기 공통) -->
+  <section class="screen" id="screen-transfer" hidden>
+    <div class="screen-head">
+      <div>
+        <h1 id="xfer-title">받는 중</h1>
+        <p class="muted" id="xfer-sub"></p>
+      </div>
+      <button type="button" class="btn ghost" id="xfer-cancel">그만두기</button>
+    </div>
+    <div class="xfer-grid">
+      <div class="stack-lg">
+        <section class="card">
+          <div class="row-between baseline">
+            <span class="big-pct" id="xfer-pct">0<small>%</small></span>
+            <span class="text-2" id="xfer-bytes">-</span>
+          </div>
+          <div class="bar" role="progressbar" aria-label="전체 진행률" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="xfer-bar"><div class="bar-fill" id="xfer-fill"></div></div>
+          <div class="stats3">
+            <div><span class="muted small">속도 (최근 3초 평균)</span><strong id="xfer-speed">-</strong><span class="muted small" id="xfer-mbps"></span></div>
+            <div><span class="muted small">남은 시간</span><strong id="xfer-eta">-</strong></div>
+            <div><span class="muted small">지난 시간</span><strong id="xfer-elapsed">-</strong></div>
+          </div>
+          <svg class="spark" id="xfer-spark" viewBox="0 0 300 56" preserveAspectRatio="none" role="img" aria-label="속도 그래프">
+            <line x1="0" y1="2" x2="300" y2="2" class="spark-max"/>
+            <polyline id="xfer-spark-line" points=""/>
+          </svg>
+          <p class="phase-line" id="xfer-phase" aria-live="polite"></p>
+        </section>
+        <section class="card">
+          <ul class="file-list compact" id="xfer-files"></ul>
+          <span class="muted small">조각마다 해시를 확인하면서 받고, 끝나면 파일 전체 해시를 비교해요.</span>
+        </section>
+      </div>
+      <section class="card path-card">
+        <span class="muted small">지금 경로</span>
+        <div class="path-now" id="path-now" data-kind="none">
+          <svg width="34" height="34" viewBox="0 0 34 34" fill="none" aria-hidden="true"><circle cx="7" cy="17" r="5"/><circle cx="27" cy="17" r="5"/><path d="M12 17h10"/></svg>
+          <span id="path-now-label">확인 중</span>
+        </div>
+        <p class="small text-2" id="path-now-desc">연결 경로를 확인하는 중이에요.</p>
+        <div class="path-legend">
+          <div data-kind="lan"><span class="lg-dot"></span>LAN 직통 연결</div>
+          <div data-kind="direct"><span class="lg-dot"></span>기기 간 직통</div>
+          <div data-kind="relay"><span class="lg-dot square"></span>중계 서버 경유</div>
+        </div>
+        <div class="path-log">
+          <span class="small strong">경로 기록</span>
+          <div id="path-log"></div>
+        </div>
+      </section>
+    </div>
+  </section>
+
+  <!-- 완료 -->
+  <section class="screen" id="screen-done" hidden>
+    <div class="done-wrap">
+      <section class="card done-card">
+        <div class="done-head">
+          <div class="done-icon" id="done-icon" data-ok="1">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>
+          </div>
+          <div>
+            <h1 id="done-title">다 받았어요</h1>
+            <p class="muted" id="done-sub">모든 파일이 해시까지 일치해요.</p>
+          </div>
+        </div>
+        <div class="stats4" id="done-stats">
+          <div><span class="muted small" id="done-bytes-label">받은 양</span><strong id="done-bytes">-</strong></div>
+          <div><span class="muted small">걸린 시간</span><strong id="done-time">-</strong></div>
+          <div><span class="muted small">평균 속도</span><strong id="done-speed">-</strong><span class="muted small" id="done-mbps"></span></div>
+          <div><span class="muted small">경로</span><strong id="done-path">-</strong><span class="muted small" id="done-path-sub"></span></div>
+        </div>
+        <ul class="file-list" id="done-files"></ul>
+        <p class="muted small" id="done-motw" hidden>받은 파일에는 '인터넷에서 받은 파일' 표시가 붙어요. 실행 파일을 열면 Windows가 한 번 더 확인할 수 있어요.</p>
+        <div class="row-end">
+          <button type="button" class="btn ghost" id="done-home">처음으로</button>
+          <button type="button" class="btn recv" id="done-open" hidden>폴더 열기</button>
+        </div>
+      </section>
+    </div>
+  </section>
+
+  <!-- 오류 -->
+  <section class="screen" id="screen-error" hidden>
+    <div class="done-wrap">
+      <section class="card done-card">
+        <div class="done-head">
+          <div class="done-icon" data-ok="0">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 7v6"/><path d="M12 16.5v.5"/></svg>
+          </div>
+          <div>
+            <h1 id="error-title">전송이 멈췄어요</h1>
+            <p class="muted">아래 이유를 확인하고 다시 해 보세요.</p>
+          </div>
+        </div>
+        <div class="error-msg" id="error-msg"></div>
+        <div class="row-end">
+          <button type="button" class="btn ghost" id="error-log" hidden>로그 보기</button>
+          <button type="button" class="btn primary" id="error-home">처음으로</button>
+        </div>
+      </section>
+    </div>
+  </section>
+</main>
+
+<footer class="footer">
+  <span>이 PC의 기기 ID <span class="mono text-2" id="device-id">-</span></span>
+  <span id="footer-right">부스 테스트 빌드 · 서명 없음</span>
+</footer>
+
+<!-- 승인 창 (보내는 PC) -->
+<div class="modal-back" id="modal-approve" hidden>
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="approve-title">
+    <h2 id="approve-title">새 기기가 연결을 요청했어요</h2>
+    <div class="kv"><span class="muted small">기기 ID</span><span class="mono" id="approve-device">-</span></div>
+    <span class="muted small">확인 코드</span>
+    <div class="big-code" id="approve-code">··· ···</div>
+    <p class="strong">받는 PC 화면의 코드와 같을 때만 허용하세요</p>
+    <p class="muted small">모르는 기기이거나 코드가 다르면 거절하세요. 티켓이 다른 사람에게 갔을 수 있어요.</p>
+    <p class="small" id="approve-path"></p>
+    <div class="row-end">
+      <button type="button" class="btn ghost" id="approve-no">거절</button>
+      <button type="button" class="btn primary" id="approve-yes">허용</button>
+    </div>
+  </div>
+</div>
+
+<!-- 창 닫기 확인 -->
+<div class="modal-back" id="modal-close" hidden>
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="close-title">
+    <h2 id="close-title">아직 주고받는 중이에요</h2>
+    <p>지금 닫으면 전송이 멈춰요. 받다 만 파일은 지우고, 상대 PC에는 그만뒀다고 알려요.</p>
+    <div class="row-end">
+      <button type="button" class="btn ghost" id="close-no">계속하기</button>
+      <button type="button" class="btn danger" id="close-yes">그만두고 닫기</button>
+    </div>
+  </div>
+</div>
+
+<div class="drop-overlay" id="drop-overlay" hidden><div>여기에 놓으면 보낼 파일로 넣어요</div></div>
+<div class="toast" id="toast" role="status" hidden></div>
+
+<script src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,707 @@
+//! 보내기·받기 흐름. CLI(`p2ps-cli/src/main.rs`)와 같은 순서를 화면 이벤트로 바꾼 것이다.
+//!
+//! 화면으로 보내는 이벤트 (모두 `id` = 세션 번호를 담는다. 화면은 지난 세션 것을 무시한다)
+//! - `send:ticket`, `send:request`, `send:request-gone`, `send:rejected`, `send:approved`
+//! - `recv:connecting`, `recv:retry`, `recv:connected`, `recv:offer`
+//! - `progress`, `path`, `notice`, `done`, `failed`, `canceled`
+
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, anyhow, bail};
+use iroh::endpoint::{Connection, ConnectionError};
+use iroh::{Endpoint, EndpointAddr};
+use p2ps_core::net::{self, PathChange, PathKind};
+use p2ps_core::progress::{self, Phase, Progress, SpeedMeter};
+use p2ps_core::transfer::{self, OfferView, Report};
+use p2ps_core::{ALPN, chunk, confirm};
+use serde::Serialize;
+use tauri::{AppHandle, Emitter, Manager};
+use tokio::sync::{mpsc, oneshot};
+
+use crate::slog::SessionLog;
+use crate::state::{App, RecentItem, Role};
+use crate::sys;
+
+/// 받는 PC가 보내는 PC에 연결을 시도하는 최대 시간 (CLI와 같음, L9).
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
+const CONNECT_NOTICE_EVERY: Duration = Duration::from_secs(10);
+const SPEED_WINDOW: Duration = Duration::from_secs(3);
+
+fn emit<S: Serialize + Clone>(app: &AppHandle, event: &str, payload: S) {
+    let _ = app.emit(event, payload);
+}
+
+pub fn kind_key(k: PathKind) -> &'static str {
+    match k {
+        PathKind::Lan => "lan",
+        PathKind::Direct => "direct",
+        PathKind::Relay => "relay",
+        PathKind::Other => "other",
+    }
+}
+
+fn phase_key(p: Phase) -> &'static str {
+    match p {
+        Phase::Waiting => "waiting",
+        Phase::Transferring => "transferring",
+        Phase::Finishing => "finishing",
+        Phase::Done => "done",
+    }
+}
+
+// ───────────────────────── 이벤트 내용 ─────────────────────────
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct IdOnly {
+    id: u64,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileItem {
+    pub name: String,
+    pub size: u64,
+    pub path: String,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TicketEv {
+    id: u64,
+    ticket: String,
+    vpn: bool,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RequestEv {
+    id: u64,
+    device: String,
+    code: String,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ReasonEv {
+    id: u64,
+    reason: String,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ConnectingEv {
+    id: u64,
+    secs: u64,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ConnectedEv {
+    id: u64,
+    code: String,
+    device: String,
+    secs: f64,
+    vpn: bool,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct OfferFile {
+    name: String,
+    size: u64,
+    target: String,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct OfferEv {
+    id: u64,
+    files: Vec<OfferFile>,
+    total: u64,
+    folder: String,
+    free: Option<u64>,
+    fs: Option<String>,
+    /// FAT32 드라이브인데 4 GB가 넘는 파일이 있다.
+    fat_problem: bool,
+    has_big_file: bool,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ProgressEv {
+    id: u64,
+    role: Role,
+    done: u64,
+    total: u64,
+    phase: &'static str,
+    /// 최근 3초 평균 (바이트/초). 아직 모르면 None.
+    speed: Option<f64>,
+    eta: Option<f64>,
+    elapsed: Option<f64>,
+    path: Option<&'static str>,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PathEv {
+    id: u64,
+    secs: f64,
+    kind: &'static str,
+    label: &'static str,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct NoticeEv {
+    id: u64,
+    message: String,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DoneFile {
+    name: String,
+    size: u64,
+    ok: bool,
+    saved_as: Option<String>,
+    /// 루트 해시 앞 16글자 (두 PC 화면에서 같은지 비교용).
+    hash: String,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DoneEv {
+    id: u64,
+    role: Role,
+    declined: bool,
+    all_ok: bool,
+    bytes: u64,
+    secs: f64,
+    /// 속도를 말할 만큼 큰 전송일 때만.
+    mb_per_s: Option<f64>,
+    paths: Vec<&'static str>,
+    direct_from: Option<f64>,
+    folder: Option<String>,
+    files: Vec<DoneFile>,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct FailedEv {
+    id: u64,
+    role: Role,
+    message: String,
+    /// 이번 전송의 로그 파일 (화면의 "로그 보기"가 이 파일을 골라 둔 채 탐색기를 연다).
+    log: Option<String>,
+}
+
+// ───────────────────────── 공통 ─────────────────────────
+
+/// 세션 본문을 돌리고, 끝나는 방식(정상·오류·취소)과 상관없이 상대에게 알리고 정리한다.
+pub fn spawn_session(
+    app: AppHandle,
+    id: u64,
+    role: Role,
+    cancel: oneshot::Receiver<()>,
+    ep: Endpoint,
+    log: SessionLog,
+    body: impl Future<Output = Result<()>> + Send + 'static,
+) {
+    tauri::async_runtime::spawn(async move {
+        let outcome = tokio::select! {
+            biased;
+            Ok(()) = cancel => None,
+            r = body => Some(r),
+        };
+        let st = app.state::<App>();
+        let conn = st.with(id, |s| s.conn.take()).flatten();
+        match outcome {
+            None => {
+                log.line("그만둠 (이 PC에서 취소)");
+                if let Some(c) = conn {
+                    c.close(net::CLOSE_CANCELED, b"canceled");
+                }
+                emit(&app, "canceled", IdOnly { id });
+            }
+            Some(Err(e)) => {
+                let message = format!("{e:#}");
+                log.line(&format!("오류: {message}"));
+                if let Some(c) = conn {
+                    c.close(net::CLOSE_ERROR, b"error");
+                }
+                let log_path = log.path().map(|p| p.display().to_string());
+                emit(&app, "failed", FailedEv { id, role, message, log: log_path });
+            }
+            Some(Ok(())) => {}
+        }
+        st.end(id);
+        let rl = net::relay_rate_limited(&ep);
+        if rl > 0 {
+            log.line(&format!("중계 서버 속도 제한 알림: 릴레이 연결 {rl}개에서 받음 (앱 켠 뒤 누적)"));
+        }
+        // 진단은 화면을 막지 않게 끝난 뒤에 남긴다.
+        if let Some(r) = net::net_report_text(&ep, Duration::from_secs(2)).await {
+            log.line("── iroh 진단 리포트 ──");
+            log.line(&r);
+        }
+    });
+}
+
+pub fn log_header(app: &AppHandle, log: &SessionLog, role: Role) {
+    let st = app.state::<App>();
+    log.line(&format!("P2PS 앱 {} / iroh 1.6.0 / {} / {}", p2ps_core::VERSION, std::env::consts::OS, std::env::consts::ARCH));
+    log.line(&format!("역할: {}", role.as_str()));
+    log.line(&format!("기기 ID: {}{}", st.key.public(), if st.temp_key { " (임시 키)" } else { "" }));
+    log.line(&format!("릴레이 목록: {}", st.relays_desc.lock().expect("relays")));
+}
+
+/// 경로 변화 기록 + 지금 경로.
+struct Tracker {
+    current: Arc<Mutex<Option<PathKind>>>,
+    history: Arc<Mutex<Vec<PathChange>>>,
+}
+
+fn track_paths(app: &AppHandle, id: u64, conn: &Connection, start: Instant, log: &SessionLog) -> Tracker {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    net::spawn_path_monitor(conn.clone(), start, tx);
+    let current = Arc::new(Mutex::new(None));
+    let history = Arc::new(Mutex::new(Vec::new()));
+    let (cur2, hist2, log2, app2) = (current.clone(), history.clone(), log.clone(), app.clone());
+    tokio::spawn(async move {
+        while let Some(ch) = rx.recv().await {
+            // 주소는 로그에만 남긴다. 화면(부스 모니터)에는 경로 종류만 보여 준다.
+            log2.line(&format!("[{:>6.2}초] 경로: {} ({})", ch.elapsed.as_secs_f64(), ch.kind.label(), ch.addr));
+            emit(&app2, "path", PathEv { id, secs: ch.elapsed.as_secs_f64(), kind: kind_key(ch.kind), label: ch.kind.label() });
+            *cur2.lock().expect("lock") = Some(ch.kind);
+            hist2.lock().expect("lock").push(ch);
+        }
+    });
+    Tracker { current, history }
+}
+
+/// 0.5초마다 진행률. 속도는 최근 3초 이동 평균, 남은 시간은 그 속도로 추정 (CLI와 같은 계산).
+fn spawn_ticker(
+    app: AppHandle,
+    id: u64,
+    role: Role,
+    progress: Arc<Progress>,
+    current: Arc<Mutex<Option<PathKind>>>,
+    ep: Endpoint,
+    log: SessionLog,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut meter = SpeedMeter::new(SPEED_WINDOW);
+        let mut rate_limit_seen = net::relay_rate_limited(&ep);
+        let mut started: Option<Instant> = None;
+        loop {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let path = *current.lock().expect("lock");
+
+            let rl = net::relay_rate_limited(&ep);
+            if rl > rate_limit_seen {
+                rate_limit_seen = rl;
+                if path == Some(PathKind::Relay) {
+                    log.line("중계 서버가 '속도 제한 중'이라고 알려 옴");
+                    emit(
+                        &app,
+                        "notice",
+                        NoticeEv {
+                            id,
+                            message: "중계 서버가 '속도 제한 중'이라고 알려 왔어요. 공용 중계 서버는 느려요(실측 약 1 Mbps). 직통이 열리면 빨라져요."
+                                .into(),
+                        },
+                    );
+                }
+            }
+
+            let (done, total, phase) = progress.snapshot();
+            if total == 0 || phase == Phase::Waiting {
+                continue;
+            }
+            let now = Instant::now();
+            let since = *started.get_or_insert(now);
+            let speed = match phase {
+                Phase::Transferring if total >= 1_000_000 => meter.sample(now, done),
+                _ => None,
+            };
+            let eta = speed.and_then(|r| progress::eta(total.saturating_sub(done), r)).map(|d| d.as_secs_f64());
+            emit(
+                &app,
+                "progress",
+                ProgressEv {
+                    id,
+                    role,
+                    done,
+                    total,
+                    phase: phase_key(phase),
+                    speed,
+                    eta,
+                    elapsed: Some(now.duration_since(since).as_secs_f64()),
+                    path: path.map(kind_key),
+                },
+            );
+        }
+    })
+}
+
+fn finish_report(app: &AppHandle, id: u64, role: Role, report: &Report, tracker: &Tracker, folder: Option<&Path>, log: &SessionLog) {
+    let hist = tracker.history.lock().expect("lock");
+    let mut paths: Vec<&'static str> = hist.iter().map(|h| kind_key(h.kind)).collect();
+    paths.dedup();
+    let direct_from = match hist.first() {
+        Some(first) if first.kind == PathKind::Relay => {
+            hist.iter().find(|h| matches!(h.kind, PathKind::Lan | PathKind::Direct)).map(|h| h.elapsed.as_secs_f64())
+        }
+        _ => None,
+    };
+    let files: Vec<DoneFile> = report
+        .files
+        .iter()
+        .map(|f| DoneFile {
+            name: f.rel_path.clone(),
+            size: f.size,
+            ok: f.ok,
+            saved_as: f.saved_as.as_ref().map(|p| p.display().to_string()),
+            hash: chunk::hex(&f.root_hash)[..16].to_string(),
+        })
+        .collect();
+    let mb_per_s = report.speed_meaningful().then(|| report.mb_per_s());
+    let secs = report.data_elapsed.as_secs_f64();
+
+    if report.declined {
+        log.line(if role == Role::Send { "받는 쪽에서 받지 않기로 함" } else { "받지 않음" });
+    } else {
+        log.line("── 결과 ──");
+        for f in &report.files {
+            log.line(&format!(
+                "[{}] {} ({}) 루트 해시 {}{}",
+                if f.ok { "성공" } else { "실패" },
+                f.rel_path,
+                progress::human_bytes(f.size),
+                chunk::hex(&f.root_hash),
+                f.saved_as.as_ref().map(|p| format!(" → {}", p.display())).unwrap_or_default()
+            ));
+        }
+        log.line(&format!(
+            "전송량 {} · {secs:.2}초{} · {}",
+            progress::human_bytes(report.bytes),
+            if role == Role::Send { "(받는 쪽 확인까지)" } else { "" },
+            mb_per_s.map(|m| format!("{m:.1} MB/s ({:.0} Mbps)", m * 8.0)).unwrap_or_else(|| "작은 파일이라 속도 생략".into())
+        ));
+        let labels: Vec<&str> = {
+            let mut v: Vec<&str> = hist.iter().map(|h| h.kind.label()).collect();
+            v.dedup();
+            v
+        };
+        log.line(&format!("경로: {}", labels.join(" → ")));
+        if !report.peer_app.is_empty() {
+            log.line(&format!("상대 앱: {}", report.peer_app));
+        }
+
+        let title = match report.files.as_slice() {
+            [] => "(파일 없음)".to_string(),
+            [one] => one.rel_path.clone(),
+            [first, rest @ ..] => format!("{} 외 {}개", first.rel_path, rest.len()),
+        };
+        app.state::<App>().push_recent(RecentItem {
+            role,
+            title,
+            bytes: report.bytes,
+            path: hist.last().map(|h| kind_key(h.kind).to_string()),
+            mbps: mb_per_s.map(|m| m * 8.0),
+            at: chrono::Local::now().format("%-m월 %-d일 %H:%M").to_string(),
+            ok: report.all_ok(),
+        });
+    }
+
+    emit(
+        app,
+        "done",
+        DoneEv {
+            id,
+            role,
+            declined: report.declined,
+            all_ok: report.all_ok(),
+            bytes: report.bytes,
+            secs,
+            mb_per_s,
+            paths,
+            direct_from,
+            folder: folder.map(|p| p.display().to_string()),
+            files,
+        },
+    );
+}
+
+// ───────────────────────── 보내기 (SP) ─────────────────────────
+
+pub fn file_items(paths: &[PathBuf]) -> Result<Vec<FileItem>, String> {
+    let files = transfer::prepare_files(paths).map_err(|e| format!("{e:#}"))?;
+    Ok(files
+        .iter()
+        .map(|f| FileItem { name: f.entry.rel_path.clone(), size: f.entry.size, path: f.path.display().to_string() })
+        .collect())
+}
+
+pub async fn send_body(app: AppHandle, id: u64, ep: Endpoint, mut rx: mpsc::Receiver<Connection>, log: SessionLog) -> Result<()> {
+    let st = app.state::<App>();
+    net::wait_ready(&ep, st.mode).await;
+    let ticket = net::make_ticket(&ep);
+    log.line(&format!("티켓: {ticket}"));
+    emit(&app, "send:ticket", TicketEv { id, ticket, vpn: net::looks_like_vpn(&ep) });
+
+    loop {
+        let Some(conn) = rx.recv().await else { bail!("연결을 기다리다 멈췄어요") };
+        let start = Instant::now();
+        st.with(id, |s| s.conn = Some(conn.clone()));
+        let rp = conn.remote_id();
+        let code = confirm::format_code(confirm::confirm_code(ep.id().as_bytes(), rp.as_bytes()));
+        log.line(&format!("새 기기가 연결을 요청: {rp} / 확인 코드 {code}"));
+        // 승인 전부터 경로를 본다 (L15).
+        let tracker = track_paths(&app, id, &conn, start, &log);
+
+        let (atx, arx) = oneshot::channel();
+        st.with(id, |s| s.approve = Some(atx));
+        emit(&app, "send:request", RequestEv { id, device: rp.fmt_short().to_string(), code });
+        // 답을 기다리는 동안 받는 PC가 포기·종료하면 바로 알아챈다 (L9).
+        let answer: Result<bool, ConnectionError> = tokio::select! {
+            a = arx => Ok(a.unwrap_or(false)),
+            err = conn.closed() => Err(err),
+        };
+        st.with(id, |s| s.approve = None);
+        match answer {
+            Err(err) => {
+                let reason = net::explain_close(&err);
+                log.line(&format!("승인 전에 연결이 끊김: {reason}"));
+                st.with(id, |s| s.conn = None);
+                emit(&app, "send:request-gone", ReasonEv { id, reason });
+                continue;
+            }
+            Ok(false) => {
+                log.line("거절함");
+                conn.close(net::CLOSE_REJECTED, b"rejected");
+                st.with(id, |s| s.conn = None);
+                emit(&app, "send:rejected", IdOnly { id });
+                continue;
+            }
+            Ok(true) => {}
+        }
+
+        // 허용: 이제 다른 연결은 받지 않는다.
+        *st.inbox.lock().expect("inbox") = None;
+        while let Ok(other) = rx.try_recv() {
+            other.close(net::CLOSE_REJECTED, net::REJECT_BUSY);
+        }
+        let paths = st
+            .with(id, |s| {
+                s.busy = true;
+                s.files.clone()
+            })
+            .unwrap_or_default();
+        log.line("허용함. 보낼 파일:");
+        let files = Arc::new(transfer::prepare_files(&paths)?);
+        for f in files.iter() {
+            log.line(&format!("  - {} ({})", f.entry.rel_path, progress::human_bytes(f.entry.size)));
+        }
+        emit(&app, "send:approved", IdOnly { id });
+
+        let progress = Arc::new(Progress::default());
+        let ticker = spawn_ticker(app.clone(), id, Role::Send, progress.clone(), tracker.current.clone(), ep.clone(), log.clone());
+        let result = transfer::send(&conn, files, progress).await;
+        ticker.abort();
+        return match result {
+            Ok(report) => {
+                conn.close(net::CLOSE_OK, b"done");
+                st.with(id, |s| s.conn = None);
+                finish_report(&app, id, Role::Send, &report, &tracker, None, &log);
+                Ok(())
+            }
+            Err(e) => Err(e.context("보내지 못했어요")),
+        };
+    }
+}
+
+// ───────────────────────── 받기 (RP) ─────────────────────────
+
+/// 붙여 넣은 글(티켓만, 또는 CLI 명령어 한 줄)에서 티켓을 찾는다.
+pub fn extract_ticket(text: &str) -> Option<&str> {
+    text.split_whitespace().find(|t| net::looks_like_ticket(t))
+}
+
+pub fn parse_ticket_text(text: &str, my_id: iroh::EndpointId) -> Result<EndpointAddr, String> {
+    let token = extract_ticket(text).ok_or_else(|| {
+        if text.trim().is_empty() {
+            "티켓을 붙여 넣어 주세요.".to_string()
+        } else {
+            "티켓 모양이 아니에요. 보내는 PC 화면의 \"티켓 복사\"로 복사한 글을 통째로 붙여 넣어 주세요.".to_string()
+        }
+    })?;
+    let addr = net::parse_ticket(token).map_err(|e| format!("티켓을 읽지 못했어요. 끝까지 통째로 복사했는지 확인해 주세요. ({e:#})"))?;
+    if addr.id == my_id {
+        return Err("이 PC가 만든 티켓이에요. 받는 PC에 붙여 넣어 주세요. (한 PC에서 시험하려면 CLI에 --temp-key를 붙이거나, 앱을 --temp-key로 하나 더 켜요)".into());
+    }
+    Ok(addr)
+}
+
+/// 오류 사슬 안에 QUIC "시간 초과"가 있는지 (CLI와 같음).
+fn is_timeout(err: &(dyn std::error::Error + 'static)) -> bool {
+    let mut cur = Some(err);
+    while let Some(e) = cur {
+        if matches!(e.downcast_ref::<ConnectionError>(), Some(ConnectionError::TimedOut)) {
+            return true;
+        }
+        cur = e.source();
+    }
+    false
+}
+
+fn gave_up() -> anyhow::Error {
+    anyhow!(
+        "{}초 동안 연결하지 못했어요. 확인해 주세요:\n\
+         · 보내는 PC의 P2PS가 아직 \"받는 PC를 기다리는 중\" 화면인지 (그 화면이 켜져 있을 때만 티켓을 쓸 수 있어요)\n\
+         · 티켓을 끝까지 통째로 복사했는지\n\
+         · 이 PC나 보내는 PC에 VPN이 켜져 있다면 끄고 다시",
+        CONNECT_TIMEOUT.as_secs()
+    )
+}
+
+async fn connect_with_notice(app: &AppHandle, id: u64, ep: &Endpoint, addr: EndpointAddr, start: Instant, log: &SessionLog) -> Result<Connection> {
+    let mut fut = Box::pin(ep.connect(addr.clone(), ALPN));
+    let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + CONNECT_NOTICE_EVERY, CONNECT_NOTICE_EVERY);
+    loop {
+        tokio::select! {
+            r = &mut fut => match r {
+                Ok(c) => return Ok(c),
+                Err(e) if is_timeout(&e) && start.elapsed() + Duration::from_secs(5) < CONNECT_TIMEOUT => {
+                    log.line(&format!("연결 시도 시간 초과 ({:.1}초) → 다시 시도", start.elapsed().as_secs_f64()));
+                    emit(app, "recv:retry", ConnectingEv { id, secs: start.elapsed().as_secs() });
+                    fut = Box::pin(ep.connect(addr.clone(), ALPN));
+                }
+                Err(e) if is_timeout(&e) => return Err(gave_up()),
+                Err(e) => return Err(anyhow::Error::new(e).context("연결하지 못했어요")),
+            },
+            _ = tick.tick() => {
+                let waited = start.elapsed();
+                if waited >= CONNECT_TIMEOUT {
+                    return Err(gave_up());
+                }
+                emit(app, "recv:connecting", ConnectingEv { id, secs: waited.as_secs() });
+            }
+        }
+    }
+}
+
+pub async fn receive_body(app: AppHandle, id: u64, ep: Endpoint, addr: EndpointAddr, out: PathBuf, log: SessionLog) -> Result<()> {
+    let st = app.state::<App>();
+    std::fs::create_dir_all(&out).with_context(|| format!("저장 폴더를 만들 수 없어요: {}", out.display()))?;
+    log.line(&format!("상대 기기 ID: {}", addr.id));
+    log.line(&format!("티켓 주소: {:?}", addr.addrs));
+    log.line(&format!("저장 폴더: {}", out.display()));
+    emit(&app, "recv:connecting", ConnectingEv { id, secs: 0 });
+
+    let start = Instant::now();
+    let conn = connect_with_notice(&app, id, &ep, addr.clone(), start, &log).await?;
+    st.with(id, |s| s.conn = Some(conn.clone()));
+    let code = confirm::format_code(confirm::confirm_code(addr.id.as_bytes(), ep.id().as_bytes()));
+    log.line(&format!("연결됨 ({:.2}초) / 확인 코드 {code}", start.elapsed().as_secs_f64()));
+    emit(
+        &app,
+        "recv:connected",
+        ConnectedEv { id, code, device: addr.id.fmt_short().to_string(), secs: start.elapsed().as_secs_f64(), vpn: net::looks_like_vpn(&ep) },
+    );
+    let tracker = track_paths(&app, id, &conn, start, &log);
+    let progress = Arc::new(Progress::default());
+    let ticker = spawn_ticker(app.clone(), id, Role::Receive, progress.clone(), tracker.current.clone(), ep.clone(), log.clone());
+
+    let user_declined = Arc::new(AtomicBool::new(false));
+    let decide = {
+        let (app, conn, out, declined, log) = (app.clone(), conn.clone(), out.clone(), user_declined.clone(), log.clone());
+        move |v: OfferView<'_>| {
+            let files: Vec<OfferFile> = v
+                .offer
+                .files
+                .iter()
+                .zip(v.targets)
+                .map(|(f, t)| OfferFile { name: f.rel_path.clone(), size: f.size, target: t.display().to_string() })
+                .collect();
+            let total: u64 = files.iter().map(|f| f.size).sum();
+            let (free, fs) = sys::disk_info(&out);
+            let has_big_file = files.iter().any(|f| f.size > sys::FAT32_MAX_FILE);
+            let fat_problem = has_big_file && sys::is_fat(fs.as_deref());
+            log.line(&format!("승인됨. 받을 파일 {}개, 합계 {}", files.len(), progress::human_bytes(total)));
+            for f in &files {
+                log.line(&format!("  - {} ({}) → {}", f.name, progress::human_bytes(f.size), f.target));
+            }
+            log.line(&format!("남은 공간 {:?}, 파일 시스템 {:?}", free, fs));
+            let (otx, orx) = oneshot::channel();
+            app.state::<App>().with(id, |s| s.offer = Some(otx));
+            emit(
+                &app,
+                "recv:offer",
+                OfferEv { id, files, total, folder: out.display().to_string(), free, fs, fat_problem, has_big_file },
+            );
+            async move {
+                // 답을 기다리는 동안 보내는 PC가 그만두면 "안 받기"로 끝내고, 아래에서 이유를 알린다.
+                let answer = tokio::select! {
+                    a = orx => Some(a.unwrap_or(false)),
+                    _ = conn.closed() => None,
+                };
+                let st = app.state::<App>();
+                st.with(id, |s| s.offer = None);
+                match answer {
+                    Some(true) => {
+                        st.with(id, |s| s.busy = true);
+                        log.line("받기 시작");
+                        true
+                    }
+                    Some(false) => {
+                        declined.store(true, Ordering::Relaxed);
+                        false
+                    }
+                    None => false,
+                }
+            }
+        }
+    };
+    let result = transfer::receive(&conn, &out, decide, progress.clone()).await;
+    ticker.abort();
+    match result {
+        Ok(report) if report.declined && !user_declined.load(Ordering::Relaxed) => {
+            let why = conn.close_reason().map(|r| net::explain_close(&r)).unwrap_or_else(|| "보내는 PC와 연결이 끊겼어요".into());
+            Err(anyhow!(why))
+        }
+        Ok(report) => {
+            conn.close(net::CLOSE_OK, b"done");
+            st.with(id, |s| s.conn = None);
+            finish_report(&app, id, Role::Receive, &report, &tracker, Some(&out), &log);
+            Ok(())
+        }
+        Err(e) => {
+            if progress.phase() != Phase::Waiting {
+                Err(anyhow!("{e:#}\n받다 만 임시 파일(.p2ps-part)은 지웠어요."))
+            } else {
+                Err(e)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ticket_from_command_line() {
+        let t = "endpointaalddi4gr5fcl32xp2dulfwhp55qpjzjefugicl7pjt6bohvwxda6ayaenuhi5dqom5c6l3bobztcljrfzzgk3dbpexg4mbon";
+        assert_eq!(extract_ticket(t), Some(t));
+        assert_eq!(extract_ticket(&format!(".\\p2ps.exe receive {t}")), Some(t));
+        assert_eq!(extract_ticket(&format!("  {t}\r\n")), Some(t));
+        assert_eq!(extract_ticket("p2ps receive"), None);
+        assert_eq!(extract_ticket(""), None);
+    }
+}

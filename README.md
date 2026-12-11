@@ -6,9 +6,20 @@ PC끼리 파일을 **서버에 맡기지 않고 바로** 주고받는 도구예�
 - 모든 경로가 종단 간 암호화돼요. 중계 서버도 내용을 볼 수 없어요.
 - 연결 엔진은 [iroh](https://github.com/n0-computer/iroh)(QUIC)를 써요.
 
-> ⚠️ **지금은 부스 시연용 테스트 빌드(CLI)예요.** 코드 서명이 없고, 이후 버전과 호환되지 않아요.
+> ⚠️ **지금은 부스 시연용 테스트 빌드예요.** 코드 서명이 없고, 이후 버전과 호환되지 않아요.
 
-## 사용법 (Windows)
+## 데스크톱 앱 (Windows, v0.2.0~)
+
+GitHub Actions의 `desktop-build` 실행 결과(Artifacts)에서 받을 수 있어요(7일 보관).
+
+- `P2PS_<버전>_x64-setup.exe` — 설치 파일. 관리자 권한 없이 내 계정에만 설치돼요.
+- `P2PS-portable.exe` — 설치 없이 바로 실행 (Windows 10/11에 기본으로 있는 WebView2를 써요).
+
+보내는 PC에서 파일을 고르거나 끌어다 놓으면 티켓이 나와요. 티켓을 받는 PC의 "파일 받기" 칸에 붙여 넣고,
+양쪽 확인 코드가 같으면 보내는 PC에서 허용해요. 앱과 CLI(v0.1.2~)끼리도 주고받을 수 있어요.
+자세한 내용은 [`dist-assets/APP-USAGE-ko.txt`](dist-assets/APP-USAGE-ko.txt).
+
+## CLI 사용법 (Windows)
 
 GitHub Actions의 `windows-build` 실행 결과(Artifacts)에서 `p2ps.exe`를 받을 수 있어요(7일 보관).
 
@@ -34,13 +45,15 @@ GitHub Actions의 `windows-build` 실행 결과(Artifacts)에서 `p2ps.exe`를 �
 |---|---|
 | `crates/p2ps-core` | iroh 연결, 전송 프로토콜(`p2ps/xfer/0`, CBOR), 청크·BLAKE3, 확인 코드, 파일명 안전 규칙, 기기 키, 진행률·속도 계산(CLI·UI 공용) |
 | `crates/p2ps-cli` | 터미널 도구 `p2ps.exe` |
+| `apps/p2ps-desktop` | 데스크톱 앱 (Tauri 2). `src-tauri/`는 Rust, `ui/`는 화면(HTML·CSS·JS, 빌드 도구 없음) |
 | `docs/` | GitHub Pages (`sagalam.github.io/p2ps`). 앱이 읽는 `relays.json` |
 
 ## 보안 메모
 
 - 첫 연결 승인 + 확인 코드로 티켓이 엉뚱한 사람에게 가도 막아요.
 - 받은 파일 이름은 정리해요(경로 탈출 차단, 제어 문자·방향 제어 문자 제거, Windows 예약 이름 처리). Windows에서는 받은 파일에 Mark-of-the-Web을 붙여요.
-- 기기 키는 `%LOCALAPPDATA%\P2PS\device.key`에 Windows DPAPI로 암호화해 저장해요.
+- 기기 키는 `%LOCALAPPDATA%\P2PS\device.key`(CLI)·`desktop.key`(앱)에 Windows DPAPI로 암호화해 저장해요.
+  앱과 CLI는 키가 달라서 한 PC에서 같이 켜도 기기 ID가 겹치지 않아요.
 - 받는 PC·보내는 PC가 이미 감염된 경우, 일부러 악성 파일을 보내는 경우는 막지 못해요.
 
 ## 라이선스

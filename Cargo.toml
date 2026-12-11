@@ -1,9 +1,9 @@
 [workspace]
 resolver = "3"
-members = ["crates/p2ps-core", "crates/p2ps-cli"]
+members = ["crates/p2ps-core", "crates/p2ps-cli", "apps/p2ps-desktop/src-tauri"]
 
 [workspace.package]
-version = "0.1.2"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.92"
 license = "MIT OR Apache-2.0"

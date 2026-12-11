@@ -1,0 +1,52 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "P2PS",
+  "mainBinaryName": "P2PS",
+  "identifier": "io.github.sagalam.p2ps",
+  "build": {
+    "frontendDist": "../ui"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [
+      {
+        "label": "main",
+        "title": "P2PS",
+        "width": 1000,
+        "height": 700,
+        "minWidth": 760,
+        "minHeight": 580,
+        "center": true,
+        "dragDropEnabled": true
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["nsis"],
+    "publisher": "sagalam",
+    "copyright": "© 2026 sagalam · MIT OR Apache-2.0",
+    "category": "Utility",
+    "shortDescription": "PC끼리 파일을 바로 주고받기",
+    "longDescription": "P2PS는 두 PC를 직접 연결해 파일을 주고받는 앱입니다. 직통 연결이 안 되면 중계 서버를 거칩니다.",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.png",
+      "icons/icon.ico"
+    ],
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser",
+        "languages": ["Korean"],
+        "installerIcon": "icons/icon.ico",
+        "headerImage": "icons/nsis-header.bmp",
+        "sidebarImage": "icons/nsis-sidebar.bmp"
+      }
+    }
+  }
+}

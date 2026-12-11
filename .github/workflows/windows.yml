@@ -35,8 +35,8 @@ jobs:
           key: windows-cargo-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
           restore-keys: windows-cargo-
 
-      - name: 테스트 (DPAPI 기기 키 테스트 포함)
-        run: cargo test --workspace --locked
+      - name: 테스트 (DPAPI 기기 키 테스트 포함, 앱은 desktop-build에서)
+        run: cargo test -p p2ps-core -p p2ps-cli --locked
 
       - name: 릴리스 빌드 (C 런타임 정적 링크, .cargo/config.toml)
         run: cargo build --release -p p2ps-cli --locked

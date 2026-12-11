@@ -15,3 +15,6 @@ p2ps-log-*.txt
 *.swp
 .DS_Store
 Thumbs.db
+
+# Tauri가 빌드할 때 만드는 스키마
+apps/p2ps-desktop/src-tauri/gen/

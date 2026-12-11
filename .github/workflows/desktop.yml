@@ -1,0 +1,84 @@
+name: desktop-build
+
+# 데스크톱 앱(Tauri) 설치 파일을 만든다. 결과는 Artifacts에 7일만 두고, 릴리스는 만들지 않는다.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Rust 설치 (rust-toolchain.toml 버전)
+        shell: pwsh
+        run: |
+          rustup show active-toolchain
+          rustc --version
+
+      - name: 빌드 캐시
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: windows-desktop-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: windows-desktop-
+
+      - name: tauri-cli 캐시
+        id: tauri-cli
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/cargo-tauri.exe
+          key: tauri-cli-2.13.0-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}
+
+      - name: tauri-cli 설치 (2.13.0 고정)
+        if: steps.tauri-cli.outputs.cache-hit != 'true'
+        run: cargo install tauri-cli --version 2.13.0 --locked
+
+      - name: 테스트 (앱)
+        run: cargo test -p p2ps-desktop --locked
+
+      - name: 설치 파일 빌드 (NSIS, C 런타임 정적 링크)
+        working-directory: apps/p2ps-desktop/src-tauri
+        run: cargo tauri build --ci
+
+      - name: 묶기 + SHA-256
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          $setup = Get-ChildItem target/release/bundle/nsis/*-setup.exe | Select-Object -First 1
+          if (-not $setup) { throw "NSIS 설치 파일이 없어요" }
+          Copy-Item $setup.FullName dist/
+          $exe = @("target/release/P2PS.exe", "target/release/p2ps-desktop.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $exe) { throw "앱 실행 파일이 없어요" }
+          Copy-Item $exe dist/P2PS-portable.exe
+          Copy-Item dist-assets/APP-USAGE-ko.txt dist/
+          $lines = @()
+          foreach ($f in Get-ChildItem dist/*.exe) {
+            $h = (Get-FileHash $f.FullName -Algorithm SHA256).Hash.ToLower()
+            $lines += "$h  $($f.Name)"
+          }
+          $lines | Out-File -Encoding ascii dist/SHA256SUMS.txt
+          Get-Content dist/SHA256SUMS.txt
+          "### 데스크톱 앱 SHA-256`n``````n$($lines -join "`n")`n``````" | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
+
+      - name: 설치 파일 올리기 (7일 보관, 릴리스는 만들지 않음)
+        uses: actions/upload-artifact@v6
+        with:
+          name: p2ps-desktop-windows-x64-${{ github.sha }}
+          path: dist/
+          retention-days: 7
+          if-no-files-found: error

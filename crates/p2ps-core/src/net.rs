@@ -20,6 +20,10 @@ pub const CLOSE_REJECTED: VarInt = VarInt::from_u32(2);
 pub const CLOSE_ERROR: VarInt = VarInt::from_u32(3);
 /// 사용자가 그만둠 (Ctrl+C, 나중 UI의 [취소]). 상대에게 바로 알린다 (v0.1.2~).
 pub const CLOSE_CANCELED: VarInt = VarInt::from_u32(4);
+/// `CLOSE_REJECTED`의 이유: 보내는 쪽이 지금 보내는 중이 아님 (지난 티켓).
+pub const REJECT_NOT_SENDING: &[u8] = b"not-sending";
+/// `CLOSE_REJECTED`의 이유: 보내는 쪽이 이미 다른 PC와 주고받는 중.
+pub const REJECT_BUSY: &[u8] = b"busy";
 
 /// 네트워크 동작 방식.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -222,6 +226,13 @@ pub fn relay_rate_limited(ep: &Endpoint) -> u64 {
 /// 연결 종료 이유를 사람이 읽을 문장으로.
 pub fn explain_close(err: &ConnectionError) -> String {
     match err {
+        // 데스크톱 앱(v0.2.0~)은 보내는 중이 아닐 때·다른 PC와 주고받는 중일 때 들어온 연결을 이유와 함께 거절한다.
+        ConnectionError::ApplicationClosed(c) if c.error_code == CLOSE_REJECTED && &c.reason[..] == REJECT_NOT_SENDING => {
+            "보내는 PC가 지금은 보내는 중이 아니에요. 보내는 PC에서 파일을 고른 뒤 새로 나온 티켓을 받아 주세요".into()
+        }
+        ConnectionError::ApplicationClosed(c) if c.error_code == CLOSE_REJECTED && &c.reason[..] == REJECT_BUSY => {
+            "보내는 PC가 다른 PC와 주고받는 중이에요. 끝난 뒤에 다시 해 주세요".into()
+        }
         ConnectionError::ApplicationClosed(c) if c.error_code == CLOSE_REJECTED => "보내는 PC가 연결을 거절했어요".into(),
         ConnectionError::ApplicationClosed(c) if c.error_code == CLOSE_CANCELED => "상대가 전송을 그만뒀어요 (Ctrl+C 또는 취소)".into(),
         ConnectionError::ApplicationClosed(c) if c.error_code == CLOSE_ERROR => {

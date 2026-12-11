@@ -1,0 +1,32 @@
+[package]
+name = "p2ps-desktop"
+description = "P2PS 데스크톱 앱 (Tauri 2)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "p2ps-desktop"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2.8.0", features = [] }
+
+[dependencies]
+p2ps-core = { path = "../../../crates/p2ps-core" }
+iroh.workspace = true
+tokio.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+# 창 아이콘을 테마에 따라 바꾸려면 PNG를 읽어야 한다 (image-png)
+tauri = { version = "2.13.0", features = ["image-png"] }
+tauri-plugin-dialog = "2.9.0"
+tauri-plugin-single-instance = "2.5.5"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
