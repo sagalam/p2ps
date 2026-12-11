@@ -409,6 +409,7 @@ fn finish_report(app: &AppHandle, id: u64, role: Role, report: &Report, tracker:
             [first, rest @ ..] => format!("{} 외 {}개", first.rel_path, rest.len()),
         };
         app.state::<App>().push_recent(RecentItem {
+            id: 0,
             role,
             title,
             bytes: report.bytes,

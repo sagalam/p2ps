@@ -88,6 +88,11 @@
 [hidden] { display: none !important; }
 
 html, body { height: 100%; }
+/* 터치스크린·터치패드로 끌 때 화면 전체가 고무줄처럼 밀려 빈 칸이 보이는 것(WebView2 탄성 스크롤)을 막는다 */
+html, body { overscroll-behavior: none; }
+main { overscroll-behavior: contain; }
+/* 로고·버튼·링크를 끌어서 반투명 그림이 따라다니지 않게 */
+svg, img, a, button { -webkit-user-drag: none; user-drag: none; }
 body {
   margin: 0;
   background: var(--bg);
@@ -219,7 +224,7 @@ main { flex: 1; overflow: auto; }
 .dropzone.over { border-color: var(--primary); background: var(--primary-soft); }
 .field-label { font-size: 13px; font-weight: 600; color: var(--text-2); }
 .ticket-input {
-  resize: none; min-height: 64px; padding: 10px 12px; border: 1px solid var(--input-border); border-radius: 10px;
+  resize: none; min-height: 64px; max-height: 120px; field-sizing: content; padding: 10px 12px; border: 1px solid var(--input-border); border-radius: 10px;
   background: var(--surface); font-family: var(--mono); font-size: 13px; line-height: 1.4; word-break: break-all;
 }
 .ticket-input:focus { outline: 2px solid var(--recv-fg); outline-offset: 0; border-color: transparent; }
@@ -233,7 +238,9 @@ main { flex: 1; overflow: auto; }
 .recent-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 9px 0; border-top: 1px solid var(--divider); flex-wrap: wrap; }
 .recent-left { display: flex; align-items: center; gap: 10px; min-width: 0; flex: 1; }
 .recent-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
-.recent-right { display: flex; gap: 12px; font-size: 13px; color: var(--muted); flex-wrap: wrap; }
+.recent-right { display: flex; align-items: center; gap: 12px; font-size: 13px; color: var(--muted); flex-wrap: wrap; }
+.recent-x { width: 28px; height: 28px; margin-left: 2px; border: 0; border-radius: 8px; background: none; color: var(--muted); font-size: 18px; line-height: 1; cursor: pointer; flex: none; }
+.recent-x:hover { background: var(--surface-2); color: var(--danger-fg); }
 .tag { font-size: 12px; font-weight: 600; padding: 2px 8px; border-radius: 6px; flex: none; }
 .tag.send { color: var(--primary-fg); background: var(--primary-soft); }
 .tag.receive { color: var(--recv-fg); background: var(--recv-soft); }

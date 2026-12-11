@@ -239,6 +239,13 @@ fn open_logs(app: AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
+fn remove_recent(app: AppHandle, id: u64) -> Vec<RecentItem> {
+    let st = app.state::<App>();
+    st.remove_recent(id);
+    st.ui.lock().expect("ui").recent.clone()
+}
+
+#[tauri::command]
 fn clear_recent(app: AppHandle) {
     app.state::<App>().update_ui(|u| u.recent.clear());
 }
@@ -313,6 +320,7 @@ fn main() {
             cancel,
             open_path,
             open_logs,
+            remove_recent,
             clear_recent,
             keep_open,
             quit_app,

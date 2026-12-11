@@ -67,6 +67,9 @@ impl NetStatus {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RecentItem {
+    /// 한 줄씩 지울 때 쓰는 번호 (v0.2.0 첫 빌드의 기록에는 없어서 읽을 때 채운다).
+    #[serde(default)]
+    pub id: u64,
     pub role: Role,
     pub title: String,
     pub bytes: u64,
@@ -184,11 +187,23 @@ impl App {
         save_ui(&self.data_dir, &g);
     }
 
-    pub fn push_recent(&self, item: RecentItem) {
+    pub fn push_recent(&self, mut item: RecentItem) {
         self.update_ui(|u| {
+            item.id = u.recent.iter().map(|r| r.id).max().unwrap_or(0) + 1;
             u.recent.insert(0, item);
             u.recent.truncate(RECENT_MAX);
         });
+    }
+
+    /// 최근 전송 한 줄 지우기. 지웠으면 true.
+    pub fn remove_recent(&self, id: u64) -> bool {
+        let mut removed = false;
+        self.update_ui(|u| {
+            let before = u.recent.len();
+            u.recent.retain(|r| r.id != id);
+            removed = u.recent.len() != before;
+        });
+        removed
     }
 }
 
@@ -197,7 +212,21 @@ fn ui_path(dir: &Path) -> PathBuf {
 }
 
 fn load_ui(dir: &Path) -> UiState {
-    std::fs::read(ui_path(dir)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    let mut ui: UiState = std::fs::read(ui_path(dir)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    fill_recent_ids(&mut ui.recent);
+    ui
+}
+
+/// 번호가 없거나 겹치는 기록에 번호를 새로 붙인다 (최신 줄이 가장 큰 번호).
+fn fill_recent_ids(recent: &mut [RecentItem]) {
+    let mut seen = std::collections::HashSet::new();
+    if recent.iter().all(|r| r.id != 0 && seen.insert(r.id)) {
+        return;
+    }
+    let n = recent.len() as u64;
+    for (i, r) in recent.iter_mut().enumerate() {
+        r.id = n - i as u64;
+    }
 }
 
 fn save_ui(dir: &Path, ui: &UiState) {
@@ -208,5 +237,34 @@ fn save_ui(dir: &Path, ui: &UiState) {
         if std::fs::write(&tmp, b).is_ok() {
             let _ = std::fs::rename(&tmp, ui_path(dir));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn item(id: u64) -> RecentItem {
+        RecentItem { id, role: Role::Send, title: "a".into(), bytes: 1, path: None, mbps: None, at: String::new(), ok: true }
+    }
+
+    #[test]
+    fn old_records_get_ids() {
+        let mut v = vec![item(0), item(0), item(0)];
+        fill_recent_ids(&mut v);
+        assert_eq!(v.iter().map(|r| r.id).collect::<Vec<_>>(), vec![3, 2, 1]);
+        let mut w = vec![item(5), item(5)];
+        fill_recent_ids(&mut w);
+        assert_eq!(w.iter().map(|r| r.id).collect::<Vec<_>>(), vec![2, 1]);
+        let mut ok = vec![item(9), item(4)];
+        fill_recent_ids(&mut ok);
+        assert_eq!(ok.iter().map(|r| r.id).collect::<Vec<_>>(), vec![9, 4]);
+    }
+
+    #[test]
+    fn old_json_without_id_parses() {
+        let j = r#"{"noticeAck":true,"recent":[{"role":"send","title":"x","bytes":5,"path":"lan","mbps":1.0,"at":"12월 11일 10:48","ok":true}]}"#;
+        let ui: UiState = serde_json::from_str(j).unwrap();
+        assert_eq!(ui.recent[0].id, 0);
     }
 }

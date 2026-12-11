@@ -212,7 +212,11 @@ function renderRecent(list) {
       el('div', { class: 'recent-right' },
         r.path ? el('span', { class: 'path-text', 'data-kind': r.path, text: KIND_LABEL[r.path] || r.path }) : null,
         r.mbps != null ? el('span', { text: `${Math.round(r.mbps)} Mbps` }) : null,
-        el('span', { text: r.at }))));
+        el('span', { text: r.at }),
+        el('button', {
+          type: 'button', class: 'recent-x', title: '이 기록 지우기', 'aria-label': `${r.title} 기록 지우기`, text: '×',
+          onclick: async () => renderRecent(await invoke('remove_recent', { id: r.id })),
+        }))));
   }
 }
 
