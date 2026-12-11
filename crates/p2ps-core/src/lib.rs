@@ -33,6 +33,10 @@ pub const ALPN_PUSH: &[u8] = b"p2ps/push/0";
 /// 신뢰하는 기기 신청·수락·해제 (v0.3.0~, 데스크톱 앱).
 pub const ALPN_TRUST: &[u8] = b"p2ps/trust/0";
 
+/// 속도 시험 (v0.4.0~, 데스크톱 앱): 파일 없이 메모리의 무작위 데이터를 보내고, 받는 쪽은 버린다.
+/// 디스크를 빼고 네트워크·QUIC 설정만 재기 위한 것.
+pub const ALPN_BENCH: &[u8] = b"p2ps/bench/0";
+
 /// HELLO에 넣는 minor 버전.
 pub const PROTOCOL_MINOR: u32 = 0;
 

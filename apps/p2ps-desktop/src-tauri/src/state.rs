@@ -96,6 +96,12 @@ pub struct UiState {
     /// 신뢰하는 기기 (만료된 것도 "만료됨"으로 남긴다).
     #[serde(default)]
     pub trusted: Vec<TrustEntry>,
+    /// 설정 (v0.4.0): 신뢰 기본 기간·트레이·알림·전송 방식·메인 화면.
+    #[serde(default)]
+    pub prefs: crate::prefs::Prefs,
+    /// 속도 시험 결과 (최근 30개, 최신이 앞).
+    #[serde(default)]
+    pub bench: Vec<crate::bench::BenchResult>,
 }
 
 impl UiState {
@@ -171,6 +177,9 @@ impl App {
         let mut g = self.session.lock().expect("session lock");
         if g.is_some() {
             return Err("이미 다른 전송이 진행 중이에요. 끝내거나 그만둔 뒤에 다시 해 주세요.".into());
+        }
+        if crate::bench::busy() {
+            return Err("속도 시험 중이에요. 끝난 뒤에 다시 해 주세요.".into());
         }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
@@ -271,12 +280,13 @@ impl App {
         self.ui.lock().expect("ui lock").trusted.iter().find(|t| t.id == id && t.expires > now).cloned()
     }
 
-    /// 신뢰하는 기기로 넣거나(새로) 다시 7일로 늘린다. 받는 방식 설정은 그대로.
+    /// 신뢰하는 기기로 넣거나(새로, 기본 기간) 그 기기의 기간만큼 다시 늘린다. 받는 방식·기간 설정은 그대로.
     pub fn trust_upsert(&self, id: &str, name: &str, app: &str) {
         let now = trust::now();
         self.update_ui(|u| {
+            let default_days = u.prefs.trust_days;
             if let Some(t) = u.trusted.iter_mut().find(|t| t.id == id) {
-                t.expires = trust::expiry_from(now);
+                t.expires = trust::expiry_from(now, t.days);
                 if !name.is_empty() {
                     t.name = name.to_string();
                 }
@@ -286,13 +296,21 @@ impl App {
             } else {
                 u.trusted.insert(
                     0,
-                    TrustEntry { id: id.into(), name: name.into(), app: app.into(), since: now, expires: trust::expiry_from(now), auto_accept: false },
+                    TrustEntry {
+                        id: id.into(),
+                        name: name.into(),
+                        app: app.into(),
+                        since: now,
+                        expires: trust::expiry_from(now, default_days),
+                        auto_accept: false,
+                        days: default_days,
+                    },
                 );
             }
         });
     }
 
-    /// 전송에 성공했을 때: 기간이 남은 신뢰하는 기기면 다시 7일 (U16). 만료된 기기는 다시 신청해야 한다.
+    /// 전송에 성공했을 때: 기간이 남은 신뢰하는 기기면 그 기기의 기간만큼 다시 (U16, 무제한은 그대로). 만료된 기기는 다시 신청해야 한다.
     pub fn trust_renew(&self, id: &str, name: &str) -> bool {
         if self.trusted_valid(id).is_none() {
             return false;
@@ -309,6 +327,17 @@ impl App {
             removed = before != u.trusted.len();
         });
         removed
+    }
+
+    /// 기간 바꾸기: 지금부터 새 기간 (0 = 무제한).
+    pub fn trust_set_days(&self, id: &str, days: u32) {
+        let now = trust::now();
+        self.update_ui(|u| {
+            if let Some(t) = u.trusted.iter_mut().find(|t| t.id == id) {
+                t.days = days;
+                t.expires = trust::expiry_from(now, days);
+            }
+        });
     }
 
     pub fn trust_set_auto(&self, id: &str, auto: bool) {

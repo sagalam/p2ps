@@ -30,8 +30,8 @@ pub async fn ensure_endpoint(app: &AppHandle) -> Result<Endpoint, String> {
             };
             *st.relays_desc.lock().expect("relays") = relays.describe();
             // 끌어 받기(티켓) + 밀어 받기 + 신뢰하는 기기
-            let alpns = vec![p2ps_core::ALPN.to_vec(), p2ps_core::ALPN_PUSH.to_vec(), p2ps_core::ALPN_TRUST.to_vec()];
-            let ep = net::bind_with_alpns(st.key.clone(), st.mode, &relays, alpns).await.map_err(|e| format!("{e:#}"))?;
+            // 끌어 받기(티켓) + 밀어 받기 + 신뢰하는 기기 + 속도 시험
+            let ep = net::bind_with_alpns(st.key.clone(), st.mode, &relays, crate::prefs::alpns()).await.map_err(|e| format!("{e:#}"))?;
             crate::nearby::start(app, &ep);
             tauri::async_runtime::spawn(accept_loop(app.clone(), ep.clone()));
             tauri::async_runtime::spawn(watch_status(app.clone(), ep.clone()));
@@ -57,7 +57,12 @@ async fn accept_loop(app: AppHandle, ep: Endpoint) {
         let app = app.clone();
         let ep = ep.clone();
         tauri::async_runtime::spawn(async move {
-            let conn: Connection = match incoming.await {
+            // 지금 전송 방식(혼잡 제어·창)으로 받는다. 설정을 바꾸면 다음 연결부터 바로 적용된다.
+            let accepting = match incoming.accept_with(crate::prefs::server_config(&app, &ep)) {
+                Ok(a) => a,
+                Err(_) => return,
+            };
+            let conn: Connection = match accepting.await {
                 Ok(c) => c,
                 Err(_) => return,
             };
@@ -65,11 +70,19 @@ async fn accept_loop(app: AppHandle, ep: Endpoint) {
                 crate::trust::handle_incoming(app, ep, conn).await;
                 return;
             }
+            if conn.alpn() == p2ps_core::ALPN_BENCH {
+                crate::bench::handle_incoming(app, conn).await;
+                return;
+            }
             if conn.alpn() == p2ps_core::ALPN_PUSH {
                 accept_push(app, ep, conn);
                 return;
             }
             let st = app.state::<App>();
+            if crate::bench::busy() {
+                conn.close(net::CLOSE_REJECTED, net::REJECT_BUSY);
+                return;
+            }
             if matches!(st.current(), Some((sid, Role::Send, _)) if st.with(sid, |s| s.pushing).unwrap_or(false)) {
                 conn.close(net::CLOSE_REJECTED, net::REJECT_BUSY);
                 return;
@@ -101,7 +114,7 @@ pub fn attention(app: &AppHandle) {
 fn accept_push(app: AppHandle, ep: Endpoint, conn: Connection) {
     let st = app.state::<App>();
     let peer_hex = conn.remote_id().to_string();
-    if st.current().is_some() {
+    if st.current().is_some() || crate::bench::busy() {
         conn.close(net::CLOSE_REJECTED, net::REJECT_BUSY);
         return;
     }

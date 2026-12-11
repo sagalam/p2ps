@@ -92,6 +92,51 @@ impl Report {
 }
 
 /// 이 프로그램이 HELLO로 알리는 앱 이름과 별명. 데스크톱 앱이 시작할 때·별명을 바꿀 때 정한다.
+/// 보내는 속도 상한(바이트/초). 0이면 제한 없음. 전송 중에 바꿔도 다음 청크부터 바로 적용된다.
+static RATE_LIMIT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// 보내는 속도 상한 (양보 모드). 혼잡 제어는 건드리지 않고, 앱이 QUIC에 넘기는 속도만 늦춘다 (D4).
+pub fn set_rate_limit(bytes_per_sec: u64) {
+    RATE_LIMIT.store(bytes_per_sec, Ordering::Relaxed);
+}
+
+pub fn rate_limit() -> u64 {
+    RATE_LIMIT.load(Ordering::Relaxed)
+}
+
+/// 데이터 스트림 여러 개가 같이 쓰는 속도 조절기. 다음에 보내도 되는 시각을 하나 두고 차례로 미룬다.
+#[derive(Default)]
+pub struct Pacer {
+    next: Mutex<Option<Instant>>,
+}
+
+impl Pacer {
+    /// `len` 바이트를 보내기 전에 부른다. 상한이 없으면 바로 돌아온다.
+    pub async fn wait(&self, len: u64) {
+        let limit = rate_limit();
+        if limit == 0 {
+            *self.next.lock().expect("pacer") = None;
+            return;
+        }
+        let cost = Duration::from_secs_f64(len as f64 / limit as f64);
+        let start = {
+            let mut next = self.next.lock().expect("pacer");
+            let now = Instant::now();
+            // 오래 쉬었으면 그동안 쌓인 몫은 버린다(한꺼번에 몰아 보내지 않게).
+            let start = match *next {
+                Some(n) if n > now => n,
+                _ => now,
+            };
+            *next = Some(start + cost);
+            start
+        };
+        let now = Instant::now();
+        if start > now {
+            tokio::time::sleep(start - now).await;
+        }
+    }
+}
+
 static LOCAL_IDENTITY: std::sync::RwLock<(String, String)> = std::sync::RwLock::new((String::new(), String::new()));
 
 /// HELLO에 넣을 앱 이름(`p2ps-desktop` 등)과 별명을 정한다. 정하지 않으면 `p2ps-cli`, 별명 없음.
@@ -227,8 +272,10 @@ async fn send_inner(conn: &Connection, files: Arc<Vec<LocalFile>>, progress: Arc
     let hashes = Arc::new(hashes);
 
     let start = Instant::now();
+    let pacer = Arc::new(Pacer::default());
     let mut workers = JoinSet::new();
     for _ in 0..offer.data_streams {
+        let pacer = pacer.clone();
         let conn = conn.clone();
         let queue = queue.clone();
         let files = files.clone();
@@ -255,6 +302,7 @@ async fn send_inner(conn: &Connection, files: Arc<Vec<LocalFile>>, progress: Arc
                 .await??;
                 hashes[&fi].lock().expect("lock")[ci as usize] = hash;
                 let header = ChunkHeader { file_id: lf.entry.file_id, chunk_index: ci, offset, len: len as u32, blake3: hash };
+                pacer.wait(len).await;
                 proto::write_chunk(&mut stream, &header, &data).await?;
                 progress.done.fetch_add(len, Ordering::Relaxed);
             }
@@ -509,4 +557,29 @@ where
     let _ = ctl_tx.finish();
     let _ = tokio::time::timeout(Duration::from_secs(5), conn.closed()).await;
     Ok(report)
+}
+
+#[cfg(test)]
+mod pace_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn pacer_holds_the_rate() {
+        // 상한 4 MB/s, 1 MB씩 6번 → 첫 번째는 바로, 나머지 5번은 0.25초씩 → 약 1.25초
+        set_rate_limit(4_000_000);
+        let p = Pacer::default();
+        let t = Instant::now();
+        for _ in 0..6 {
+            p.wait(1_000_000).await;
+        }
+        let secs = t.elapsed().as_secs_f64();
+        set_rate_limit(0);
+        assert!((1.15..1.6).contains(&secs), "{secs}");
+        // 상한이 없으면 기다리지 않는다
+        let t = Instant::now();
+        for _ in 0..100 {
+            p.wait(10_000_000).await;
+        }
+        assert!(t.elapsed() < Duration::from_millis(50));
+    }
 }

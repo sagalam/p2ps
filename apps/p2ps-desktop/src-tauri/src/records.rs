@@ -106,6 +106,65 @@ pub struct Record {
     /// v0.2.0·v0.2.1이 남긴 기록에서 옮김 (상대 정보·파일 목록 없음).
     #[serde(default)]
     pub legacy: bool,
+    /// 이 PC의 전송 방식 (v0.4.0~). 예: "BBR3 · 창 크게 · 상한 없음"
+    #[serde(default)]
+    pub method: Option<String>,
+    /// 전송 중 잰 QUIC 상태 요약 (v0.4.0~, 설정에서 켰을 때).
+    #[serde(default)]
+    pub quic: Option<QuicSummary>,
+}
+
+/// QUIC 상태 요약: RTT·혼잡 창·잃은 패킷.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct QuicSummary {
+    pub rtt_ms: f64,
+    pub rtt_min_ms: f64,
+    pub rtt_max_ms: f64,
+    pub cwnd_max: u64,
+    pub sent_packets: u64,
+    pub lost_packets: u64,
+    pub loss_pct: f64,
+    pub samples: u32,
+}
+
+/// 전송 중에 QUIC 상태를 모은다.
+#[derive(Default, Clone)]
+pub struct QuicAgg {
+    n: u32,
+    rtt_sum: f64,
+    rtt_min: f64,
+    rtt_max: f64,
+    cwnd_max: u64,
+    sent: u64,
+    lost: u64,
+}
+
+impl QuicAgg {
+    pub fn add(&mut self, rtt_ms: f64, cwnd: u64, sent: u64, lost: u64) {
+        if rtt_ms > 0.0 {
+            self.n += 1;
+            self.rtt_sum += rtt_ms;
+            self.rtt_min = if self.rtt_min == 0.0 { rtt_ms } else { self.rtt_min.min(rtt_ms) };
+            self.rtt_max = self.rtt_max.max(rtt_ms);
+        }
+        self.cwnd_max = self.cwnd_max.max(cwnd);
+        self.sent = self.sent.max(sent);
+        self.lost = self.lost.max(lost);
+    }
+
+    pub fn summary(&self) -> Option<QuicSummary> {
+        (self.n > 0).then(|| QuicSummary {
+            rtt_ms: self.rtt_sum / self.n as f64,
+            rtt_min_ms: self.rtt_min,
+            rtt_max_ms: self.rtt_max,
+            cwnd_max: self.cwnd_max,
+            sent_packets: self.sent,
+            lost_packets: self.lost,
+            loss_pct: if self.sent > 0 { self.lost as f64 * 100.0 / self.sent as f64 } else { 0.0 },
+            samples: self.n,
+        })
+    }
 }
 
 /// v0.2.0·v0.2.1의 최근 전송 한 줄 (옮기기용).
@@ -147,6 +206,8 @@ impl LegacyItem {
             folder: None,
             log: None,
             legacy: true,
+            method: None,
+            quic: None,
         }
     }
 }
@@ -165,6 +226,9 @@ pub struct Draft {
     pub log: Option<String>,
     /// 실패 기록에서 "다시 보내기"로 시작했으면 그 기록 번호 (성공하면 그 실패 기록을 지운다).
     pub resend_of: Option<u64>,
+    /// 이 PC의 전송 방식 (시작할 때 정해짐).
+    pub method: Option<String>,
+    pub quic: QuicAgg,
 }
 
 pub fn now_full() -> String {
@@ -205,6 +269,19 @@ pub fn push_front(list: &mut Vec<Record>, r: Record) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quic_summary() {
+        let mut a = QuicAgg::default();
+        assert!(a.summary().is_none());
+        a.add(10.0, 100_000, 1000, 0);
+        a.add(30.0, 300_000, 3000, 30);
+        let q = a.summary().unwrap();
+        assert_eq!(q.rtt_ms, 20.0);
+        assert_eq!((q.rtt_min_ms, q.rtt_max_ms), (10.0, 30.0));
+        assert_eq!(q.cwnd_max, 300_000);
+        assert!((q.loss_pct - 1.0).abs() < 1e-9);
+    }
 
     #[test]
     fn titles() {

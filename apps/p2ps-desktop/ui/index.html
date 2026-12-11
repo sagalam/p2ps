@@ -50,10 +50,16 @@
     </div>
   </section>
 
-  <!-- 메인 -->
+  <!-- 메인: 칸(위젯)을 프리셋·사용자 지정 순서로 놓는다 (v0.4.0) -->
   <section class="screen" id="screen-home" hidden>
-    <div class="home-grid">
-      <section class="card action-card" id="send-card">
+    <div class="dash-head">
+      <button type="button" class="link-btn" id="dash-edit" title="설정 → 메인 화면">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="8" height="8" rx="2"/><rect x="13" y="3" width="8" height="5" rx="2"/><rect x="13" y="10" width="8" height="11" rx="2"/><rect x="3" y="13" width="8" height="8" rx="2"/></svg>
+        메인 화면 꾸미기
+      </button>
+    </div>
+    <div class="dash" id="dash">
+      <section class="card action-card widget" data-widget="send" id="send-card">
         <div class="card-head">
           <div class="badge-icon send"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 16V4"/><path d="M7 9l5-5 5 5"/><path d="M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3"/></svg></div>
           <div>
@@ -68,7 +74,7 @@
         </div>
       </section>
 
-      <section class="card action-card">
+      <section class="card action-card widget" data-widget="recv" id="recv-card">
         <div class="card-head">
           <div class="badge-icon recv"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v12"/><path d="M7 11l5 5 5-5"/><path d="M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3"/></svg></div>
           <div>
@@ -89,18 +95,63 @@
           <button type="submit" class="btn recv" id="recv-go">받기</button>
         </form>
       </section>
-    </div>
 
-    <section class="card recent-card">
-      <div class="row-between">
-        <h2 class="h-sm">최근 전송</h2>
-        <div class="seg" role="tablist" aria-label="최근 전송 종류">
-          <button type="button" role="tab" class="seg-btn" id="rec-tab-ok" data-which="ok" aria-selected="true">성공 <span id="rec-count-ok"></span></button>
-          <button type="button" role="tab" class="seg-btn" id="rec-tab-fail" data-which="fail" aria-selected="false">실패 <span id="rec-count-fail"></span></button>
+      <section class="card recent-card widget" data-widget="recent" id="recent-card">
+        <div class="row-between">
+          <h2 class="h-sm">최근 전송</h2>
+          <div class="seg" role="tablist" aria-label="최근 전송 종류">
+            <button type="button" role="tab" class="seg-btn" id="rec-tab-ok" data-which="ok" aria-selected="true">성공 <span id="rec-count-ok"></span></button>
+            <button type="button" role="tab" class="seg-btn" id="rec-tab-fail" data-which="fail" aria-selected="false">실패 <span id="rec-count-fail"></span></button>
+          </div>
         </div>
-      </div>
-      <div id="recent-list" class="recent-list" role="tabpanel"></div>
-    </section>
+        <div id="recent-list" class="recent-list" role="tabpanel"></div>
+      </section>
+
+      <section class="card widget" data-widget="nearby" id="w-nearby">
+        <div class="card-head">
+          <div class="badge-icon near"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="2"/><path d="M7.8 7.8a6 6 0 0 0 0 8.4M16.2 7.8a6 6 0 0 1 0 8.4M4.9 4.9a10 10 0 0 0 0 14.2M19.1 4.9a10 10 0 0 1 0 14.2"/></svg></div>
+          <div>
+            <h2>주변 기기</h2>
+            <p class="muted">같은 네트워크에서 탐색을 켠 P2PS예요. [보내기]를 누르면 파일을 고르고 바로 보내요</p>
+          </div>
+        </div>
+        <ul class="dev-list" id="w-nearby-list"></ul>
+      </section>
+
+      <section class="card widget" data-widget="trusted" id="w-trusted">
+        <div class="card-head">
+          <div class="badge-icon trust"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l7 3v6c0 4.5-3 7.5-7 9-4-1.5-7-4.5-7-9V6z"/><path d="M9 12l2 2 4-4"/></svg></div>
+          <div class="grow">
+            <h2>신뢰하는 기기</h2>
+            <p class="muted">상대가 탐색을 꺼 둬도 티켓 없이 보내요</p>
+          </div>
+          <button type="button" class="btn ghost sm" id="w-trusted-manage">관리</button>
+        </div>
+        <ul class="dev-list" id="w-trusted-list"></ul>
+      </section>
+
+      <section class="card widget" data-widget="thispc" id="w-thispc">
+        <div class="card-head">
+          <div class="badge-icon pc"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg></div>
+          <div>
+            <h2>이 PC</h2>
+            <p class="muted">다른 PC 화면에 보이는 이름과 지금 상태예요</p>
+          </div>
+        </div>
+        <div class="kv-grid compact">
+          <span class="muted">이름</span><span class="mono strong" id="w-pc-handle">-</span>
+          <span class="muted">네트워크</span><span id="w-pc-net">-</span>
+          <span class="muted">주변 기기로 탐색</span>
+          <span><select id="w-pc-discover" aria-label="주변 기기로 탐색">
+            <option value="off">꺼짐</option>
+            <option value="ten-minutes">10분 동안</option>
+            <option value="while-open">앱을 켜 둔 동안</option>
+          </select> <span class="muted small" id="w-pc-discover-left"></span></span>
+          <span class="muted">신뢰하는 기기</span><span id="w-pc-trusted">-</span>
+          <span class="muted">전송 방식</span><span id="w-pc-xfer">-</span>
+        </div>
+      </section>
+    </div>
   </section>
 
   <!-- 보내기: 파일 + 티켓 + 기다리기 -->
@@ -292,79 +343,211 @@
     </div>
   </section>
 
-  <!-- 설정 (앱 창 안, 2026-12-11 사용자 결정) -->
+  <!-- 설정 (앱 창 안, 왼쪽 세로 메뉴 — v0.4.0) -->
   <section class="screen" id="screen-settings" hidden>
-    <div class="screen-head">
-      <div>
-        <h1>설정</h1>
-        <p class="muted">이 PC의 P2PS 설정이에요</p>
-      </div>
-      <button type="button" class="btn ghost" id="settings-close">돌아가기</button>
-    </div>
-    <div class="tabs" role="tablist" aria-label="설정">
-      <button type="button" role="tab" class="tab" data-tab="general" aria-selected="true">일반</button>
-      <button type="button" role="tab" class="tab" data-tab="nearby" aria-selected="false">주변 기기</button>
-      <button type="button" role="tab" class="tab" data-tab="trusted" aria-selected="false">신뢰하는 기기</button>
-      <button type="button" role="tab" class="tab" data-tab="about" aria-selected="false">정보</button>
-    </div>
+    <div class="settings-layout">
+      <nav class="settings-nav" role="tablist" aria-label="설정" aria-orientation="vertical">
+        <div class="nav-title">설정</div>
+        <div class="nav-group">앱</div>
+        <button type="button" role="tab" class="tab nav-item" data-tab="general" aria-selected="true"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h10"/></svg><span>일반</span></button>
+        <button type="button" role="tab" class="tab nav-item" data-tab="home" aria-selected="false"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="8" height="8" rx="2"/><rect x="13" y="3" width="8" height="5" rx="2"/><rect x="13" y="10" width="8" height="11" rx="2"/><rect x="3" y="13" width="8" height="8" rx="2"/></svg><span>메인 화면</span></button>
+        <button type="button" role="tab" class="tab nav-item" data-tab="notify" aria-selected="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 16V11a6 6 0 0 1 12 0v5l2 2H4z"/><path d="M10 20a2 2 0 0 0 4 0"/></svg><span>알림·트레이</span></button>
+        <div class="nav-group">기기</div>
+        <button type="button" role="tab" class="tab nav-item" data-tab="nearby" aria-selected="false"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="2"/><path d="M7.8 7.8a6 6 0 0 0 0 8.4M16.2 7.8a6 6 0 0 1 0 8.4M4.9 4.9a10 10 0 0 0 0 14.2M19.1 4.9a10 10 0 0 1 0 14.2"/></svg><span>주변 기기</span></button>
+        <button type="button" role="tab" class="tab nav-item" data-tab="trusted" aria-selected="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l7 3v6c0 4.5-3 7.5-7 9-4-1.5-7-4.5-7-9V6z"/><path d="M9 12l2 2 4-4"/></svg><span>신뢰하는 기기</span></button>
+        <div class="nav-group">고급</div>
+        <button type="button" role="tab" class="tab nav-item" data-tab="xfer" aria-selected="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 17h12M13 13l4 4-4 4"/><path d="M20 7H8M11 3L7 7l4 4"/></svg><span>전송 방식</span></button>
+        <button type="button" role="tab" class="tab nav-item" data-tab="about" aria-selected="false"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v6M12 7.5v.5"/></svg><span>정보</span></button>
+        <div class="nav-spacer"></div>
+        <button type="button" class="nav-back" id="settings-close">← 돌아가기</button>
+      </nav>
 
-    <section class="card settings-panel" data-panel="general">
-      <div class="set-row">
-        <div class="set-label"><strong>받은 파일 저장 위치</strong><span class="muted small">받기 화면의 기본 폴더예요</span></div>
-        <div class="set-value"><span class="folder-path" id="set-out-dir"></span><button type="button" class="btn ghost sm" id="set-change-dir">바꾸기</button></div>
-      </div>
-      <div class="set-row">
-        <div class="set-label"><strong>로그</strong><span class="muted small">전송마다 하나, 최근 30개. IP 주소가 들어 있으니 공개하지 마세요</span></div>
-        <div class="set-value"><button type="button" class="btn ghost sm" id="set-open-logs">로그 폴더 열기</button></div>
-      </div>
-      <div class="set-row">
-        <div class="set-label"><strong>최근 전송 기록</strong><span class="muted small">성공·실패 각각 20개까지 남아요. 부스 PC는 끝나고 지워 주세요</span></div>
-        <div class="set-value"><button type="button" class="btn ghost sm" id="set-clear-ok">성공 기록 지우기</button><button type="button" class="btn ghost sm" id="set-clear-fail">실패 기록 지우기</button></div>
-      </div>
-    </section>
-
-    <section class="card settings-panel" data-panel="nearby" hidden>
-      <div class="set-row column">
-        <div class="set-label"><strong>기기 별명</strong><span class="muted small">상대 화면에 <b>별명@기기 ID 앞 6글자</b>로 보여요. 1~20자, @는 못 써요. 비우면 P2PS로 보여요</span></div>
-        <div class="name-edit">
-          <input type="text" id="set-nickname" maxlength="20" autocomplete="off" spellcheck="false" placeholder="예: 민수 노트북">
-          <button type="button" class="btn primary sm" id="set-save-name">저장</button>
+      <div class="settings-content">
+        <div class="settings-head">
+          <h1 id="settings-title">일반</h1>
+          <button type="button" class="icon-btn" id="settings-x" aria-label="설정 닫기" title="닫기 (Esc)">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>
+          </button>
         </div>
-        <div class="handle-preview">상대에게 보이는 이름 <span class="mono handle" id="set-handle-preview"></span></div>
-        <p class="muted small">별명은 누구나 같은 걸 쓸 수 있어요. 처음 연결할 때는 꼭 양쪽 화면의 <b>확인 코드 6자리</b>를 비교하세요.</p>
-      </div>
-      <div class="set-row">
-        <div class="set-label"><strong>주변 기기로 탐색</strong><span class="muted small">켜 두면 같은 네트워크의 P2PS 목록에 이 PC가 보이고, 티켓 없이 파일을 받을 수 있어요. 받을 때마다 받을지 물어봐요</span></div>
-        <div class="set-value">
-          <select id="set-discover" aria-label="주변 기기로 탐색">
-            <option value="off">꺼짐</option>
-            <option value="ten-minutes">10분 동안</option>
-            <option value="while-open">앱을 켜 둔 동안</option>
-          </select>
-        </div>
-      </div>
-      <p class="muted small" id="set-discover-note">꺼져 있어도 다른 PC는 볼 수 있어요. 앱을 다시 켜면 꺼짐으로 돌아가요.</p>
-    </section>
 
-    <section class="card settings-panel" data-panel="trusted" hidden>
-      <div class="row-between">
-        <div class="set-label"><strong>신뢰하는 기기</strong><span class="muted small">서로 신뢰하는 기기끼리는 티켓 없이 보낼 수 있어요. 7일 동안 유지되고, 서로 주고받을 때마다 다시 7일이 돼요</span></div>
-        <button type="button" class="btn primary sm" id="trust-add">+ 기기 추가</button>
-      </div>
-      <ul class="dev-list trust-list" id="trust-list"></ul>
-      <p class="muted small">받는 방식: <b>수락 후 받기</b>는 받을 때마다 물어봐요. <b>바로 받기</b>는 묻지 않고 저장 위치에 바로 받아요 (저장 공간이 모자라면 물어봐요).</p>
-    </section>
+        <section class="settings-panel" data-panel="general">
+          <div class="set-row">
+            <div class="set-label"><strong>받은 파일 저장 위치</strong><span class="muted small">받기 화면과 티켓 없이 받을 때 쓰는 폴더예요</span></div>
+            <div class="set-value"><span class="folder-path" id="set-out-dir"></span><button type="button" class="btn ghost sm" id="set-change-dir">바꾸기</button></div>
+          </div>
+          <div class="set-row">
+            <div class="set-label"><strong>로그</strong><span class="muted small">전송마다 하나, 최근 30개. IP 주소가 들어 있으니 공개하지 마세요</span></div>
+            <div class="set-value"><button type="button" class="btn ghost sm" id="set-open-logs">로그 폴더 열기</button></div>
+          </div>
+          <div class="set-row">
+            <div class="set-label"><strong>최근 전송 기록</strong><span class="muted small">성공·실패 각각 20개까지 남아요. 부스 PC는 끝나고 지워 주세요</span></div>
+            <div class="set-value"><button type="button" class="btn ghost sm" id="set-clear-ok">성공 기록 지우기</button><button type="button" class="btn ghost sm" id="set-clear-fail">실패 기록 지우기</button></div>
+          </div>
+        </section>
 
-    <section class="card settings-panel" data-panel="about" hidden>
-      <div class="kv-grid">
-        <span class="muted">버전</span><span id="about-version"></span>
-        <span class="muted">이 PC</span><span class="mono" id="about-handle"></span>
-        <span class="muted">전체 기기 ID</span><span class="id-line"><span class="mono small break" id="about-id"></span><button type="button" class="btn ghost sm" id="about-copy-id">복사</button></span>
-        <span class="muted">기기 키 파일</span><span class="small break" id="about-key"></span>
-        <span class="muted">로그 폴더</span><span class="small break" id="about-logs"></span>
-        <span class="muted">빌드</span><span>부스 테스트 빌드 · 서명 없음 · MIT OR Apache-2.0</span>
+        <section class="settings-panel" data-panel="home" hidden>
+          <p class="muted small panel-intro">메인 화면에 둘 칸과 순서를 정해요. 프리셋을 고른 뒤 아래에서 칸마다 켜고 끄거나 옮기면 "사용자 지정"이 돼요.</p>
+          <div class="preset-grid" id="preset-grid" role="radiogroup" aria-label="메인 화면 프리셋"></div>
+          <div class="set-row column">
+            <div class="set-label"><strong>칸</strong><span class="muted small">위에 있을수록 먼저 보여요. 너비 "반"인 칸 두 개가 한 줄에 나란히 놓여요 (창이 좁으면 모두 한 줄씩)</span></div>
+            <ul class="widget-list" id="widget-list"></ul>
+          </div>
+        </section>
+
+        <section class="settings-panel" data-panel="notify" hidden>
+          <div class="set-row">
+            <div class="set-label"><strong>창을 닫으면 트레이로</strong><span class="muted small">창의 ×를 눌러도 끝나지 않고 알림 영역(시계 옆)에 남아요. 그동안에도 파일을 받을 수 있어요. 끝내려면 트레이 아이콘을 오른쪽 클릭 → 끝내기</span></div>
+            <div class="set-value"><label class="switch"><input type="checkbox" id="pf-tray"><span></span></label></div>
+          </div>
+          <div class="set-row">
+            <div class="set-label"><strong>시스템 알림</strong><span class="muted small">Windows 알림으로 알려 줘요. 알림을 누르면 P2PS 창이 열려요</span></div>
+            <div class="set-value"><label class="switch"><input type="checkbox" id="pf-notify"><span></span></label></div>
+          </div>
+          <div class="check-list" id="notify-kinds">
+            <label class="check"><input type="checkbox" data-nk="incoming"><span><b>파일이 왔을 때</b><span class="muted small">주변 기기·신뢰하는 기기가 티켓 없이 보냈을 때</span></span></label>
+            <label class="check"><input type="checkbox" data-nk="request"><span><b>연결 요청</b><span class="muted small">티켓을 받은 PC가 연결해서 허용을 기다릴 때</span></span></label>
+            <label class="check"><input type="checkbox" data-nk="trust"><span><b>신뢰하는 기기 신청</b><span class="muted small">다른 PC가 신뢰하는 기기를 신청했을 때</span></span></label>
+            <label class="check"><input type="checkbox" data-nk="done"><span><b>전송이 끝났을 때</b></span></label>
+            <label class="check"><input type="checkbox" data-nk="failed"><span><b>전송이 멈췄을 때</b><span class="muted small">오류, 상대가 그만둠, 받지 않음, 해시 불일치</span></span></label>
+            <label class="check"><input type="checkbox" data-nk="whenFocused"><span><b>창이 앞에 있어도 알림</b><span class="muted small">끄면 창이 뒤에 있거나 트레이에 있을 때만 알려요</span></span></label>
+          </div>
+          <div class="set-row">
+            <div class="set-label"><strong>알림 시험</strong><span class="muted small">Windows 설정 → 시스템 → 알림에서 P2PS(포터블 실행 파일은 "Windows PowerShell")가 꺼져 있으면 안 떠요</span></div>
+            <div class="set-value"><button type="button" class="btn ghost sm" id="pf-notify-test">알림 띄워 보기</button></div>
+          </div>
+        </section>
+
+        <section class="settings-panel" data-panel="nearby" hidden>
+          <div class="set-row column">
+            <div class="set-label"><strong>기기 별명</strong><span class="muted small">상대 화면에 <b>별명@기기 ID 앞 6글자</b>로 보여요. 1~20자, @는 못 써요. 비우면 P2PS로 보여요</span></div>
+            <div class="name-edit">
+              <input type="text" id="set-nickname" maxlength="20" autocomplete="off" spellcheck="false" placeholder="별명 1~20자 (비워 두면 P2PS)">
+              <button type="button" class="btn primary sm" id="set-save-name">저장</button>
+            </div>
+            <div class="handle-preview">상대에게 보이는 이름 <span class="mono handle" id="set-handle-preview"></span></div>
+            <p class="muted small">별명은 누구나 같은 걸 쓸 수 있어요. 처음 연결할 때는 꼭 양쪽 화면의 <b>확인 코드 6자리</b>를 비교하세요.</p>
+          </div>
+          <div class="set-row">
+            <div class="set-label"><strong>주변 기기로 탐색</strong><span class="muted small">켜 두면 같은 네트워크의 P2PS 목록에 이 PC가 보이고, 티켓 없이 파일을 받을 수 있어요. 받을 때마다 받을지 물어봐요</span></div>
+            <div class="set-value">
+              <select id="set-discover" aria-label="주변 기기로 탐색">
+                <option value="off">꺼짐</option>
+                <option value="ten-minutes">10분 동안</option>
+                <option value="while-open">앱을 켜 둔 동안</option>
+              </select>
+            </div>
+          </div>
+          <p class="muted small" id="set-discover-note">꺼져 있어도 다른 PC는 볼 수 있어요. 앱을 다시 켜면 꺼짐으로 돌아가요.</p>
+        </section>
+
+        <section class="settings-panel" data-panel="trusted" hidden>
+          <div class="row-between panel-top">
+            <div class="set-label"><strong>신뢰하는 기기</strong><span class="muted small">서로 신뢰하는 기기끼리는 티켓 없이 보낼 수 있어요. 기간은 기기마다 고르고, 기간이 있으면 서로 주고받을 때마다 다시 그만큼 늘어나요</span></div>
+            <button type="button" class="btn primary sm" id="trust-add">+ 기기 추가</button>
+          </div>
+          <div class="set-row">
+            <div class="set-label"><strong>새로 신뢰할 때 기본 기간</strong><span class="muted small">신청을 보내거나 수락할 때 이 기간으로 시작해요. 나중에 기기마다 바꿀 수 있어요</span></div>
+            <div class="set-value">
+              <select id="pf-trust-days" aria-label="새로 신뢰할 때 기본 기간">
+                <option value="1">1일</option>
+                <option value="7">7일</option>
+                <option value="30">30일</option>
+                <option value="0">무제한</option>
+              </select>
+            </div>
+          </div>
+          <ul class="dev-list trust-list" id="trust-list"></ul>
+          <p class="muted small">받는 방식: <b>수락 후 받기</b>는 받을 때마다 물어봐요. <b>바로 받기</b>는 묻지 않고 저장 위치에 바로 받아요 (저장 공간이 모자라면 물어봐요). <b>무제한 + 바로 받기</b>면 그 기기가 언제든 묻지 않고 파일을 넣을 수 있으니, 내 기기끼리만 쓰세요.</p>
+        </section>
+
+        <section class="settings-panel" data-panel="xfer" hidden>
+          <div class="warn-box small">실험 기능이에요. 부스·평소에는 기본값(CUBIC · 창 기본 · 상한 없음)을 그대로 두세요. 바꾸면 <b>다음 연결부터</b> 적용되고, 전송 기록에 어떤 방식이었는지 남아요.</div>
+          <div class="set-row">
+            <div class="set-label"><strong>혼잡 제어</strong><span class="muted small">"얼마나 빨리 보낼지" 정하는 규칙. 이 PC가 <b>보낼 때</b> 쓰여요. BBR3는 손실·지연이 있는 먼 경로에서 유리할 수 있어요</span></div>
+            <div class="set-value">
+              <select id="pf-cc" aria-label="혼잡 제어">
+                <option value="cubic">CUBIC (기본)</option>
+                <option value="bbr3">BBR3</option>
+                <option value="new-reno">NewReno</option>
+              </select>
+            </div>
+          </div>
+          <div class="set-row">
+            <div class="set-label"><strong>QUIC 창 크기</strong><span class="muted small">한 번에 답을 기다리지 않고 보낼 수 있는 양. 먼 경로(RTT가 큰 경로)에서 속도 상한을 정해요. 받는 창은 <b>받는 PC의 설정</b>이 쓰여요</span></div>
+            <div class="set-value">
+              <select id="pf-window" aria-label="QUIC 창 크기">
+                <option value="default">기본 (스트림 1.25 MB · 보내기 10 MB)</option>
+                <option value="large">크게 (8 MB · 64 MB)</option>
+                <option value="huge">아주 크게 (16 MB · 128 MB)</option>
+              </select>
+            </div>
+          </div>
+          <div class="set-row">
+            <div class="set-label"><strong>보내는 속도 상한 (양보 모드)</strong><span class="muted small">보내는 동안 집 인터넷이 느려지지 않게 이 PC가 보내는 속도를 제한해요. 혼잡 제어는 그대로예요. 전송 중에 바꿔도 바로 적용돼요</span></div>
+            <div class="set-value">
+              <select id="pf-limit" aria-label="보내는 속도 상한">
+                <option value="0">제한 없음</option>
+                <option value="200">200 Mbps</option>
+                <option value="100">100 Mbps</option>
+                <option value="50">50 Mbps</option>
+                <option value="20">20 Mbps</option>
+                <option value="10">10 Mbps</option>
+                <option value="5">5 Mbps</option>
+              </select>
+            </div>
+          </div>
+          <div class="set-row">
+            <div class="set-label"><strong>QUIC 통계 기록</strong><span class="muted small">전송 중 2초마다 RTT·혼잡 창·잃은 패킷을 로그에 남기고, 기록 상세에 요약을 보여 줘요</span></div>
+            <div class="set-value"><label class="switch"><input type="checkbox" id="pf-quic-log"><span></span></label></div>
+          </div>
+          <div class="row-end"><button type="button" class="btn ghost sm" id="pf-xfer-reset">기본값으로</button></div>
+
+          <div class="bench-box">
+            <div class="set-label"><strong>속도 시험</strong><span class="muted small">파일 없이 무작위 데이터를 보내서 <b>네트워크만</b> 재요(디스크·해시 제외라 실제 전송보다 빠를 수 있어요). 받는 PC는 신뢰하는 기기이거나 "주변 기기로 탐색"이 켜져 있어야 하고, v0.4.0 이상이어야 해요</span></div>
+            <div class="bench-controls">
+              <label class="field-label" for="bench-target">받는 PC</label>
+              <select id="bench-target" aria-label="속도 시험 받는 PC"></select>
+              <label class="field-label" for="bench-size">크기</label>
+              <select id="bench-size" aria-label="속도 시험 크기">
+                <option value="104857600">100 MB</option>
+                <option value="314572800" selected>300 MB</option>
+                <option value="1073741824">1 GB</option>
+              </select>
+              <label class="field-label" for="bench-secs">최대 시간</label>
+              <select id="bench-secs" aria-label="최대 시간">
+                <option value="10">10초</option>
+                <option value="20" selected>20초</option>
+                <option value="60">60초</option>
+              </select>
+            </div>
+            <div class="row-wrap">
+              <button type="button" class="btn primary sm" id="bench-go">시험하기</button>
+              <button type="button" class="btn ghost sm" id="bench-compare" title="CUBIC → BBR3 → NewReno 순서로 같은 조건에서 세 번">혼잡 제어 3가지 비교</button>
+              <button type="button" class="btn ghost sm" id="bench-stop" hidden>그만두기</button>
+            </div>
+            <div class="bench-live" id="bench-live" hidden><span class="spinner"></span><span id="bench-live-text"></span></div>
+            <div class="bench-table-wrap">
+              <table class="bench-table" id="bench-table">
+                <thead><tr><th>시각</th><th>혼잡 제어</th><th>속도</th><th>RTT 평균·최소</th><th>손실</th><th>경로</th><th>창 (보냄/받음)</th><th>상한</th><th>보낸 양</th><th>받는 PC</th></tr></thead>
+                <tbody id="bench-rows"></tbody>
+              </table>
+            </div>
+            <div class="row-between"><span class="muted small" id="bench-note">결과는 최근 30개까지 남아요. 가장 빠른 결과는 굵게 보여요.</span><button type="button" class="btn ghost sm" id="bench-clear">결과 지우기</button></div>
+          </div>
+        </section>
+
+        <section class="settings-panel" data-panel="about" hidden>
+          <div class="kv-grid">
+            <span class="muted">버전</span><span id="about-version"></span>
+            <span class="muted">이 PC</span><span class="mono" id="about-handle"></span>
+            <span class="muted">전체 기기 ID</span><span class="id-line"><span class="mono small break" id="about-id"></span><button type="button" class="btn ghost sm" id="about-copy-id">복사</button></span>
+            <span class="muted">기기 키 파일</span><span class="small break" id="about-key"></span>
+            <span class="muted">로그 폴더</span><span class="small break" id="about-logs"></span>
+            <span class="muted">빌드</span><span>부스 테스트 빌드 · 서명 없음 · MIT OR Apache-2.0</span>
+          </div>
+        </section>
       </div>
-    </section>
+    </div>
   </section>
 
   <!-- 오류 -->
@@ -447,7 +630,7 @@
     </div>
     <div id="ta-form">
       <label class="field-label" for="ta-input">기기 별명 또는 기기 ID</label>
-      <input type="text" id="ta-input" autocomplete="off" spellcheck="false" placeholder="예: 민수 노트북 · 민수@a1b2c3 · 64글자 기기 ID">
+      <input type="text" id="ta-input" autocomplete="off" spellcheck="false" placeholder="별명, 별명@기기 ID 앞 6글자, 또는 기기 ID 64글자">
       <ul class="dev-list suggest" id="ta-suggest" role="listbox" aria-label="고를 수 있는 기기"></ul>
       <p class="muted small" id="ta-hint">주변 기기와 최근에 주고받은 기기에서 찾아요. 같은 별명이 여러 개면 @ 뒤 6글자로 골라 주세요.</p>
       <div class="form-error" id="ta-error" role="alert" hidden></div>
@@ -475,7 +658,7 @@
     <span class="muted small">확인 코드</span>
     <div class="big-code" id="ti-code">··· ···</div>
     <p class="strong">상대 화면의 코드와 같을 때만 수락하세요</p>
-    <p class="muted small">수락하면 7일 동안 서로 티켓 없이 보낼 수 있어요. 받을 때는 지금처럼 받을지 물어봐요 (설정 → 신뢰하는 기기에서 바꿀 수 있어요). 모르는 기기면 거절하세요.</p>
+    <p class="muted small">수락하면 <span id="ti-days">7일 동안</span> 서로 티켓 없이 보낼 수 있어요. 받을 때는 지금처럼 받을지 물어봐요 (설정 → 신뢰하는 기기에서 바꿀 수 있어요). 모르는 기기면 거절하세요.</p>
     <div class="row-end">
       <button type="button" class="btn ghost" id="ti-no">거절</button>
       <button type="button" class="btn primary" id="ti-yes">수락</button>

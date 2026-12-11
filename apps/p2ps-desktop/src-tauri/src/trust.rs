@@ -1,7 +1,7 @@
 //! 신뢰하는 기기 — 2026-12-11 사용자 결정 U13~U17.
 //!
 //! - 등록: 한쪽이 신청 → 상대 화면에 확인 코드 + [수락] → **양쪽 모두** 서로를 등록. 상대 앱이 켜져 있을 때만.
-//! - 기간: 7일. 그 기기와 전송에 성공할 때마다 다시 7일.
+//! - 기간: 기기마다 1·7·30일 또는 무제한 (v0.4.0, 기본 7일). 기간이 있으면 그 기기와 전송에 성공할 때마다 다시 그만큼.
 //! - 신뢰하는 기기끼리는 티켓 없이 밀어 보낼 수 있다. 받는 방식은 기기마다 "수락 후 받기"(기본) / "바로 받기".
 //! - 해제: 내 목록에서 지우면 그 즉시 효과(받을 때 내 목록을 본다). 상대가 켜져 있으면 알려서 상대 목록에서도 지운다.
 
@@ -20,7 +20,10 @@ use tokio::sync::oneshot;
 use crate::state::{self, App};
 
 /// 신뢰 기간 (U16).
-pub const TRUST_DAYS: i64 = 7;
+/// 기본 신뢰 기간(일). 기기마다 1·7·30일 또는 무제한(0)으로 바꿀 수 있다 (v0.4.0).
+pub const TRUST_DAYS: u32 = 7;
+/// "무제한"의 끝나는 때: 9999-12-31 23:59:59 UTC (JS 숫자로도 정확히 표현됨).
+pub const UNLIMITED: i64 = 253_402_300_799;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(25);
 /// 상대가 [수락]을 누르기를 기다리는 시간.
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(90);
@@ -43,14 +46,26 @@ pub struct TrustEntry {
     /// 이 기기에서 오면 바로 받기 (기본 false = 수락 후 받기).
     #[serde(default)]
     pub auto_accept: bool,
+    /// 신뢰 기간(일). 0 = 무제한. 전송에 성공할 때마다 이만큼 다시 늘어난다. v0.3.0 기록은 7일.
+    #[serde(default = "default_days")]
+    pub days: u32,
+}
+
+fn default_days() -> u32 {
+    TRUST_DAYS
+}
+
+/// "7일" / "무제한"
+pub fn days_label(days: u32) -> String {
+    if days == 0 { "무제한".into() } else { format!("{days}일") }
 }
 
 pub fn now() -> i64 {
     chrono::Utc::now().timestamp()
 }
 
-pub fn expiry_from(t: i64) -> i64 {
-    t + TRUST_DAYS * 24 * 3600
+pub fn expiry_from(t: i64, days: u32) -> i64 {
+    if days == 0 { UNLIMITED } else { t + days as i64 * 24 * 3600 }
 }
 
 /// 진행 중인 신뢰 신청 질문 (받는 쪽) 하나.
@@ -149,7 +164,8 @@ async fn request_inner(app: &AppHandle, ep: &Endpoint, id: EndpointId, name_hint
     if reply.kind == "accept" {
         st.trust_upsert(&peer_hex, &name, &reply.app);
         emit_changed(app);
-        Ok(TrustResult { accepted: true, message: format!("{handle}과(와) 서로 신뢰하는 기기가 됐어요 ({TRUST_DAYS}일)."), handle })
+        let days = app.state::<App>().ui.lock().expect("ui").trusted.iter().find(|t| t.id == peer_hex).map(|t| t.days).unwrap_or(TRUST_DAYS);
+        Ok(TrustResult { accepted: true, message: format!("{handle}과(와) 서로 신뢰하는 기기가 됐어요 ({}).", days_label(days)), handle })
     } else {
         let why = if reply.reason.is_empty() { "상대가 거절했어요.".to_string() } else { reply.reason };
         Ok(TrustResult { accepted: false, message: why, handle })
@@ -203,7 +219,9 @@ async fn answer_request(app: &AppHandle, ep: &Endpoint, conn: &Connection, peer_
         (*n, orx)
     };
     let code = confirm::format_code(confirm::confirm_code(conn.remote_id().as_bytes(), ep.id().as_bytes()));
-    let _ = app.emit("trust:incoming", IncomingEv { rid, handle: state::handle(name, peer_hex), code, app: peer_app.to_string() });
+    let handle = state::handle(name, peer_hex);
+    crate::shell::notify(app, crate::shell::Kind::Trust, "신뢰하는 기기 신청이 왔어요", &format!("{handle} · 확인 코드 {code} · P2PS에서 수락하거나 거절해 주세요"));
+    let _ = app.emit("trust:incoming", IncomingEv { rid, handle, code: code.clone(), app: peer_app.to_string() });
     crate::engine::attention(app);
 
     let answer = tokio::select! {
@@ -262,6 +280,13 @@ mod tests {
 
     #[test]
     fn seven_days() {
-        assert_eq!(expiry_from(1_000), 1_000 + 7 * 86_400);
+        assert_eq!(expiry_from(1_000, 7), 1_000 + 7 * 86_400);
+        assert_eq!(expiry_from(1_000, 1), 1_000 + 86_400);
+        assert_eq!(expiry_from(1_000, 0), UNLIMITED);
+        assert_eq!(days_label(0), "무제한");
+        assert_eq!(days_label(30), "30일");
+        // v0.3.0에서 저장한 항목은 7일
+        let t: TrustEntry = serde_json::from_str(r#"{"id":"a","since":1,"expires":2}"#).unwrap();
+        assert_eq!(t.days, 7);
     }
 }

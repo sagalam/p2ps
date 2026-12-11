@@ -6,12 +6,15 @@
 // 배포 빌드에서는 검은 콘솔 창을 띄우지 않는다.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod bench;
 mod engine;
 mod nearby;
+mod prefs;
 mod records;
 mod session;
 mod slog;
 mod state;
+mod shell;
 mod sys;
 mod trust;
 
@@ -65,6 +68,8 @@ struct AppInfo {
     discover: nearby::ModeInfo,
     nearby: Vec<nearby::NearbyDevice>,
     now: i64,
+    prefs: prefs::Prefs,
+    bench: Vec<bench::BenchResult>,
     out_dir: String,
     log_dir: String,
     net: NetStatus,
@@ -103,6 +108,8 @@ fn app_info(app: AppHandle) -> AppInfo {
         discover: st.nearby.mode_info(),
         nearby: nearby::list(&app),
         now: trust::now(),
+        prefs: ui.prefs,
+        bench: ui.bench,
         out_dir: ui.out_dir.unwrap_or_else(|| default_out_dir(&app).display().to_string()),
         log_dir: st.log_dir().display().to_string(),
         net: st.net.lock().expect("net").clone(),
@@ -401,6 +408,53 @@ fn trust_set_auto(app: AppHandle, peer: String, auto: bool) -> Vec<trust::TrustE
     st.ui.lock().expect("ui").trusted.clone()
 }
 
+/// 설정 저장 (신뢰 기본 기간·트레이·알림·전송 방식·메인 화면). 정리한 값을 돌려준다.
+#[tauri::command]
+fn set_prefs(app: AppHandle, prefs: prefs::Prefs) -> Result<prefs::Prefs, String> {
+    let p = prefs::sanitize(prefs);
+    let st = app.state::<App>();
+    st.update_ui(|u| u.prefs = p.clone());
+    prefs::apply_xfer(&p.xfer);
+    shell::set_tray(&app, p.tray)?;
+    Ok(p)
+}
+
+/// 신뢰 기간 바꾸기: 1·7·30일 또는 0(무제한). 지금부터 그 기간.
+#[tauri::command]
+fn trust_set_days(app: AppHandle, peer: String, days: u32) -> Result<Vec<trust::TrustEntry>, String> {
+    if !prefs::TRUST_DAY_CHOICES.contains(&days) {
+        return Err("기간은 1일·7일·30일·무제한 중에서 골라 주세요.".into());
+    }
+    let st = app.state::<App>();
+    st.trust_set_days(&peer, days);
+    let list = st.ui.lock().expect("ui").trusted.clone();
+    let _ = app.emit("trust:changed", list.clone());
+    Ok(list)
+}
+
+/// 속도 시험: 고른 기기에 `bytes`만큼(또는 `secs`초 동안) 무작위 데이터를 보내고 잰다.
+#[tauri::command]
+async fn bench_run(app: AppHandle, target: String, bytes: u64, secs: u64, cc: Option<prefs::Cc>) -> Result<bench::BenchResult, String> {
+    let ep = engine::ensure_endpoint(&app).await?;
+    bench::run(&app, &ep, &target, bytes, secs, cc).await
+}
+
+/// 알림 시험 (설정 → 알림·트레이). 창이 앞에 있어도 띄운다.
+#[tauri::command]
+fn notify_test(app: AppHandle) {
+    shell::notify_test(&app);
+}
+
+#[tauri::command]
+fn bench_cancel() {
+    bench::cancel();
+}
+
+#[tauri::command]
+fn bench_clear(app: AppHandle) {
+    app.state::<App>().update_ui(|u| u.bench.clear());
+}
+
 /// 별명 바꾸기. 정리한 별명과 새 핸들을 돌려준다.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -505,6 +559,12 @@ fn main() {
             trust_answer,
             trust_remove,
             trust_set_auto,
+            trust_set_days,
+            set_prefs,
+            bench_run,
+            bench_cancel,
+            bench_clear,
+            notify_test,
             keep_open,
             quit_app,
         ])
@@ -512,6 +572,12 @@ fn main() {
             // HELLO로 알릴 앱 이름·별명
             let nick = app.state::<App>().nickname();
             p2ps_core::transfer::set_local_identity("p2ps-desktop", &nick);
+            // 전송 방식(속도 상한)과 트레이
+            let p = prefs::get(app.handle());
+            prefs::apply_xfer(&p.xfer);
+            if p.tray && let Err(e) = shell::set_tray(app.handle(), true) {
+                eprintln!("{e}");
+            }
             if let Some(w) = app.get_webview_window("main") {
                 if temp_key || mode == NetMode::LocalOnly {
                     let _ = w.set_title("P2PS (시험용 실행)");
@@ -543,6 +609,10 @@ fn main() {
             WindowEvent::CloseRequested { api, .. } => {
                 api.prevent_close();
                 let app = window.app_handle().clone();
+                // "창을 닫으면 트레이로"가 켜져 있으면 숨기기만 한다 (전송도 계속).
+                if shell::hide_to_tray(&app) {
+                    return;
+                }
                 let busy = matches!(app.state::<App>().current(), Some((_, _, true)));
                 // 주고받는 중이면 화면에서 한 번 묻는다. 화면이 답하지 못하는 경우를 위해 두 번째 닫기는 그냥 닫는다.
                 if busy && !CLOSE_ASKED.swap(true, Ordering::Relaxed) {

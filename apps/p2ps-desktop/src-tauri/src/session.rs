@@ -248,8 +248,11 @@ pub fn spawn_session(
                 if let Some(c) = conn {
                     c.close(net::CLOSE_ERROR, b"error");
                 }
-                record_failure(&app, id, role, &records::short_reason(&message), Some(message.clone()));
+                let short = records::short_reason(&message);
+                record_failure(&app, id, role, &short, Some(message.clone()));
                 let log_path = log.path().map(|p| p.display().to_string());
+                let title = if role == Role::Send { "보내기가 멈췄어요" } else { "받기가 멈췄어요" };
+                crate::shell::notify(&app, crate::shell::Kind::Failed, title, &short);
                 emit(&app, "failed", FailedEv { id, role, message, log: log_path });
             }
             Some(Ok(())) => {}
@@ -315,9 +318,29 @@ fn spawn_ticker(
         let mut meter = SpeedMeter::new(SPEED_WINDOW);
         let mut rate_limit_seen = net::relay_rate_limited(&ep);
         let mut started: Option<Instant> = None;
+        let mut tick: u32 = 0;
         loop {
             tokio::time::sleep(Duration::from_millis(500)).await;
+            tick = tick.wrapping_add(1);
             let path = *current.lock().expect("lock");
+
+            // 2초마다 QUIC 상태 (전송 방식 비교용). 설정에서 끄면 재지 않는다.
+            if tick.is_multiple_of(4) && crate::prefs::xfer(&app).quic_log {
+                let st = app.state::<App>();
+                if let Some(conn) = st.with(id, |s| s.conn.clone()).flatten()
+                    && let Some(q) = net::quic_sample(&conn)
+                {
+                    st.with(id, |s| s.draft.quic.add(q.rtt_ms, q.cwnd, q.sent_packets, q.lost_packets));
+                    let loss = if q.sent_packets > 0 { q.lost_packets as f64 * 100.0 / q.sent_packets as f64 } else { 0.0 };
+                    log.line(&format!(
+                        "QUIC: RTT {:.1}ms, 혼잡 창 {}, 보낸 패킷 {}, 잃은 패킷 {} ({loss:.2}%)",
+                        q.rtt_ms,
+                        progress::human_bytes(q.cwnd),
+                        q.sent_packets,
+                        q.lost_packets
+                    ));
+                }
+            }
 
             let rl = net::relay_rate_limited(&ep);
             if rl > rate_limit_seen {
@@ -427,6 +450,24 @@ fn finish_report(app: &AppHandle, id: u64, role: Role, report: &Report, tracker:
     let record_id = record_success(app, id, role, report, mb_per_s, secs);
     let peer_handle = app.state::<App>().with(id, |s| s.draft.peer.clone()).flatten().map(|p| state::handle(&p.name, &p.id));
 
+    // 시스템 알림 (창이 뒤에 있거나 트레이에 있을 때)
+    {
+        use crate::shell::{Kind, notify};
+        let names: Vec<String> = report.files.iter().map(|f| f.rel_path.clone()).collect();
+        let what = format!("{} ({})", records::title_of(&names), progress::human_bytes(report.bytes));
+        let who = peer_handle.clone().unwrap_or_default();
+        if report.declined {
+            if role == Role::Send {
+                notify(app, Kind::Failed, "받는 쪽에서 받지 않았어요", &who);
+            }
+        } else if report.all_ok() {
+            let title = if role == Role::Send { "다 보냈어요" } else { "다 받았어요" };
+            notify(app, Kind::Done, title, &format!("{what} · {who}"));
+        } else {
+            notify(app, Kind::Failed, "일부 파일의 해시가 맞지 않았어요", &format!("{what} · {who}"));
+        }
+    }
+
     emit(
         app,
         "done",
@@ -515,12 +556,14 @@ fn record_success(app: &AppHandle, id: u64, role: Role, report: &Report, mb_per_
         folder: draft.folder.clone(),
         log: draft.log.clone(),
         legacy: false,
+        method: draft.method.clone(),
+        quic: draft.quic.summary(),
     };
     let rid = st.push_record(r);
     if ok && let Some(old) = draft.resend_of {
         st.remove_record(old);
     }
-    // 신뢰하는 기기와 전송에 성공하면 다시 7일 (U16).
+    // 신뢰하는 기기와 전송에 성공하면 그 기기의 기간만큼 다시 (U16, 무제한은 그대로).
     if ok && let Some(p) = &draft.peer && st.trust_renew(&p.id, &p.name) {
         let list = st.ui.lock().expect("ui").trusted.clone();
         let _ = app.emit("trust:changed", list);
@@ -561,6 +604,8 @@ fn record_failure(app: &AppHandle, id: u64, role: Role, reason: &str, detail: Op
         folder: draft.folder,
         log: draft.log,
         legacy: false,
+        method: draft.method,
+        quic: draft.quic.summary(),
     };
     st.push_record(r);
 }
@@ -601,7 +646,7 @@ async fn push_connect(app: &AppHandle, id: u64, ep: &Endpoint, target_hex: &str,
     let code = confirm::format_code(confirm::confirm_code(ep.id().as_bytes(), target.as_bytes()));
     log.line(&format!("밀어 보내기: {target} ({}) / 확인 코드 {code} / 주변에서 본 주소 {addrs:?}", if trusted.is_some() { "신뢰하는 기기" } else { "주변 기기" }));
     emit(app, "send:pushing", PushingEv { id, handle: state::handle(&name, target_hex), code, trusted: trusted.is_some() });
-    match tokio::time::timeout(Duration::from_secs(25), ep.connect(addr, p2ps_core::ALPN_PUSH)).await {
+    match tokio::time::timeout(Duration::from_secs(25), crate::prefs::connect(app, ep, addr, p2ps_core::ALPN_PUSH)).await {
         Ok(Ok(c)) => Ok(c),
         Ok(Err(e)) => Err(format!("상대 PC에 연결하지 못했어요. 상대 P2PS가 켜져 있는지 확인해 주세요. ({e})")),
         Err(_) => Err("상대 PC에 연결하지 못했어요 (25초). 상대 P2PS가 켜져 있는지, 같은 네트워크인지 확인해 주세요.".into()),
@@ -617,6 +662,8 @@ async fn approve_pull(app: &AppHandle, id: u64, ep: &Endpoint, conn: &Connection
     let (atx, arx) = oneshot::channel();
     st.with(id, |s| s.approve = Some(atx));
     let known_name = st.known_name(&rp.to_string());
+    let who = state::handle(known_name.as_deref().unwrap_or(""), &rp.to_string());
+    crate::shell::notify(app, crate::shell::Kind::Request, "새 기기가 연결을 요청했어요", &format!("{who} · 확인 코드 {code} · P2PS에서 허용하거나 거절해 주세요"));
     emit(app, "send:request", RequestEv { id, device: state::short_id(&rp.to_string()), code, known_name });
     // 답을 기다리는 동안 받는 PC가 포기·종료하면 바로 알아챈다 (L9).
     let answer: Result<bool, ConnectionError> = tokio::select! {
@@ -714,8 +761,11 @@ pub async fn send_body(
             .map(|f| RecFile { name: f.entry.rel_path.clone(), size: f.entry.size, ok: false, saved_as: None, src: Some(f.path.display().to_string()) })
             .collect();
         let total: u64 = files.iter().map(|f| f.entry.size).sum();
+        let method = crate::prefs::xfer(&app).label();
+        log.line(&format!("전송 방식: {method}"));
         st.with(id, |s| {
             s.draft.started = Some(records::now_full());
+            s.draft.method = Some(method);
             s.draft.peer = Some(peer);
             s.draft.files = rec_files;
             s.draft.total = total;
@@ -804,7 +854,7 @@ fn gave_up() -> anyhow::Error {
 }
 
 async fn connect_with_notice(app: &AppHandle, id: u64, ep: &Endpoint, addr: EndpointAddr, start: Instant, log: &SessionLog) -> Result<Connection> {
-    let mut fut = Box::pin(ep.connect(addr.clone(), ALPN));
+    let mut fut = Box::pin(crate::prefs::connect(app, ep, addr.clone(), ALPN));
     let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + CONNECT_NOTICE_EVERY, CONNECT_NOTICE_EVERY);
     loop {
         tokio::select! {
@@ -813,7 +863,7 @@ async fn connect_with_notice(app: &AppHandle, id: u64, ep: &Endpoint, addr: Endp
                 Err(e) if is_timeout(&e) && start.elapsed() + Duration::from_secs(5) < CONNECT_TIMEOUT => {
                     log.line(&format!("연결 시도 시간 초과 ({:.1}초) → 다시 시도", start.elapsed().as_secs_f64()));
                     emit(app, "recv:retry", ConnectingEv { id, secs: start.elapsed().as_secs() });
-                    fut = Box::pin(ep.connect(addr.clone(), ALPN));
+                    fut = Box::pin(crate::prefs::connect(app, ep, addr.clone(), ALPN));
                 }
                 Err(e) if is_timeout(&e) => return Err(gave_up()),
                 Err(e) => return Err(anyhow::Error::new(e).context("연결하지 못했어요")),
@@ -893,6 +943,7 @@ async fn receive_on(app: AppHandle, id: u64, ep: Endpoint, conn: Connection, sta
         s.pushed_in = push.is_some();
     });
     let auto = trusted.as_ref().is_some_and(|t| t.auto_accept);
+    let pushed = push.is_some();
     if push.is_some() {
         emit(
             &app,
@@ -965,6 +1016,16 @@ async fn receive_on(app: AppHandle, id: u64, ep: Endpoint, conn: Connection, sta
             // 신뢰하는 기기 + 바로 받기: 저장 공간·FAT32에 문제가 없으면 묻지 않고 받는다 (U17).
             let space_ok = free.is_none_or(|f| f >= total);
             let auto_now = auto && space_ok && !fat_problem;
+            if pushed {
+                let names: Vec<String> = files.iter().map(|f| f.name.clone()).collect();
+                let what = format!("{} ({})", records::title_of(&names), progress::human_bytes(total));
+                let body = if auto_now {
+                    format!("{peer_handle}에게서 {what}을(를) 바로 받는 중이에요.")
+                } else {
+                    format!("{peer_handle}이(가) {what}을(를) 보내려고 해요. 받을지 골라 주세요.")
+                };
+                crate::shell::notify(&app, crate::shell::Kind::Incoming, "파일이 왔어요", &body);
+            }
             emit(
                 &app,
                 "recv:offer",
@@ -1000,11 +1061,14 @@ async fn receive_on(app: AppHandle, id: u64, ep: Endpoint, conn: Connection, sta
                 st.with(id, |s| s.offer = None);
                 match answer {
                     Some(true) => {
+                        let method = crate::prefs::xfer(&app).label();
                         st.with(id, |s| {
                             s.busy = true;
                             s.draft.started = Some(records::now_full());
+                            s.draft.method = Some(method.clone());
                         });
                         log.line("받기 시작");
+                        log.line(&format!("전송 방식: {method}"));
                         true
                     }
                     Some(false) => {

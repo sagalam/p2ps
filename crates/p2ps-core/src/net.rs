@@ -180,6 +180,31 @@ pub fn selected_path(conn: &Connection) -> Option<(PathKind, String)> {
     Some(classify(p.remote_addr()))
 }
 
+/// 지금 경로의 QUIC 상태 한 번 재기 (RTT·혼잡 창·보낸·잃은 패킷). 전송 방식 비교용.
+#[derive(Debug, Clone, Copy, Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuicSample {
+    pub rtt_ms: f64,
+    pub cwnd: u64,
+    pub sent_packets: u64,
+    pub lost_packets: u64,
+    pub lost_bytes: u64,
+}
+
+pub fn quic_sample(conn: &Connection) -> Option<QuicSample> {
+    let paths = conn.paths();
+    let p = paths.iter().find(|p| p.is_selected())?;
+    let cwnd = conn.congestion_state(p.id()).map(|c| c.window()).unwrap_or(0);
+    let st = conn.stats();
+    Some(QuicSample {
+        rtt_ms: p.rtt().as_secs_f64() * 1000.0,
+        cwnd,
+        sent_packets: st.sent_packets,
+        lost_packets: st.lost_packets,
+        lost_bytes: st.lost_bytes,
+    })
+}
+
 /// 경로가 바뀔 때마다 알려 준다. `elapsed`는 연결 시작부터의 시간.
 #[derive(Debug, Clone)]
 pub struct PathChange {
