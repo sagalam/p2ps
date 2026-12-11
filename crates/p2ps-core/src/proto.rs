@@ -26,6 +26,8 @@ pub enum FrameType {
     Error = 8,
     Done = 9,
     Verified = 10,
+    /// 신뢰하는 기기 메시지 (`ALPN_TRUST`).
+    Trust = 11,
 }
 
 impl FrameType {
@@ -38,6 +40,7 @@ impl FrameType {
             5 => Self::Nack,
             6 => Self::Progress,
             7 => Self::Cancel,
+            11 => Self::Trust,
             8 => Self::Error,
             9 => Self::Done,
             10 => Self::Verified,
@@ -58,6 +61,21 @@ pub struct Hello {
     /// CBOR라 이 칸을 모르는 v0.1.x·v0.2.0·v0.2.1은 그냥 무시한다.
     #[serde(default)]
     pub name: String,
+}
+
+/// 신뢰하는 기기 메시지. `kind` = `request` · `accept` · `reject` · `revoke`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TrustMsg {
+    pub kind: String,
+    /// 보내는 쪽 별명.
+    #[serde(default)]
+    pub name: String,
+    /// 보내는 쪽 앱.
+    #[serde(default)]
+    pub app: String,
+    /// 거절 이유 등.
+    #[serde(default)]
+    pub reason: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

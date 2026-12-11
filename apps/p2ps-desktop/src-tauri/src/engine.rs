@@ -29,7 +29,10 @@ pub async fn ensure_endpoint(app: &AppHandle) -> Result<Endpoint, String> {
                 relays::fetch(Duration::from_secs(3)).await
             };
             *st.relays_desc.lock().expect("relays") = relays.describe();
-            let ep = net::bind(st.key.clone(), st.mode, &relays, true).await.map_err(|e| format!("{e:#}"))?;
+            // 끌어 받기(티켓) + 밀어 받기 + 신뢰하는 기기
+            let alpns = vec![p2ps_core::ALPN.to_vec(), p2ps_core::ALPN_PUSH.to_vec(), p2ps_core::ALPN_TRUST.to_vec()];
+            let ep = net::bind_with_alpns(st.key.clone(), st.mode, &relays, alpns).await.map_err(|e| format!("{e:#}"))?;
+            crate::nearby::start(app, &ep);
             tauri::async_runtime::spawn(accept_loop(app.clone(), ep.clone()));
             tauri::async_runtime::spawn(watch_status(app.clone(), ep.clone()));
             Ok::<_, String>(ep)
@@ -45,16 +48,32 @@ pub async fn ensure_endpoint(app: &AppHandle) -> Result<Endpoint, String> {
     }
 }
 
-/// 들어오는 연결: 받는 PC를 기다리는 SP 세션이 있으면 넘기고, 아니면 이유와 함께 거절한다.
+/// 들어오는 연결을 ALPN에 따라 나눈다.
+/// - 끌어 받기(티켓): 받는 PC를 기다리는 SP 세션이 있으면 넘기고, 아니면 이유와 함께 거절
+/// - 밀어 받기: 신뢰하는 기기이거나 "주변 기기로 탐색"이 켜져 있을 때만 받는다
+/// - 신뢰: 신청·해제
 async fn accept_loop(app: AppHandle, ep: Endpoint) {
     while let Some(incoming) = ep.accept().await {
         let app = app.clone();
+        let ep = ep.clone();
         tauri::async_runtime::spawn(async move {
             let conn: Connection = match incoming.await {
                 Ok(c) => c,
                 Err(_) => return,
             };
+            if conn.alpn() == p2ps_core::ALPN_TRUST {
+                crate::trust::handle_incoming(app, ep, conn).await;
+                return;
+            }
+            if conn.alpn() == p2ps_core::ALPN_PUSH {
+                accept_push(app, ep, conn);
+                return;
+            }
             let st = app.state::<App>();
+            if matches!(st.current(), Some((sid, Role::Send, _)) if st.with(sid, |s| s.pushing).unwrap_or(false)) {
+                conn.close(net::CLOSE_REJECTED, net::REJECT_BUSY);
+                return;
+            }
             let tx = st.inbox.lock().expect("inbox").clone();
             let rejected = match tx {
                 Some(tx) => tx.try_send(conn.clone()).is_err(),
@@ -67,6 +86,49 @@ async fn accept_loop(app: AppHandle, ep: Endpoint) {
             }
         });
     }
+}
+
+/// 창이 뒤에 있으면 작업 표시줄 아이콘을 깜빡여 알린다 (밀어 받기·신뢰 신청).
+pub fn attention(app: &AppHandle) {
+    if let Some(w) = app.get_webview_window("main")
+        && !w.is_focused().unwrap_or(true)
+    {
+        let _ = w.request_user_attention(Some(tauri::UserAttentionType::Informational));
+    }
+}
+
+/// 밀어 받기 문 앞 검사 → 받기 세션 시작.
+fn accept_push(app: AppHandle, ep: Endpoint, conn: Connection) {
+    let st = app.state::<App>();
+    let peer_hex = conn.remote_id().to_string();
+    if st.current().is_some() {
+        conn.close(net::CLOSE_REJECTED, net::REJECT_BUSY);
+        return;
+    }
+    let trusted = st.trusted_valid(&peer_hex).is_some();
+    if !trusted && !st.nearby.is_discoverable() {
+        conn.close(net::CLOSE_REJECTED, net::REJECT_NOT_ACCEPTING);
+        return;
+    }
+    let Ok((id, cancel)) = st.begin(Role::Receive, Vec::new()) else {
+        conn.close(net::CLOSE_REJECTED, net::REJECT_BUSY);
+        return;
+    };
+    let out = st
+        .ui
+        .lock()
+        .expect("ui")
+        .out_dir
+        .clone()
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| crate::default_out_dir(&app));
+    let log = crate::slog::SessionLog::open(&st.log_dir(), "receive");
+    let log_path = log.path().map(|p| p.display().to_string());
+    st.with(id, |s| s.draft.log = log_path);
+    crate::session::log_header(&app, &log, Role::Receive);
+    let body = crate::session::receive_push_body(app.clone(), id, ep.clone(), conn, out, log.clone());
+    crate::session::spawn_session(app.clone(), id, Role::Receive, cancel, ep, log, body);
+    attention(&app);
 }
 
 /// n0 릴레이 주소 앞부분 → 지역 이름.

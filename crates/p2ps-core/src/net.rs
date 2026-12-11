@@ -24,6 +24,8 @@ pub const CLOSE_CANCELED: VarInt = VarInt::from_u32(4);
 pub const REJECT_NOT_SENDING: &[u8] = b"not-sending";
 /// `CLOSE_REJECTED`의 이유: 보내는 쪽이 이미 다른 PC와 주고받는 중.
 pub const REJECT_BUSY: &[u8] = b"busy";
+/// `CLOSE_REJECTED`의 이유: 받는 쪽이 밀어 받기를 받지 않는 상태 (주변 기기로 탐색 꺼짐 + 신뢰하는 기기 아님).
+pub const REJECT_NOT_ACCEPTING: &[u8] = b"not-accepting";
 
 /// 네트워크 동작 방식.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,6 +42,12 @@ pub enum NetMode {
 ///
 /// mDNS(LAN 기기 발견)는 켜지 않는다 (D34).
 pub async fn bind(secret: SecretKey, mode: NetMode, relays: &RelayChoice, listen: bool) -> Result<Endpoint> {
+    let alpns = if listen { vec![ALPN.to_vec()] } else { Vec::new() };
+    bind_with_alpns(secret, mode, relays, alpns).await
+}
+
+/// `bind`와 같지만 받을 ALPN 목록을 직접 정한다 (데스크톱 앱: 끌어 받기 + 밀어 받기 + 신뢰).
+pub async fn bind_with_alpns(secret: SecretKey, mode: NetMode, relays: &RelayChoice, alpns: Vec<Vec<u8>>) -> Result<Endpoint> {
     let mut b = match mode {
         NetMode::LocalOnly => Endpoint::builder(presets::Minimal).relay_mode(RelayMode::Disabled),
         NetMode::Normal | NetMode::ForceRelay => {
@@ -54,8 +62,8 @@ pub async fn bind(secret: SecretKey, mode: NetMode, relays: &RelayChoice, listen
         b = b.clear_ip_transports();
     }
     b = b.secret_key(secret);
-    if listen {
-        b = b.alpns(vec![ALPN.to_vec()]);
+    if !alpns.is_empty() {
+        b = b.alpns(alpns);
     }
     b.bind().await.context("iroh 엔드포인트를 열지 못했어요")
 }
@@ -121,7 +129,8 @@ impl PathKind {
     }
 }
 
-fn is_lan_ip(ip: IpAddr) -> bool {
+/// 같은 LAN 안에서만 쓰는 주소인지 (사설·링크 로컬·루프백·ULA). 주변 기기 알림에 이 주소만 넣는다.
+pub fn is_lan_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v) => v.is_private() || v.is_loopback() || v.is_link_local(),
         IpAddr::V6(v) => {
@@ -231,7 +240,10 @@ pub fn explain_close(err: &ConnectionError) -> String {
             "보내는 PC가 지금은 보내는 중이 아니에요. 보내는 PC에서 파일을 고른 뒤 새로 나온 티켓을 받아 주세요".into()
         }
         ConnectionError::ApplicationClosed(c) if c.error_code == CLOSE_REJECTED && &c.reason[..] == REJECT_BUSY => {
-            "보내는 PC가 다른 PC와 주고받는 중이에요. 끝난 뒤에 다시 해 주세요".into()
+            "상대 PC가 다른 PC와 주고받는 중이에요. 끝난 뒤에 다시 해 주세요".into()
+        }
+        ConnectionError::ApplicationClosed(c) if c.error_code == CLOSE_REJECTED && &c.reason[..] == REJECT_NOT_ACCEPTING => {
+            "상대 PC가 지금은 받지 않아요. 상대가 설정 → 주변 기기에서 \"주변 기기로 탐색\"을 켜거나, 서로 신뢰하는 기기여야 해요".into()
         }
         ConnectionError::ApplicationClosed(c) if c.error_code == CLOSE_REJECTED => "보내는 PC가 연결을 거절했어요".into(),
         ConnectionError::ApplicationClosed(c) if c.error_code == CLOSE_CANCELED => "상대가 전송을 그만뒀어요 (Ctrl+C 또는 취소)".into(),

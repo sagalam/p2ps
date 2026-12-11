@@ -18,6 +18,7 @@
     </div>
   </div>
   <div class="top-right">
+    <button type="button" class="chip disc-chip" id="disc-chip" hidden title="설정 → 주변 기기에서 끌 수 있어요"><span class="dot"></span><span id="disc-text">주변에 보이는 중</span></button>
     <div class="chip" id="net-chip" data-state="off"><span class="dot"></span><span id="net-text">시작 전</span></div>
     <button type="button" class="icon-btn" id="settings-btn" aria-label="설정" title="설정">
       <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg>
@@ -57,7 +58,7 @@
           <div class="badge-icon send"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 16V4"/><path d="M7 9l5-5 5 5"/><path d="M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3"/></svg></div>
           <div>
             <h2>파일 보내기</h2>
-            <p class="muted">파일을 고르면 받는 PC에 보낼 티켓이 생겨요</p>
+            <p class="muted">파일을 고른 뒤 받는 PC를 고르거나 티켓을 보내요</p>
           </div>
         </div>
         <div class="dropzone" id="dropzone">
@@ -120,17 +121,42 @@
         <ul class="file-list" id="send-files"></ul>
         <button type="button" class="btn ghost sm" id="send-add">+ 파일 더하기</button>
       </section>
-      <section class="card ticket-card">
-        <h2 class="h-sm">받는 PC에 이 티켓을 보내 주세요</h2>
-        <p class="muted small">카톡·메신저로 보내도 돼요. 엉뚱한 사람이 받아도 확인 코드로 막아요.</p>
-        <div class="ticket-box" id="ticket-box" aria-live="polite"><span class="spinner"></span> 주소를 준비하는 중…</div>
-        <div class="row-wrap">
-          <button type="button" class="btn primary" id="copy-ticket" disabled>티켓 복사</button>
-          <button type="button" class="btn ghost" id="copy-cli" disabled>CLI 명령어로 복사</button>
+      <section class="card ticket-card" id="target-card">
+        <h2 class="h-sm">받는 PC 고르기</h2>
+        <div class="tabs small-tabs" role="tablist" aria-label="받는 PC 고르는 방법" id="send-tabs">
+          <button type="button" role="tab" class="tab" data-stab="nearby" aria-selected="true">주변 기기 <span class="tab-count" id="stab-count-nearby"></span></button>
+          <button type="button" role="tab" class="tab" data-stab="trusted" aria-selected="false">신뢰하는 기기 <span class="tab-count" id="stab-count-trusted"></span></button>
+          <button type="button" role="tab" class="tab" data-stab="ticket" aria-selected="false">티켓</button>
         </div>
-        <div class="wait-line" id="send-wait"><span class="spinner"></span><span id="send-wait-text">받는 PC의 연결을 기다리는 중…</span></div>
+
+        <div class="stab-panel" data-spanel="nearby">
+          <p class="muted small">같은 네트워크에서 <b>주변 기기로 탐색</b>을 켠 P2PS예요. 누르면 티켓 없이 바로 보내요.</p>
+          <ul class="dev-list" id="send-nearby"></ul>
+        </div>
+        <div class="stab-panel" data-spanel="trusted" hidden>
+          <p class="muted small">서로 신뢰하는 기기는 상대가 탐색을 꺼 둬도 보낼 수 있어요. 상대 P2PS가 켜져 있어야 해요.</p>
+          <ul class="dev-list" id="send-trusted"></ul>
+        </div>
+        <div class="stab-panel" data-spanel="ticket" hidden>
+          <p class="muted small">받는 PC에 이 티켓을 보내 주세요. 카톡·메신저로 보내도 돼요. 엉뚱한 사람이 받아도 확인 코드로 막아요.</p>
+          <div class="ticket-box" id="ticket-box" aria-live="polite"><span class="spinner"></span> 주소를 준비하는 중…</div>
+          <div class="row-wrap">
+            <button type="button" class="btn primary" id="copy-ticket" disabled>티켓 복사</button>
+            <button type="button" class="btn ghost" id="copy-cli" disabled>CLI 명령어로 복사</button>
+          </div>
+        </div>
+
+        <div class="push-panel" id="push-panel" hidden>
+          <div class="wait-line"><span class="spinner"></span><strong id="push-title">연결하는 중…</strong></div>
+          <div class="kv"><span class="muted small">받는 PC</span><span class="mono strong" id="push-handle">-</span></div>
+          <span class="muted small" id="push-code-label">확인 코드</span>
+          <div class="big-code" id="push-code">··· ···</div>
+          <p class="small" id="push-help"></p>
+        </div>
+
+        <div class="wait-line" id="send-wait"><span class="spinner"></span><span id="send-wait-text">받는 PC를 고르거나, 티켓으로 연결을 기다리는 중…</span></div>
         <div class="warn-box" id="send-vpn" hidden>VPN 주소가 보여요. 연결이 느리거나 안 되면 VPN을 끄고 다시 해 보세요.</div>
-        <p class="muted small">이 화면을 닫으면 티켓을 못 써요. 다 받을 때까지 켜 두세요.</p>
+        <p class="muted small">다 보낼 때까지 이 화면을 켜 두세요.</p>
       </section>
     </div>
   </section>
@@ -139,7 +165,7 @@
   <section class="screen" id="screen-recv" hidden>
     <div class="screen-head">
       <div>
-        <h1>파일 받기</h1>
+        <h1 id="recv-h1">파일 받기</h1>
         <p class="muted" id="recv-status-line">보내는 PC에 연결하는 중…</p>
       </div>
       <button type="button" class="btn ghost" id="recv-cancel">그만두기</button>
@@ -155,6 +181,7 @@
         <div class="big-code" id="recv-code">··· ···</div>
         <p class="small" id="recv-code-help">연결되면 확인 코드가 나와요.</p>
         <div class="kv"><span class="muted small">보내는 기기</span><span class="mono" id="recv-device">-</span></div>
+        <div class="trust-badge" id="recv-trusted" hidden>신뢰하는 기기</div>
         <div class="kv"><span class="muted small">지금 경로</span><span id="recv-path">-</span></div>
         <div class="warn-box" id="recv-vpn" hidden>VPN 주소가 보여요. 느리거나 끊기면 VPN을 끄고 다시 해 보세요.</div>
       </section>
@@ -277,6 +304,7 @@
     <div class="tabs" role="tablist" aria-label="설정">
       <button type="button" role="tab" class="tab" data-tab="general" aria-selected="true">일반</button>
       <button type="button" role="tab" class="tab" data-tab="nearby" aria-selected="false">주변 기기</button>
+      <button type="button" role="tab" class="tab" data-tab="trusted" aria-selected="false">신뢰하는 기기</button>
       <button type="button" role="tab" class="tab" data-tab="about" aria-selected="false">정보</button>
     </div>
 
@@ -306,9 +334,25 @@
         <p class="muted small">별명은 누구나 같은 걸 쓸 수 있어요. 처음 연결할 때는 꼭 양쪽 화면의 <b>확인 코드 6자리</b>를 비교하세요.</p>
       </div>
       <div class="set-row">
-        <div class="set-label"><strong>주변 기기로 탐색</strong><span class="muted small">같은 네트워크의 P2PS에 이 PC를 보여 줘요</span></div>
-        <div class="set-value"><span class="soon">다음 업데이트</span></div>
+        <div class="set-label"><strong>주변 기기로 탐색</strong><span class="muted small">켜 두면 같은 네트워크의 P2PS 목록에 이 PC가 보이고, 티켓 없이 파일을 받을 수 있어요. 받을 때마다 받을지 물어봐요</span></div>
+        <div class="set-value">
+          <select id="set-discover" aria-label="주변 기기로 탐색">
+            <option value="off">꺼짐</option>
+            <option value="ten-minutes">10분 동안</option>
+            <option value="while-open">앱을 켜 둔 동안</option>
+          </select>
+        </div>
       </div>
+      <p class="muted small" id="set-discover-note">꺼져 있어도 다른 PC는 볼 수 있어요. 앱을 다시 켜면 꺼짐으로 돌아가요.</p>
+    </section>
+
+    <section class="card settings-panel" data-panel="trusted" hidden>
+      <div class="row-between">
+        <div class="set-label"><strong>신뢰하는 기기</strong><span class="muted small">서로 신뢰하는 기기끼리는 티켓 없이 보낼 수 있어요. 7일 동안 유지되고, 서로 주고받을 때마다 다시 7일이 돼요</span></div>
+        <button type="button" class="btn primary sm" id="trust-add">+ 기기 추가</button>
+      </div>
+      <ul class="dev-list trust-list" id="trust-list"></ul>
+      <p class="muted small">받는 방식: <b>수락 후 받기</b>는 받을 때마다 물어봐요. <b>바로 받기</b>는 묻지 않고 저장 위치에 바로 받아요 (저장 공간이 모자라면 물어봐요).</p>
     </section>
 
     <section class="card settings-panel" data-panel="about" hidden>
@@ -386,6 +430,55 @@
       <button type="button" class="btn ghost sm" id="rec-log">로그 보기</button>
       <button type="button" class="btn ghost sm" id="rec-folder">폴더 열기</button>
       <button type="button" class="btn primary sm" id="rec-resend">다시 보내기</button>
+    </div>
+    <div class="rec-trust" id="rec-trust" hidden>
+      <span class="small" id="rec-trust-text"></span>
+      <button type="button" class="btn ghost sm" id="rec-trust-btn">대상 PC를 신뢰하는 기기로 설정</button>
+    </div>
+  </div>
+</div>
+
+<!-- 신뢰하는 기기 추가 -->
+<div class="modal-back" id="modal-trust-add" hidden>
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="ta-title">
+    <div class="rec-head">
+      <h2 id="ta-title" class="rec-title">신뢰하는 기기 추가</h2>
+      <button type="button" class="file-x" id="ta-close" aria-label="닫기" title="닫기">×</button>
+    </div>
+    <div id="ta-form">
+      <label class="field-label" for="ta-input">기기 별명 또는 기기 ID</label>
+      <input type="text" id="ta-input" autocomplete="off" spellcheck="false" placeholder="예: 민수 노트북 · 민수@a1b2c3 · 64글자 기기 ID">
+      <ul class="dev-list suggest" id="ta-suggest" role="listbox" aria-label="고를 수 있는 기기"></ul>
+      <p class="muted small" id="ta-hint">주변 기기와 최근에 주고받은 기기에서 찾아요. 같은 별명이 여러 개면 @ 뒤 6글자로 골라 주세요.</p>
+      <div class="form-error" id="ta-error" role="alert" hidden></div>
+      <div class="row-end">
+        <button type="button" class="btn ghost" id="ta-cancel">닫기</button>
+        <button type="button" class="btn primary" id="ta-send" disabled>신청 보내기</button>
+      </div>
+    </div>
+    <div id="ta-wait" hidden>
+      <div class="wait-line"><span class="spinner"></span><span id="ta-wait-text">신청을 보내는 중…</span></div>
+      <div class="kv"><span class="muted small">상대</span><span class="mono strong" id="ta-handle">-</span></div>
+      <span class="muted small">확인 코드</span>
+      <div class="big-code" id="ta-code">··· ···</div>
+      <p class="small">상대 화면에 같은 코드가 떠요. 상대가 <b>[수락]</b>을 누르면 서로 신뢰하는 기기가 돼요. 이 창을 닫아도 결과는 알려 줘요.</p>
+      <div class="row-end"><button type="button" class="btn ghost" id="ta-hide">닫기</button></div>
+    </div>
+  </div>
+</div>
+
+<!-- 신뢰 신청 받음 -->
+<div class="modal-back" id="modal-trust-in" hidden>
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="ti-title">
+    <h2 id="ti-title">신뢰하는 기기 신청이 왔어요</h2>
+    <div class="kv"><span class="muted small">보낸 기기</span><span class="mono strong" id="ti-handle">-</span></div>
+    <span class="muted small">확인 코드</span>
+    <div class="big-code" id="ti-code">··· ···</div>
+    <p class="strong">상대 화면의 코드와 같을 때만 수락하세요</p>
+    <p class="muted small">수락하면 7일 동안 서로 티켓 없이 보낼 수 있어요. 받을 때는 지금처럼 받을지 물어봐요 (설정 → 신뢰하는 기기에서 바꿀 수 있어요). 모르는 기기면 거절하세요.</p>
+    <div class="row-end">
+      <button type="button" class="btn ghost" id="ti-no">거절</button>
+      <button type="button" class="btn primary" id="ti-yes">수락</button>
     </div>
   </div>
 </div>

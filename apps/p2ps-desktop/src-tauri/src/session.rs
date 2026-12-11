@@ -136,6 +136,8 @@ struct OfferEv {
     /// 보내는 기기 핸들 `별명@앞6글자`와 앱 종류(desktop/cli/unknown).
     peer_handle: String,
     peer_kind: &'static str,
+    /// 신뢰하는 기기에서 "바로 받기"로 묻지 않고 받는 중.
+    auto: bool,
 }
 
 #[derive(Clone, Serialize)]
@@ -518,6 +520,11 @@ fn record_success(app: &AppHandle, id: u64, role: Role, report: &Report, mb_per_
     if ok && let Some(old) = draft.resend_of {
         st.remove_record(old);
     }
+    // 신뢰하는 기기와 전송에 성공하면 다시 7일 (U16).
+    if ok && let Some(p) = &draft.peer && st.trust_renew(&p.id, &p.name) {
+        let list = st.ui.lock().expect("ui").trusted.clone();
+        let _ = app.emit("trust:changed", list);
+    }
     // 핸들 표시용으로 상대 정보는 다시 돌려 둔다 (세션이 곧 끝난다).
     st.with(id, |s| s.draft.peer = draft.peer.clone());
     Some(rid)
@@ -568,7 +575,80 @@ pub fn file_items(paths: &[PathBuf]) -> Result<Vec<FileItem>, String> {
         .collect())
 }
 
-pub async fn send_body(app: AppHandle, id: u64, ep: Endpoint, mut rx: mpsc::Receiver<Connection>, log: SessionLog) -> Result<()> {
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PushingEv {
+    id: u64,
+    handle: String,
+    code: String,
+    trusted: bool,
+}
+
+/// 밀어 보내기: 받는 기기에 바로 연결한다 (주변 기기·신뢰하는 기기). 실패 이유는 화면에 그대로 보인다.
+async fn push_connect(app: &AppHandle, id: u64, ep: &Endpoint, target_hex: &str, log: &SessionLog) -> Result<Connection, String> {
+    let st = app.state::<App>();
+    let target: iroh::EndpointId = target_hex.parse().map_err(|_| "기기 ID가 올바르지 않아요.".to_string())?;
+    let addrs = st.nearby.addrs_of(&target);
+    let addr = EndpointAddr::new(target).with_addrs(addrs.iter().copied().map(iroh::TransportAddr::Ip));
+    let trusted = st.trusted_valid(target_hex);
+    let name = trusted
+        .as_ref()
+        .map(|t| t.name.clone())
+        .filter(|n| !n.is_empty())
+        .or_else(|| st.nearby.name_of(&target))
+        .or_else(|| st.known_name(target_hex))
+        .unwrap_or_default();
+    let code = confirm::format_code(confirm::confirm_code(ep.id().as_bytes(), target.as_bytes()));
+    log.line(&format!("밀어 보내기: {target} ({}) / 확인 코드 {code} / 주변에서 본 주소 {addrs:?}", if trusted.is_some() { "신뢰하는 기기" } else { "주변 기기" }));
+    emit(app, "send:pushing", PushingEv { id, handle: state::handle(&name, target_hex), code, trusted: trusted.is_some() });
+    match tokio::time::timeout(Duration::from_secs(25), ep.connect(addr, p2ps_core::ALPN_PUSH)).await {
+        Ok(Ok(c)) => Ok(c),
+        Ok(Err(e)) => Err(format!("상대 PC에 연결하지 못했어요. 상대 P2PS가 켜져 있는지 확인해 주세요. ({e})")),
+        Err(_) => Err("상대 PC에 연결하지 못했어요 (25초). 상대 P2PS가 켜져 있는지, 같은 네트워크인지 확인해 주세요.".into()),
+    }
+}
+
+/// 끌어 받기(티켓) 연결의 승인. 허용하면 true, 거절·끊김이면 false (다음 연결을 기다린다).
+async fn approve_pull(app: &AppHandle, id: u64, ep: &Endpoint, conn: &Connection, log: &SessionLog) -> bool {
+    let st = app.state::<App>();
+    let rp = conn.remote_id();
+    let code = confirm::format_code(confirm::confirm_code(ep.id().as_bytes(), rp.as_bytes()));
+    log.line(&format!("새 기기가 연결을 요청: {rp} / 확인 코드 {code}"));
+    let (atx, arx) = oneshot::channel();
+    st.with(id, |s| s.approve = Some(atx));
+    let known_name = st.known_name(&rp.to_string());
+    emit(app, "send:request", RequestEv { id, device: state::short_id(&rp.to_string()), code, known_name });
+    // 답을 기다리는 동안 받는 PC가 포기·종료하면 바로 알아챈다 (L9).
+    let answer: Result<bool, ConnectionError> = tokio::select! {
+        a = arx => Ok(a.unwrap_or(false)),
+        err = conn.closed() => Err(err),
+    };
+    st.with(id, |s| s.approve = None);
+    match answer {
+        Err(err) => {
+            let reason = net::explain_close(&err);
+            log.line(&format!("승인 전에 연결이 끊김: {reason}"));
+            emit(app, "send:request-gone", ReasonEv { id, reason });
+            false
+        }
+        Ok(false) => {
+            log.line("거절함");
+            conn.close(net::CLOSE_REJECTED, b"rejected");
+            emit(app, "send:rejected", IdOnly { id });
+            false
+        }
+        Ok(true) => true,
+    }
+}
+
+pub async fn send_body(
+    app: AppHandle,
+    id: u64,
+    ep: Endpoint,
+    mut rx: mpsc::Receiver<Connection>,
+    mut push_rx: mpsc::Receiver<String>,
+    log: SessionLog,
+) -> Result<()> {
     let st = app.state::<App>();
     net::wait_ready(&ep, st.mode).await;
     let ticket = net::make_ticket(&ep);
@@ -576,69 +656,59 @@ pub async fn send_body(app: AppHandle, id: u64, ep: Endpoint, mut rx: mpsc::Rece
     emit(&app, "send:ticket", TicketEv { id, ticket, vpn: net::looks_like_vpn(&ep) });
 
     loop {
-        let Some(conn) = rx.recv().await else { bail!("연결을 기다리다 멈췄어요") };
+        // 티켓으로 들어오는 연결(끌어 받기) 또는 화면에서 고른 받는 기기(밀어 보내기)를 기다린다.
+        let (conn, pushed) = tokio::select! {
+            c = rx.recv() => {
+                let Some(c) = c else { bail!("연결을 기다리다 멈췄어요") };
+                (c, false)
+            }
+            t = push_rx.recv() => {
+                let Some(target) = t else { continue };
+                st.with(id, |s| s.pushing = true);
+                match push_connect(&app, id, &ep, &target, &log).await {
+                    Ok(c) => (c, true),
+                    Err(reason) => {
+                        log.line(&format!("밀어 보내기 실패: {reason}"));
+                        st.with(id, |s| s.pushing = false);
+                        emit(&app, "send:push-failed", ReasonEv { id, reason });
+                        continue;
+                    }
+                }
+            }
+        };
         let start = Instant::now();
         st.with(id, |s| s.conn = Some(conn.clone()));
         let rp = conn.remote_id();
-        let code = confirm::format_code(confirm::confirm_code(ep.id().as_bytes(), rp.as_bytes()));
-        log.line(&format!("새 기기가 연결을 요청: {rp} / 확인 코드 {code}"));
         // 승인 전부터 경로를 본다 (L15).
         let tracker = track_paths(&app, id, &conn, start, &log);
 
-        let (atx, arx) = oneshot::channel();
-        st.with(id, |s| s.approve = Some(atx));
-        let known_name = st.known_name(&rp.to_string());
-        emit(&app, "send:request", RequestEv { id, device: state::short_id(&rp.to_string()), code, known_name });
-        // 답을 기다리는 동안 받는 PC가 포기·종료하면 바로 알아챈다 (L9).
-        let answer: Result<bool, ConnectionError> = tokio::select! {
-            a = arx => Ok(a.unwrap_or(false)),
-            err = conn.closed() => Err(err),
-        };
-        st.with(id, |s| s.approve = None);
-        match answer {
-            Err(err) => {
-                let reason = net::explain_close(&err);
-                log.line(&format!("승인 전에 연결이 끊김: {reason}"));
-                st.with(id, |s| {
-                    s.conn = None;
-                    s.draft.paths.clear();
-                });
-                emit(&app, "send:request-gone", ReasonEv { id, reason });
-                continue;
-            }
-            Ok(false) => {
-                log.line("거절함");
-                conn.close(net::CLOSE_REJECTED, b"rejected");
-                st.with(id, |s| {
-                    s.conn = None;
-                    s.draft.paths.clear();
-                });
-                emit(&app, "send:rejected", IdOnly { id });
-                continue;
-            }
-            Ok(true) => {}
+        if !pushed && !approve_pull(&app, id, &ep, &conn, &log).await {
+            st.with(id, |s| {
+                s.conn = None;
+                s.draft.paths.clear();
+            });
+            continue;
         }
 
-        // 허용: 이제 다른 연결은 받지 않는다.
-        *st.inbox.lock().expect("inbox") = None;
-        while let Ok(other) = rx.try_recv() {
-            other.close(net::CLOSE_REJECTED, net::REJECT_BUSY);
-        }
+        // 이제 다른 연결은 받지 않는다. 밀어 보내기가 거절되면 되돌린다.
+        let saved_inbox = st.inbox.lock().expect("inbox").take();
         let paths = st
             .with(id, |s| {
                 s.busy = true;
                 s.files.clone()
             })
             .unwrap_or_default();
-        log.line("허용함. 보낼 파일:");
+        log.line(if pushed { "밀어 보내기 연결됨. 보낼 파일:" } else { "허용함. 보낼 파일:" });
         let files = Arc::new(transfer::prepare_files(&paths)?);
         for f in files.iter() {
             log.line(&format!("  - {} ({})", f.entry.rel_path, progress::human_bytes(f.entry.size)));
         }
-        emit(&app, "send:approved", IdOnly { id });
+        emit(&app, if pushed { "send:pushed" } else { "send:approved" }, IdOnly { id });
 
         let progress = Arc::new(Progress::default());
-        let peer = Peer { id: rp.to_string(), name: st.known_name(&rp.to_string()).unwrap_or_default(), app: String::new() };
+        let peer_hex = rp.to_string();
+        let known = st.trusted_valid(&peer_hex).map(|t| t.name).filter(|n| !n.is_empty()).or_else(|| st.nearby.name_of(&rp)).or_else(|| st.known_name(&peer_hex));
+        let peer = Peer { id: peer_hex, name: known.unwrap_or_default(), app: String::new() };
         let rec_files: Vec<RecFile> = files
             .iter()
             .map(|f| RecFile { name: f.entry.rel_path.clone(), size: f.entry.size, ok: false, saved_as: None, src: Some(f.path.display().to_string()) })
@@ -652,17 +722,40 @@ pub async fn send_body(app: AppHandle, id: u64, ep: Endpoint, mut rx: mpsc::Rece
             s.draft.progress = Some(progress.clone());
         });
         let ticker = spawn_ticker(app.clone(), id, Role::Send, progress.clone(), tracker.current.clone(), ep.clone(), log.clone());
-        let result = transfer::send(&conn, files, progress).await;
+        let result = transfer::send(&conn, files, progress.clone()).await;
         ticker.abort();
-        return match result {
+        match result {
             Ok(report) => {
                 conn.close(net::CLOSE_OK, b"done");
                 st.with(id, |s| s.conn = None);
                 finish_report(&app, id, Role::Send, &report, &tracker, None, &log);
-                Ok(())
+                return Ok(());
             }
-            Err(e) => Err(e.context("보내지 못했어요")),
-        };
+            Err(e) => {
+                // 밀어 보내기를 받는 쪽이 문 앞에서 거절(받지 않는 상태·다른 전송 중)했으면 다른 기기를 고를 수 있게 되돌린다.
+                let rejected_at_door = pushed
+                    && progress.phase() == Phase::Waiting
+                    && matches!(conn.close_reason(), Some(ConnectionError::ApplicationClosed(c)) if c.error_code == net::CLOSE_REJECTED);
+                if rejected_at_door {
+                    let reason = conn.close_reason().map(|r| net::explain_close(&r)).unwrap_or_default();
+                    log.line(&format!("밀어 보내기 거절됨: {reason}"));
+                    *st.inbox.lock().expect("inbox") = saved_inbox;
+                    st.with(id, |s| {
+                        s.conn = None;
+                        s.busy = false;
+                        s.pushing = false;
+                        s.draft = records::Draft { log: s.draft.log.take(), resend_of: s.draft.resend_of, ..Default::default() };
+                    });
+                    emit(&app, "send:push-failed", ReasonEv { id, reason });
+                    continue;
+                }
+                // 남아 있던 끌어 받기 연결은 정리한다.
+                while let Ok(other) = rx.try_recv() {
+                    other.close(net::CLOSE_REJECTED, net::REJECT_BUSY);
+                }
+                return Err(e.context("보내지 못했어요"));
+            }
+        }
     }
 }
 
@@ -737,7 +830,6 @@ async fn connect_with_notice(app: &AppHandle, id: u64, ep: &Endpoint, addr: Endp
 }
 
 pub async fn receive_body(app: AppHandle, id: u64, ep: Endpoint, addr: EndpointAddr, out: PathBuf, log: SessionLog) -> Result<()> {
-    let st = app.state::<App>();
     std::fs::create_dir_all(&out).with_context(|| format!("저장 폴더를 만들 수 없어요: {}", out.display()))?;
     log.line(&format!("상대 기기 ID: {}", addr.id));
     log.line(&format!("티켓 주소: {:?}", addr.addrs));
@@ -746,27 +838,81 @@ pub async fn receive_body(app: AppHandle, id: u64, ep: Endpoint, addr: EndpointA
 
     let start = Instant::now();
     let conn = connect_with_notice(&app, id, &ep, addr.clone(), start, &log).await?;
+    receive_on(app, id, ep, conn, start, out, log, None).await
+}
+
+/// 밀어 받기: 다른 기기가 이 PC로 바로 보내 왔다 (주변 기기·신뢰하는 기기).
+pub async fn receive_push_body(app: AppHandle, id: u64, ep: Endpoint, conn: Connection, out: PathBuf, log: SessionLog) -> Result<()> {
+    std::fs::create_dir_all(&out).with_context(|| format!("저장 폴더를 만들 수 없어요: {}", out.display()))?;
+    let peer_hex = conn.remote_id().to_string();
+    let trusted = app.state::<App>().trusted_valid(&peer_hex);
+    log.line(&format!("밀어 받기: {peer_hex} ({})", match &trusted {
+        Some(t) if t.auto_accept => "신뢰하는 기기, 바로 받기",
+        Some(_) => "신뢰하는 기기, 수락 후 받기",
+        None => "주변 기기",
+    }));
+    log.line(&format!("저장 폴더: {}", out.display()));
+    receive_on(app, id, ep, conn, Instant::now(), out, log, Some(PushIn { trusted })).await
+}
+
+/// 밀어 받기 정보.
+pub struct PushIn {
+    pub trusted: Option<crate::trust::TrustEntry>,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct IncomingEv {
+    id: u64,
+    code: String,
+    device: String,
+    known_name: Option<String>,
+    trusted: bool,
+    auto: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn receive_on(app: AppHandle, id: u64, ep: Endpoint, conn: Connection, start: Instant, out: PathBuf, log: SessionLog, push: Option<PushIn>) -> Result<()> {
+    let st = app.state::<App>();
     st.with(id, |s| s.conn = Some(conn.clone()));
-    let code = confirm::format_code(confirm::confirm_code(addr.id.as_bytes(), ep.id().as_bytes()));
+    let peer = conn.remote_id();
+    let peer_id = peer.to_string();
+    // 확인 코드는 언제나 (보내는 쪽, 받는 쪽) 순서.
+    let code = confirm::format_code(confirm::confirm_code(peer.as_bytes(), ep.id().as_bytes()));
     log.line(&format!("연결됨 ({:.2}초) / 확인 코드 {code}", start.elapsed().as_secs_f64()));
-    let peer_id = addr.id.to_string();
-    let known_name = st.known_name(&peer_id);
+    let trusted = push.as_ref().and_then(|p| p.trusted.clone());
+    let known_name = trusted
+        .as_ref()
+        .map(|t| t.name.clone())
+        .filter(|n| !n.is_empty())
+        .or_else(|| st.nearby.name_of(&peer))
+        .or_else(|| st.known_name(&peer_id));
     st.with(id, |s| {
         s.draft.peer = Some(Peer { id: peer_id.clone(), name: known_name.clone().unwrap_or_default(), app: String::new() });
         s.draft.folder = Some(out.display().to_string());
+        s.pushed_in = push.is_some();
     });
-    emit(
-        &app,
-        "recv:connected",
-        ConnectedEv {
-            id,
-            code,
-            device: state::short_id(&peer_id),
-            secs: start.elapsed().as_secs_f64(),
-            vpn: net::looks_like_vpn(&ep),
-            known_name,
-        },
-    );
+    let auto = trusted.as_ref().is_some_and(|t| t.auto_accept);
+    if push.is_some() {
+        emit(
+            &app,
+            "recv:incoming",
+            IncomingEv { id, code, device: state::short_id(&peer_id), known_name, trusted: trusted.is_some(), auto },
+        );
+    } else {
+        emit(
+            &app,
+            "recv:connected",
+            ConnectedEv {
+                id,
+                code,
+                device: state::short_id(&peer_id),
+                secs: start.elapsed().as_secs_f64(),
+                vpn: net::looks_like_vpn(&ep),
+                known_name,
+            },
+        );
+    }
     let tracker = track_paths(&app, id, &conn, start, &log);
     let progress = Arc::new(Progress::default());
     let ticker = spawn_ticker(app.clone(), id, Role::Receive, progress.clone(), tracker.current.clone(), ep.clone(), log.clone());
@@ -816,6 +962,9 @@ pub async fn receive_body(app: AppHandle, id: u64, ep: Endpoint, addr: EndpointA
                     peer_handle = state::handle(&p.name, &p.id);
                 }
             });
+            // 신뢰하는 기기 + 바로 받기: 저장 공간·FAT32에 문제가 없으면 묻지 않고 받는다 (U17).
+            let space_ok = free.is_none_or(|f| f >= total);
+            let auto_now = auto && space_ok && !fat_problem;
             emit(
                 &app,
                 "recv:offer",
@@ -830,8 +979,17 @@ pub async fn receive_body(app: AppHandle, id: u64, ep: Endpoint, addr: EndpointA
                     has_big_file,
                     peer_handle,
                     peer_kind: transfer::peer_kind(&peer_app),
+                    auto: auto_now,
                 },
             );
+            if auto_now {
+                log.line("신뢰하는 기기라 바로 받음");
+                if let Some(tx) = app.state::<App>().with(id, |s| s.offer.take()).flatten() {
+                    let _ = tx.send(true);
+                }
+            } else if auto {
+                log.line("바로 받기 설정이지만 저장 공간·FAT32 문제로 물어봄");
+            }
             async move {
                 // 답을 기다리는 동안 보내는 PC가 그만두면 "안 받기"로 끝내고, 아래에서 이유를 알린다.
                 let answer = tokio::select! {

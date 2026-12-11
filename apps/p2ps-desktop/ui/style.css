@@ -401,3 +401,47 @@ main { flex: 1; overflow: auto; }
 .rec-status[data-ok="0"] { background: var(--danger-soft); color: var(--danger-fg); }
 .rec-files-head { margin-top: 4px; }
 .tag.fail-soft { color: var(--danger-fg); background: var(--danger-soft); }
+
+/* 받는 PC 고르기 (보내기 화면 탭) */
+.small-tabs .tab { padding: 8px 12px; font-size: 13.5px; }
+.tab-count { font-size: 11.5px; color: var(--muted); font-weight: 500; margin-left: 2px; }
+.stab-panel { display: flex; flex-direction: column; gap: 10px; }
+.dev-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; }
+.dev-row { display: flex; align-items: center; gap: 10px; padding: 9px 4px; border-top: 1px solid var(--divider); min-width: 0; }
+.dev-row:first-child { border-top: 0; }
+.dev-main { display: flex; flex-direction: column; gap: 1px; min-width: 0; flex: 1; }
+.dev-name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dev-name .at { color: var(--muted); font-weight: 500; font-family: var(--mono, ui-monospace, Consolas, monospace); font-size: 12.5px; }
+.dev-sub { font-size: 12px; color: var(--muted); }
+.dev-sub.expired { color: var(--danger-fg); }
+.dev-empty { padding: 14px 4px; font-size: 13px; color: var(--muted); line-height: 1.55; }
+.trust-badge { display: inline-block; align-self: flex-start; font-size: 11.5px; font-weight: 600; padding: 2px 8px; border-radius: 6px; color: var(--ok-fg); background: var(--ok-soft); flex: none; }
+.dev-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--input-border); flex: none; }
+.dev-dot.on { background: var(--ok-fg); }
+.push-panel { display: flex; flex-direction: column; gap: 10px; padding: 12px 14px; border-radius: 12px; background: var(--surface-2); border: 1px solid var(--border); }
+.push-panel .big-code { margin: 0; }
+
+/* 주변에 보이는 중 */
+.disc-chip { cursor: pointer; background: var(--ok-soft); color: var(--ok-fg); border-color: transparent; font: inherit; font-size: 12.5px; }
+.disc-chip .dot { background: var(--ok-fg); animation: pulse 1.6s ease-in-out infinite; }
+
+/* 설정: 주변 기기·신뢰하는 기기 */
+select { min-height: 36px; padding: 0 10px; border: 1px solid var(--input-border); border-radius: 10px; background: var(--surface); color: var(--text); font: inherit; font-size: 13.5px; cursor: pointer; }
+select:disabled { opacity: 0.55; cursor: default; }
+.settings-panel > .row-between { padding: 14px 0; align-items: flex-start; gap: 16px; }
+.settings-panel > p.muted.small { padding: 0 0 14px; }
+.trust-list { border-top: 1px solid var(--divider); margin-bottom: 10px; }
+.trust-list .dev-row { padding: 11px 0; }
+.trust-list select { min-height: 32px; font-size: 13px; }
+
+/* 기록 상세 → 신뢰 */
+.rec-trust { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding-top: 10px; border-top: 1px solid var(--divider); }
+
+/* 신뢰하는 기기 추가 */
+#ta-input { width: 100%; min-height: 40px; padding: 0 12px; border: 1px solid var(--input-border); border-radius: 10px; background: var(--surface); color: var(--text); font: inherit; }
+.suggest { max-height: 220px; overflow: auto; border: 1px solid var(--border); border-radius: 10px; }
+.suggest:empty { display: none; }
+.suggest .dev-row { padding: 8px 10px; cursor: pointer; }
+.suggest .dev-row:hover, .suggest .dev-row[aria-selected="true"] { background: var(--primary-soft); }
+#ta-form, #ta-wait { display: flex; flex-direction: column; gap: 10px; }
+#ta-form[hidden], #ta-wait[hidden] { display: none; }

@@ -3,7 +3,9 @@
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use crate::nearby::Nearby;
 use crate::records::{self, Draft, LegacyItem, Record};
+use crate::trust::{self, TrustEntry, TrustState};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use iroh::endpoint::Connection;
@@ -46,6 +48,12 @@ pub struct Session {
     pub busy: bool,
     /// 기록 재료 (상대·파일·경로·진행률).
     pub draft: Draft,
+    /// SP: 밀어 보내기 요청(받는 기기 ID). 화면의 주변 기기·신뢰하는 기기 클릭.
+    pub push: Option<mpsc::Sender<String>>,
+    /// SP: 밀어 보내기 연결을 시도하는 중 (그동안 들어오는 끌어 받기 연결은 "busy"로 거절).
+    pub pushing: bool,
+    /// RP: 밀어 받기 세션인지.
+    pub pushed_in: bool,
 }
 
 /// 메인 화면 위 상태 표시.
@@ -85,6 +93,9 @@ pub struct UiState {
     pub recent: Vec<LegacyItem>,
     #[serde(default)]
     pub out_dir: Option<String>,
+    /// 신뢰하는 기기 (만료된 것도 "만료됨"으로 남긴다).
+    #[serde(default)]
+    pub trusted: Vec<TrustEntry>,
 }
 
 impl UiState {
@@ -126,6 +137,8 @@ pub struct App {
     /// SP가 받는 PC를 기다리는 동안만 Some. 그 밖의 연결은 이유와 함께 거절한다.
     pub inbox: Mutex<Option<mpsc::Sender<Connection>>>,
     pub ui: Mutex<UiState>,
+    pub nearby: Nearby,
+    pub trust: TrustState,
     next_id: AtomicU64,
 }
 
@@ -143,6 +156,8 @@ impl App {
             session: Mutex::new(None),
             inbox: Mutex::new(None),
             ui: Mutex::new(ui),
+            nearby: Nearby::default(),
+            trust: TrustState::default(),
             next_id: AtomicU64::new(1),
         }
     }
@@ -159,7 +174,7 @@ impl App {
         }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
-        *g = Some(Session { id, role, cancel: Some(tx), approve: None, offer: None, conn: None, files, busy: false, draft: Draft::default() });
+        *g = Some(Session { id, role, cancel: Some(tx), approve: None, offer: None, conn: None, files, busy: false, draft: Draft::default(), push: None, pushing: false, pushed_in: false });
         Ok((id, rx))
     }
 
@@ -248,6 +263,60 @@ impl App {
             .filter_map(|r| r.peer.as_ref())
             .find(|p| p.id == peer_id && !p.name.is_empty())
             .map(|p| p.name.clone())
+    }
+
+    /// 기간이 남은 신뢰하는 기기.
+    pub fn trusted_valid(&self, id: &str) -> Option<TrustEntry> {
+        let now = trust::now();
+        self.ui.lock().expect("ui lock").trusted.iter().find(|t| t.id == id && t.expires > now).cloned()
+    }
+
+    /// 신뢰하는 기기로 넣거나(새로) 다시 7일로 늘린다. 받는 방식 설정은 그대로.
+    pub fn trust_upsert(&self, id: &str, name: &str, app: &str) {
+        let now = trust::now();
+        self.update_ui(|u| {
+            if let Some(t) = u.trusted.iter_mut().find(|t| t.id == id) {
+                t.expires = trust::expiry_from(now);
+                if !name.is_empty() {
+                    t.name = name.to_string();
+                }
+                if !app.is_empty() {
+                    t.app = app.to_string();
+                }
+            } else {
+                u.trusted.insert(
+                    0,
+                    TrustEntry { id: id.into(), name: name.into(), app: app.into(), since: now, expires: trust::expiry_from(now), auto_accept: false },
+                );
+            }
+        });
+    }
+
+    /// 전송에 성공했을 때: 기간이 남은 신뢰하는 기기면 다시 7일 (U16). 만료된 기기는 다시 신청해야 한다.
+    pub fn trust_renew(&self, id: &str, name: &str) -> bool {
+        if self.trusted_valid(id).is_none() {
+            return false;
+        }
+        self.trust_upsert(id, name, "");
+        true
+    }
+
+    pub fn trust_remove(&self, id: &str) -> bool {
+        let mut removed = false;
+        self.update_ui(|u| {
+            let before = u.trusted.len();
+            u.trusted.retain(|t| t.id != id);
+            removed = before != u.trusted.len();
+        });
+        removed
+    }
+
+    pub fn trust_set_auto(&self, id: &str, auto: bool) {
+        self.update_ui(|u| {
+            if let Some(t) = u.trusted.iter_mut().find(|t| t.id == id) {
+                t.auto_accept = auto;
+            }
+        });
     }
 
     pub fn nickname(&self) -> String {

@@ -38,6 +38,16 @@ const S = {
   deviceFull: '',
   resendOf: null,
   openRecord: null,
+  nearby: [],
+  trusted: [],
+  discover: { mode: 'off', remaining: null },
+  discoverAt: 0,
+  stab: 'nearby',
+  pushing: null,
+  pushIn: null,
+  taSel: null,
+  taPending: false,
+  trustIn: null,
 };
 
 const KIND_APP = { desktop: '데스크톱 앱', cli: 'CLI', unknown: '알 수 없음' };
@@ -172,6 +182,7 @@ function adopt(id) {
 function endSession() {
   if (S.sid !== null) S.lastSid = Math.max(S.lastSid, S.sid);
   S.sid = null;
+  S.pushing = null;
   $('modal-approve').hidden = true;
   refreshRecords();
   $('settings-btn').disabled = false;
@@ -226,6 +237,25 @@ function peerAppKind(app) {
 function handleOf(peer) {
   if (!peer) return null;
   return `${peer.name || 'P2PS'}@${peer.id.slice(0, 6)}`;
+}
+
+const nowSec = () => Math.floor(Date.now() / 1000);
+
+function trustValid(id) {
+  return S.trusted.find((t) => t.id === id && t.expires > nowSec()) || null;
+}
+
+function daysLeft(t) {
+  const left = t.expires - nowSec();
+  if (left <= 0) return '기간이 끝났어요';
+  if (left < 3600) return `${Math.max(1, Math.ceil(left / 60))}분 남음`;
+  if (left < 86400) return `${Math.ceil(left / 3600)}시간 남음`;
+  return `${Math.ceil(left / 86400)}일 남음`;
+}
+
+/** 별명@앞6글자를 화면용으로: 별명은 굵게, @뒤는 회색. */
+function handleNode(name, id, cls) {
+  return el('span', { class: cls || 'dev-name', title: `${name || 'P2PS'}@${id}` }, name || 'P2PS', el('span', { class: 'at', text: `@${id.slice(0, 6)}` }));
 }
 
 function renderRecords() {
@@ -353,8 +383,22 @@ function openRecord(r) {
   $('rec-log').hidden = !r.log;
   $('rec-folder').hidden = !r.folder;
   $('rec-resend').hidden = r.ok || !send || r.legacy;
+  renderRecTrust();
   $('modal-record').hidden = false;
   $('rec-close').focus();
+}
+
+function renderRecTrust() {
+  const r = S.openRecord;
+  const box = $('rec-trust');
+  const kind = r && r.peer ? peerAppKind(r.peer.app) : null;
+  if (!r || !r.peer || r.legacy || kind === 'cli' || r.peer.id === S.deviceFull) { box.hidden = true; return; }
+  const t = trustValid(r.peer.id);
+  box.hidden = false;
+  $('rec-trust-text').textContent = t
+    ? `신뢰하는 기기예요 · ${daysLeft(t)}`
+    : '서로 신뢰하면 다음부터 티켓 없이 바로 보낼 수 있어요 (7일).';
+  $('rec-trust-btn').hidden = !!t;
 }
 
 function closeRecord() {
@@ -437,9 +481,13 @@ async function startSend(paths, resendOf) {
     S.files = r.files;
     S.ticket = null;
     S.approved = false;
+    S.pushing = null;
     resetPaths();
     resetSendUi();
     renderSendFiles();
+    const nb = S.nearby.length, tr = S.trusted.filter((t) => t.expires > nowSec()).length;
+    showSendTab(nb ? 'nearby' : tr ? 'trusted' : 'ticket');
+    renderTargets();
     show('send');
     adopt(r.id);
   } catch (e) {
@@ -455,10 +503,104 @@ function resetSendUi() {
   $('copy-cli').disabled = true;
   $('send-status-line').textContent = '주소를 준비하는 중…';
   $('send-wait').hidden = true;
-  $('send-wait-text').textContent = '받는 PC의 연결을 기다리는 중…';
+  $('send-wait-text').textContent = '받는 PC를 고르거나, 티켓으로 연결을 기다리는 중…';
   $('send-vpn').hidden = true;
   $('send-add').hidden = false;
+  $('push-panel').hidden = true;
+  $('send-tabs').hidden = false;
 }
+
+// ───────────── 받는 PC 고르기 (주변 기기·신뢰하는 기기·티켓) ─────────────
+
+function showSendTab(name) {
+  S.stab = name;
+  for (const t of document.querySelectorAll('#send-tabs .tab')) t.setAttribute('aria-selected', String(t.dataset.stab === name));
+  for (const p of document.querySelectorAll('.stab-panel')) p.hidden = S.pushing !== null || p.dataset.spanel !== name;
+}
+
+function devRow(main, sub, right, dotOn) {
+  return el('li', { class: 'dev-row' },
+    dotOn === undefined ? null : el('span', { class: `dev-dot${dotOn ? ' on' : ''}`, title: dotOn ? '주변에 있어요' : '주변에서 안 보여요' }),
+    el('div', { class: 'dev-main' }, main, sub),
+    ...right);
+}
+
+function renderTargets() {
+  const busy = S.pushing !== null || S.approved;
+  const near = $('send-nearby');
+  near.replaceChildren();
+  for (const d of S.nearby) {
+    near.append(devRow(handleNode(d.name, d.id),
+      el('span', { class: 'dev-sub', text: '주변 기기' }),
+      [d.trusted ? el('span', { class: 'trust-badge', text: '신뢰함' }) : null,
+        el('button', { type: 'button', class: 'btn primary sm', text: '보내기', disabled: busy, onclick: () => pushTo(d.id) })]));
+  }
+  if (!S.nearby.length) {
+    near.append(el('li', { class: 'dev-empty', text: '아직 보이는 기기가 없어요. 받는 PC의 P2PS에서 설정 → 주변 기기 → "주변 기기로 탐색"을 켜 달라고 하세요. 같은 공유기(와이파이)에 있어야 해요.' }));
+  }
+  const tl = $('send-trusted');
+  tl.replaceChildren();
+  const valid = S.trusted.filter((t) => t.expires > nowSec());
+  for (const t of valid) {
+    const here = S.nearby.some((d) => d.id === t.id);
+    tl.append(devRow(handleNode(t.name, t.id),
+      el('span', { class: 'dev-sub', text: `${daysLeft(t)} · ${here ? '주변에 있어요' : '주변에서 안 보여도 켜져 있으면 보낼 수 있어요'}` }),
+      [el('button', { type: 'button', class: 'btn primary sm', text: '보내기', disabled: busy, onclick: () => pushTo(t.id) })], here));
+  }
+  if (!valid.length) {
+    tl.append(el('li', { class: 'dev-empty', text: '신뢰하는 기기가 없어요. 설정 → 신뢰하는 기기에서 추가하거나, 최근 전송 기록을 열어 신청할 수 있어요.' }));
+  }
+  $('stab-count-nearby').textContent = S.nearby.length ? String(S.nearby.length) : '';
+  $('stab-count-trusted').textContent = valid.length ? String(valid.length) : '';
+}
+
+async function pushTo(target) {
+  if (S.sid === null || S.pushing !== null || S.approved) return;
+  try {
+    await invoke('send_push', { id: S.sid, target });
+  } catch (e) {
+    toast(errText(e), 6000);
+  }
+}
+
+on('send:pushing', (p) => {
+  S.pushing = p;
+  $('send-tabs').hidden = true;
+  showSendTab(S.stab);
+  $('push-panel').hidden = false;
+  $('send-wait').hidden = true;
+  $('push-title').textContent = '받는 PC에 연결하는 중…';
+  $('push-handle').textContent = p.handle;
+  $('push-code').textContent = p.code;
+  $('push-help').textContent = p.trusted
+    ? '신뢰하는 기기예요. 상대 설정에 따라 바로 받거나, 받을지 물어봐요.'
+    : '상대 화면에도 같은 확인 코드가 떠요. 코드가 같은지 상대와 확인하세요.';
+  $('send-status-line').textContent = `${p.handle}에 보내는 중…`;
+  renderTargets();
+  renderSendFiles();
+});
+
+on('send:pushed', () => {
+  S.approved = true;
+  S.peer = S.pushing ? S.pushing.handle : '';
+  renderSendFiles();
+  $('push-title').textContent = '연결됐어요. 받는 PC에서 받을지 고르는 중…';
+  $('send-status-line').textContent = '연결됐어요.';
+});
+
+on('send:push-failed', (p) => {
+  S.pushing = null;
+  S.approved = false;
+  $('push-panel').hidden = true;
+  $('send-tabs').hidden = false;
+  $('send-wait').hidden = S.ticket === null;
+  showSendTab(S.stab);
+  renderSendFiles();
+  renderTargets();
+  resetPaths();
+  $('send-status-line').textContent = '받는 PC를 고르거나 티켓을 보내 주세요.';
+  toast(`보내지 못했어요: ${p.reason}`, 8000);
+});
 
 function renderSendFiles() {
   const ul = $('send-files');
@@ -471,9 +613,9 @@ function renderSendFiles() {
       fileIcon(),
       el('div', { class: 'file-main' }, nameNode(f.name)),
       el('span', { class: 'file-size', text: hb(f.size) }),
-      S.approved ? null : el('button', { type: 'button', class: 'file-x', 'aria-label': `${f.name} 빼기`, title: '빼기', text: '×', onclick: () => removeFile(f.path) })));
+      S.approved || S.pushing ? null : el('button', { type: 'button', class: 'file-x', 'aria-label': `${f.name} 빼기`, title: '빼기', text: '×', onclick: () => removeFile(f.path) })));
   }
-  $('send-add').hidden = S.approved;
+  $('send-add').hidden = S.approved || S.pushing !== null;
 }
 
 async function setSendFiles(paths) {
@@ -509,8 +651,10 @@ on('send:ticket', (p) => {
   box.textContent = p.ticket;
   $('copy-ticket').disabled = false;
   $('copy-cli').disabled = false;
-  $('send-status-line').textContent = '티켓이 준비됐어요. 받는 PC에 보내 주세요.';
-  $('send-wait').hidden = false;
+  if (S.pushing === null) {
+    $('send-status-line').textContent = '받는 PC를 고르거나 티켓을 보내 주세요.';
+    $('send-wait').hidden = false;
+  }
   $('send-vpn').hidden = !p.vpn;
 });
 
@@ -538,6 +682,7 @@ on('send:approved', () => {
   S.approved = true;
   S.peer = $('approve-device').textContent.replace(/ \(.*\)$/, '');
   renderSendFiles();
+  renderTargets();
   $('send-status-line').textContent = '허용했어요.';
   $('send-wait-text').textContent = '받는 PC에서 받을지 고르는 중…';
 });
@@ -553,6 +698,12 @@ function setStep(n) {
 
 function resetRecvUi() {
   setStep(1);
+  S.pushIn = null;
+  $('recv-h1').textContent = '파일 받기';
+  $('recv-steps').hidden = false;
+  $('recv-trusted').hidden = true;
+  $('offer-yes').hidden = false;
+  $('offer-no').hidden = false;
   $('recv-status-line').textContent = '보내는 PC에 연결하는 중…';
   $('recv-code').textContent = '··· ···';
   $('recv-code-help').textContent = '연결되면 확인 코드가 나와요.';
@@ -591,6 +742,33 @@ async function startReceive(ev) {
   }
 }
 
+// 밀어 받기: 다른 기기가 이 PC로 바로 보냈다. 화면 쪽에서는 세션을 시작한 적이 없으니 여기서 맡는다.
+T.event.listen('recv:incoming', (e) => {
+  const p = e.payload;
+  if (S.sid !== null || p.id <= S.lastSid) return;
+  for (const m of ['modal-record', 'modal-trust-add']) $(m).hidden = true;
+  S.openRecord = null;
+  S.role = 'receive';
+  $('settings-btn').disabled = true;
+  resetPaths();
+  resetRecvUi();
+  S.pushIn = p;
+  S.peer = p.knownName ? `${p.knownName}@${p.device}` : `@${p.device}`;
+  $('recv-h1').textContent = '파일이 왔어요';
+  $('recv-steps').hidden = true;
+  $('recv-status-line').textContent = `${S.peer}이(가) 이 PC로 바로 보냈어요`;
+  $('recv-code').textContent = p.code;
+  $('recv-code-help').textContent = p.trusted
+    ? (p.auto ? '신뢰하는 기기라 묻지 않고 바로 받아요.' : '신뢰하는 기기예요. 받을지 골라 주세요.')
+    : '보내는 PC 화면의 코드와 같은지 확인하세요. 모르는 기기면 안 받기를 누르세요.';
+  $('recv-device').textContent = S.peer;
+  $('recv-trusted').hidden = !p.trusted;
+  $('recv-wait-title').textContent = '보낼 파일 목록을 받는 중…';
+  $('recv-wait-sub').textContent = '';
+  show('recv');
+  adopt(p.id);
+});
+
 on('recv:connecting', (p) => {
   setStep(1);
   $('recv-wait-title').textContent = '보내는 PC에 연결하는 중…';
@@ -617,7 +795,9 @@ on('recv:connected', (p) => {
 
 on('recv:offer', (p) => {
   setStep(3);
-  $('recv-status-line').textContent = '보내는 PC가 허용했어요. 받을지 골라 주세요.';
+  $('recv-status-line').textContent = S.pushIn
+    ? (p.auto ? `${S.peer}이(가) 보낸 파일을 바로 받는 중…` : `${S.peer}이(가) 보낸 파일이에요. 받을지 골라 주세요.`)
+    : '보내는 PC가 허용했어요. 받을지 골라 주세요.';
   S.offerFiles = p.files;
   if (p.peerHandle) {
     S.peer = p.peerHandle;
@@ -656,9 +836,11 @@ on('recv:offer', (p) => {
   }
   if (renamed) add('warn', '같은 이름의 파일이 있거나 쓸 수 없는 글자가 있어서, 이름을 바꿔 저장하는 파일이 있어요 (→ 표시)');
   $('offer-yes').disabled = blocked;
+  $('offer-yes').hidden = !!p.auto;
+  $('offer-no').hidden = !!p.auto;
   $('recv-wait').hidden = true;
   $('recv-offer').hidden = false;
-  (blocked ? $('offer-no') : $('offer-yes')).focus();
+  if (!p.auto) (blocked ? $('offer-no') : $('offer-yes')).focus();
 });
 
 // ───────────── 전송 중 ─────────────
@@ -922,7 +1104,11 @@ function wire() {
   // 기록 상세 창
   $('rec-close').addEventListener('click', closeRecord);
   $('modal-record').addEventListener('click', (e) => { if (e.target === $('modal-record')) closeRecord(); });
-  document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && !$('modal-record').hidden) closeRecord(); });
+  document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape') return;
+    if (!$('modal-record').hidden) closeRecord();
+    else if (!$('modal-trust-add').hidden) closeTrustAdd();
+  });
   $('rec-delete').addEventListener('click', async () => {
     if (!S.openRecord) return;
     setRecords(await invoke('remove_record', { id: S.openRecord.id }));
@@ -935,9 +1121,31 @@ function wire() {
   // 설정
   $('settings-btn').addEventListener('click', openSettings);
   $('settings-close').addEventListener('click', closeSettings);
-  for (const t of document.querySelectorAll('.tab')) {
+  for (const t of document.querySelectorAll('#screen-settings .tab')) {
     t.addEventListener('click', () => showTab(t.dataset.tab));
   }
+  for (const t of document.querySelectorAll('#send-tabs .tab')) {
+    t.addEventListener('click', () => showSendTab(t.dataset.stab));
+  }
+  $('set-discover').addEventListener('change', changeDiscover);
+  $('disc-chip').addEventListener('click', () => { if (openSettings()) showTab('nearby'); });
+
+  // 신뢰하는 기기
+  $('trust-add').addEventListener('click', () => openTrustAdd());
+  $('ta-close').addEventListener('click', closeTrustAdd);
+  $('ta-cancel').addEventListener('click', closeTrustAdd);
+  $('ta-hide').addEventListener('click', closeTrustAdd);
+  $('ta-input').addEventListener('input', () => { S.taSel = null; $('ta-error').hidden = true; renderSuggest(); });
+  $('ta-input').addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); if (!$('ta-send').disabled) sendTrust(); } });
+  $('ta-send').addEventListener('click', sendTrust);
+  $('rec-trust-btn').addEventListener('click', () => {
+    const r = S.openRecord;
+    if (!r || !r.peer) return;
+    closeRecord();
+    openTrustAdd({ id: r.peer.id, name: r.peer.name || '' }, true);
+  });
+  $('ti-yes').addEventListener('click', () => answerTrust(true));
+  $('ti-no').addEventListener('click', () => answerTrust(false));
   $('set-change-dir').addEventListener('click', async () => {
     const p = await invoke('pick_folder', { start: S.outDir });
     if (p) { S.outDir = p; renderOutDir(); }
@@ -969,12 +1177,12 @@ function cleanName(v) {
 }
 
 function showTab(name) {
-  for (const t of document.querySelectorAll('.tab')) t.setAttribute('aria-selected', String(t.dataset.tab === name));
+  for (const t of document.querySelectorAll('#screen-settings .tab')) t.setAttribute('aria-selected', String(t.dataset.tab === name));
   for (const p of document.querySelectorAll('.settings-panel')) p.hidden = p.dataset.panel !== name;
 }
 
 function openSettings() {
-  if (S.sid !== null) { toast('주고받는 동안에는 설정을 열 수 없어요.'); return; }
+  if (S.sid !== null) { toast('주고받는 동안에는 설정을 열 수 없어요.'); return false; }
   S.prevScreen = S.screen === 'settings' ? 'home' : S.screen;
   $('set-out-dir').textContent = shortPath(S.outDir);
   $('set-out-dir').title = S.outDir;
@@ -985,7 +1193,10 @@ function openSettings() {
   $('about-id').textContent = S.deviceFull;
   $('about-key').textContent = S.info.keyFile;
   $('about-logs').textContent = S.info.logDir;
+  renderDiscover();
+  renderTrustList();
   show('settings');
+  return true;
 }
 
 function closeSettings() {
@@ -1007,6 +1218,255 @@ async function saveName() {
   }
 }
 
+// ───────────── 주변 기기로 탐색 ─────────────
+
+function setDiscover(info) {
+  S.discover = info;
+  S.discoverAt = Date.now();
+  renderDiscover();
+}
+
+function discoverLeft() {
+  if (S.discover.remaining == null) return null;
+  return Math.max(0, S.discover.remaining - (Date.now() - S.discoverAt) / 1000);
+}
+
+function renderDiscover() {
+  const m = S.discover.mode;
+  $('set-discover').value = m;
+  const left = discoverLeft();
+  const mins = left == null ? null : Math.max(1, Math.ceil(left / 60));
+  $('set-discover-note').textContent = m === 'ten-minutes'
+    ? `지금 이 PC가 주변에 보여요 · ${mins}분 남았어요. 끝나면 꺼짐으로 돌아가요.`
+    : m === 'while-open'
+      ? '지금 이 PC가 주변에 보여요. 앱을 끄거나 다시 켜면 꺼짐으로 돌아가요.'
+      : '꺼져 있으면 이 PC는 다른 PC 목록에 안 보이고, 신뢰하는 기기만 티켓 없이 보낼 수 있어요. 다른 PC를 찾는 건 꺼져 있어도 돼요.';
+  const chip = $('disc-chip');
+  chip.hidden = m === 'off';
+  $('disc-text').textContent = m === 'ten-minutes' ? `주변에 보이는 중 · ${mins}분` : '주변에 보이는 중';
+}
+
+async function changeDiscover() {
+  const mode = $('set-discover').value;
+  if (S.prevScreen === 'firstrun') {
+    toast('먼저 첫 화면에서 [확인했어요, 시작하기]를 눌러 주세요.');
+    renderDiscover();
+    return;
+  }
+  $('set-discover').disabled = true;
+  try {
+    setDiscover(await invoke('set_discover', { mode }));
+  } catch (e) {
+    toast(errText(e), 7000);
+    renderDiscover();
+  } finally {
+    $('set-discover').disabled = false;
+  }
+}
+
+on('discover-mode', setDiscover);
+on('nearby', (list) => {
+  S.nearby = (list || []).filter((d) => d.id !== S.deviceFull);
+  renderTargets();
+  if (!$('modal-trust-add').hidden) renderSuggest();
+});
+on('notice-global', (msg) => toast(msg, 7000));
+
+// ───────────── 신뢰하는 기기 ─────────────
+
+function renderTrustList() {
+  const ul = $('trust-list');
+  ul.replaceChildren();
+  const list = [...S.trusted].sort((a, b) => (b.expires > nowSec()) - (a.expires > nowSec()) || b.expires - a.expires);
+  for (const t of list) {
+    const valid = t.expires > nowSec();
+    const kind = peerAppKind(t.app);
+    const sub = el('span', { class: `dev-sub${valid ? '' : ' expired'}`, text: valid ? `${daysLeft(t)}${kind ? ` · ${KIND_APP[kind]}` : ''}` : '기간이 끝났어요 · 다시 신청하면 7일이 돼요' });
+    const right = [];
+    if (valid) {
+      const sel = el('select', { 'aria-label': `${t.name || 'P2PS'}에서 받는 방식` },
+        el('option', { value: 'ask', text: '수락 후 받기' }),
+        el('option', { value: 'auto', text: '바로 받기' }));
+      sel.value = t.autoAccept ? 'auto' : 'ask';
+      sel.addEventListener('change', async () => {
+        S.trusted = await invoke('trust_set_auto', { peer: t.id, auto: sel.value === 'auto' });
+        toast(sel.value === 'auto' ? `${t.name || 'P2PS'}@${t.id.slice(0, 6)}에서 오는 파일은 묻지 않고 바로 받아요.` : '받을 때마다 물어볼게요.');
+      });
+      right.push(sel);
+    } else {
+      right.push(el('button', { type: 'button', class: 'btn ghost sm', text: '다시 신청', onclick: () => openTrustAdd({ id: t.id, name: t.name }, true) }));
+    }
+    right.push(el('button', {
+      type: 'button', class: 'btn ghost sm', text: valid ? '해제' : '지우기',
+      onclick: async () => {
+        await invoke('trust_remove', { peer: t.id });
+        if (valid) toast('해제했어요. 상대 PC가 켜져 있으면 상대 목록에서도 빠져요.');
+      },
+    }));
+    ul.append(devRow(handleNode(t.name, t.id), sub, right));
+  }
+  if (!list.length) {
+    ul.append(el('li', { class: 'dev-empty', text: '아직 신뢰하는 기기가 없어요. [+ 기기 추가]를 누르거나, 최근 전송 기록을 열어 "대상 PC를 신뢰하는 기기로 설정"을 누르세요.' }));
+  }
+}
+
+/** 신청할 수 있는 기기: 주변 기기 + 최근에 주고받은 데스크톱 앱. */
+function trustCandidates() {
+  const map = new Map();
+  for (const d of S.nearby) map.set(d.id, { id: d.id, name: d.name, src: '주변 기기' });
+  for (const r of [...S.recordsOk, ...S.recordsFail]) {
+    if (r.legacy || !r.peer || peerAppKind(r.peer.app) === 'cli' || map.has(r.peer.id)) continue;
+    map.set(r.peer.id, { id: r.peer.id, name: r.peer.name || '', src: '최근 전송' });
+  }
+  for (const t of S.trusted) if (!map.has(t.id)) map.set(t.id, { id: t.id, name: t.name, src: '신뢰 목록' });
+  map.delete(S.deviceFull);
+  return [...map.values()];
+}
+
+function matchCandidates(q) {
+  const all = trustCandidates();
+  q = q.trim();
+  if (!q) return all.slice(0, 8);
+  if (/^[0-9a-f]{64}$/i.test(q)) {
+    const id = q.toLowerCase();
+    const known = all.find((c) => c.id === id);
+    return [known || { id, name: '', src: '기기 ID' }];
+  }
+  let name = q, pre = '';
+  const at = q.lastIndexOf('@');
+  if (at >= 0) { name = q.slice(0, at).trim(); pre = q.slice(at + 1).trim().toLowerCase(); }
+  const ln = name.toLowerCase();
+  return all.filter((c) => {
+    const cn = (c.name || 'P2PS').toLowerCase();
+    if (pre && !c.id.startsWith(pre)) return false;
+    if (!ln) return !!pre;
+    return cn.includes(ln) || (!pre && ln.length >= 3 && /^[0-9a-f]+$/.test(ln) && c.id.startsWith(ln));
+  });
+}
+
+function renderSuggest() {
+  const ul = $('ta-suggest');
+  ul.replaceChildren();
+  const list = S.taSel ? trustCandidates().filter((c) => c.id === S.taSel) : matchCandidates($('ta-input').value);
+  for (const c of list) {
+    const t = trustValid(c.id);
+    const row = devRow(handleNode(c.name, c.id),
+      el('span', { class: 'dev-sub', text: `${c.src}${t ? ` · 이미 신뢰함 (${daysLeft(t)})` : ''}` }), []);
+    row.setAttribute('role', 'option');
+    row.setAttribute('aria-selected', String(S.taSel === c.id || list.length === 1));
+    row.addEventListener('click', () => {
+      S.taSel = c.id;
+      $('ta-input').value = `${c.name || 'P2PS'}@${c.id.slice(0, 6)}`;
+      renderSuggest();
+    });
+    ul.append(row);
+  }
+  const q = $('ta-input').value.trim();
+  const dupNames = !S.taSel && list.length > 1 && q && !q.includes('@') && new Set(list.map((c) => (c.name || '').toLowerCase())).size < list.length;
+  $('ta-hint').textContent = q && !list.length
+    ? '찾는 기기가 없어요. 상대 P2PS의 설정 → 정보에 있는 전체 기기 ID(64글자)를 붙여 넣어 주세요.'
+    : dupNames
+      ? '같은 별명이 여러 개예요. 목록에서 고르거나 @ 뒤 6글자까지 넣어 주세요.'
+      : '주변 기기와 최근에 주고받은 기기에서 찾아요. 같은 별명이 여러 개면 @ 뒤 6글자로 골라 주세요.';
+  $('ta-send').disabled = S.taPending || !(S.taSel || (q && list.length === 1));
+}
+
+function taTarget() {
+  if (S.taSel) return trustCandidates().find((c) => c.id === S.taSel) || { id: S.taSel, name: '' };
+  const list = matchCandidates($('ta-input').value);
+  return list.length === 1 ? list[0] : null;
+}
+
+function openTrustAdd(prefill, sendNow) {
+  if (S.taPending) { $('modal-trust-add').hidden = false; return; }
+  $('ta-form').hidden = false;
+  $('ta-wait').hidden = true;
+  $('ta-error').hidden = true;
+  S.taSel = prefill ? prefill.id : null;
+  $('ta-input').value = prefill ? `${prefill.name || 'P2PS'}@${prefill.id.slice(0, 6)}` : '';
+  renderSuggest();
+  $('modal-trust-add').hidden = false;
+  if (prefill && sendNow) sendTrust(prefill);
+  else $('ta-input').focus();
+}
+
+function closeTrustAdd() {
+  $('modal-trust-add').hidden = true;
+}
+
+async function sendTrust(target) {
+  const t = target && target.id ? target : taTarget();
+  if (!t || S.taPending) return;
+  S.taPending = true;
+  $('ta-error').hidden = true;
+  $('ta-form').hidden = true;
+  $('ta-wait').hidden = false;
+  $('ta-handle').textContent = `${t.name || 'P2PS'}@${t.id.slice(0, 6)}`;
+  $('ta-code').textContent = '··· ···';
+  $('ta-wait-text').textContent = '상대 PC에 연결하는 중…';
+  try {
+    const r = await invoke('trust_request', { peer: t.id, name: t.name || null });
+    S.taPending = false;
+    if (r.accepted) {
+      closeTrustAdd();
+      toast(r.message, 6000);
+    } else {
+      $('ta-form').hidden = false;
+      $('ta-wait').hidden = true;
+      $('ta-error').textContent = r.message;
+      $('ta-error').hidden = false;
+      if ($('modal-trust-add').hidden) toast(`신뢰 신청: ${r.message}`, 6000);
+    }
+  } catch (e) {
+    S.taPending = false;
+    $('ta-form').hidden = false;
+    $('ta-wait').hidden = true;
+    $('ta-error').textContent = errText(e);
+    $('ta-error').hidden = false;
+    if ($('modal-trust-add').hidden) toast(`신뢰 신청: ${errText(e)}`, 7000);
+  }
+  renderSuggest();
+}
+
+on('trust:pending', (p) => {
+  $('ta-handle').textContent = p.handle;
+  $('ta-code').textContent = p.code;
+  $('ta-wait-text').textContent = '상대가 수락하기를 기다리는 중…';
+});
+
+on('trust:incoming', (p) => {
+  S.trustIn = p.rid;
+  const kind = peerAppKind(p.app);
+  $('ti-handle').textContent = kind && kind !== 'desktop' ? `${p.handle} · ${KIND_APP[kind]}` : p.handle;
+  $('ti-code').textContent = p.code;
+  $('modal-trust-in').hidden = false;
+  $('ti-no').focus();
+});
+
+on('trust:incoming-gone', (rid) => {
+  if (S.trustIn !== rid) return;
+  S.trustIn = null;
+  $('modal-trust-in').hidden = true;
+  toast('신뢰 신청이 끝났어요 (시간이 지났거나 상대가 그만뒀어요).');
+});
+
+function answerTrust(yes) {
+  if (S.trustIn === null) return;
+  invoke('trust_answer', { rid: S.trustIn, yes });
+  S.trustIn = null;
+  $('modal-trust-in').hidden = true;
+  if (yes) toast('수락했어요. 서로 신뢰하는 기기가 됐어요 (7일).');
+}
+
+on('trust:changed', (list) => {
+  S.trusted = list || [];
+  renderTrustList();
+  renderTargets();
+  if (S.openRecord) renderRecTrust();
+});
+
+on('trust:revoked', (handle) => toast(`${handle}이(가) 신뢰하는 기기에서 이 PC를 뺐어요.`, 6000));
+
 async function startNetwork(ack) {
   try {
     renderNet(await invoke('start_network', { ack }));
@@ -1027,6 +1487,10 @@ async function init() {
   $('footer-right').textContent = `v${i.version} · 부스 테스트 빌드 · 서명 없음${i.tempKey ? ' · 임시 키' : ''}`;
   renderOutDir();
   setRecords(i);
+  S.trusted = i.trusted || [];
+  S.nearby = i.nearby || [];
+  setDiscover(i.discover || { mode: 'off', remaining: null });
+  setInterval(() => { if (S.discover.mode === 'ten-minutes') renderDiscover(); }, 15000);
   renderNet(i.net);
   if (i.keyNote) toast(i.keyNote, 8000);
   if (i.firstRun) {

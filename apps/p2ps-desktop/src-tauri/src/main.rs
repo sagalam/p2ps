@@ -7,11 +7,13 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod engine;
+mod nearby;
 mod records;
 mod session;
 mod slog;
 mod state;
 mod sys;
+mod trust;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -59,6 +61,10 @@ struct AppInfo {
     key_note: Option<String>,
     records_ok: Vec<Record>,
     records_fail: Vec<Record>,
+    trusted: Vec<trust::TrustEntry>,
+    discover: nearby::ModeInfo,
+    nearby: Vec<nearby::NearbyDevice>,
+    now: i64,
     out_dir: String,
     log_dir: String,
     net: NetStatus,
@@ -69,7 +75,7 @@ struct KeyNote(Option<String>);
 /// "전송 중이에요, 닫을까요?"를 이미 물어봤는지.
 static CLOSE_ASKED: AtomicBool = AtomicBool::new(false);
 
-fn default_out_dir(app: &AppHandle) -> PathBuf {
+pub(crate) fn default_out_dir(app: &AppHandle) -> PathBuf {
     app.path()
         .download_dir()
         .map(|d| d.join("P2PS"))
@@ -93,6 +99,10 @@ fn app_info(app: AppHandle) -> AppInfo {
         key_note: app.state::<KeyNote>().0.clone(),
         records_ok: ui.records_ok,
         records_fail: ui.records_fail,
+        trusted: ui.trusted,
+        discover: st.nearby.mode_info(),
+        nearby: nearby::list(&app),
+        now: trust::now(),
         out_dir: ui.out_dir.unwrap_or_else(|| default_out_dir(&app).display().to_string()),
         log_dir: st.log_dir().display().to_string(),
         net: st.net.lock().expect("net").clone(),
@@ -175,14 +185,16 @@ async fn send_start(app: AppHandle, paths: Vec<String>, resend_of: Option<u64>) 
     let (id, cancel) = st.begin(Role::Send, paths)?;
     let (tx, rx) = mpsc::channel(1);
     *st.inbox.lock().expect("inbox") = Some(tx);
+    let (ptx, prx) = mpsc::channel(1);
     let log = SessionLog::open(&st.log_dir(), "send");
     let log_path = log.path().map(|p| p.display().to_string());
     st.with(id, |s| {
         s.draft.log = log_path;
         s.draft.resend_of = resend_of;
+        s.push = Some(ptx);
     });
     session::log_header(&app, &log, Role::Send);
-    let body = session::send_body(app.clone(), id, ep.clone(), rx, log.clone());
+    let body = session::send_body(app.clone(), id, ep.clone(), rx, prx, log.clone());
     session::spawn_session(app.clone(), id, Role::Send, cancel, ep, log, body);
     Ok(SendStarted { id, files })
 }
@@ -331,6 +343,64 @@ fn resend_plan(app: AppHandle, id: u64) -> Result<ResendPlan, String> {
     Ok(ResendPlan { paths, missing })
 }
 
+/// 보내기 화면에서 받는 기기를 골랐다 (주변 기기·신뢰하는 기기).
+#[tauri::command]
+fn send_push(app: AppHandle, id: u64, target: String) -> Result<(), String> {
+    let st = app.state::<App>();
+    let tx = st
+        .with(id, |s| {
+            if s.busy || s.pushing {
+                Err("이미 받는 PC와 연결하는 중이에요.".to_string())
+            } else {
+                s.push.clone().ok_or_else(|| "이 전송은 이미 끝났어요.".to_string())
+            }
+        })
+        .ok_or_else(|| "이 전송은 이미 끝났어요.".to_string())??;
+    tx.try_send(target).map_err(|_| "이미 받는 PC와 연결하는 중이에요.".to_string())
+}
+
+#[tauri::command]
+fn get_nearby(app: AppHandle) -> Vec<nearby::NearbyDevice> {
+    nearby::list(&app)
+}
+
+/// "주변 기기로 탐색": off | ten-minutes | while-open
+#[tauri::command]
+async fn set_discover(app: AppHandle, mode: nearby::DiscoverMode) -> Result<nearby::ModeInfo, String> {
+    let ep = if mode == nearby::DiscoverMode::Off { None } else { Some(engine::ensure_endpoint(&app).await?) };
+    nearby::set_mode(&app, ep.as_ref(), mode)
+}
+
+#[tauri::command]
+fn get_trusted(app: AppHandle) -> Vec<trust::TrustEntry> {
+    app.state::<App>().ui.lock().expect("ui").trusted.clone()
+}
+
+/// 신뢰 신청 보내기. 상대가 답할 때까지 기다린다(최대 약 2분).
+#[tauri::command]
+async fn trust_request(app: AppHandle, peer: String, name: Option<String>) -> Result<trust::TrustResult, String> {
+    let ep = engine::ensure_endpoint(&app).await?;
+    trust::request(&app, &ep, &peer, name.as_deref().unwrap_or("")).await
+}
+
+#[tauri::command]
+fn trust_answer(app: AppHandle, rid: u64, yes: bool) {
+    trust::answer(&app, rid, yes);
+}
+
+#[tauri::command]
+fn trust_remove(app: AppHandle, peer: String) {
+    let ep = app.state::<App>().ep.get().cloned();
+    trust::remove(&app, ep, &peer);
+}
+
+#[tauri::command]
+fn trust_set_auto(app: AppHandle, peer: String, auto: bool) -> Vec<trust::TrustEntry> {
+    let st = app.state::<App>();
+    st.trust_set_auto(&peer, auto);
+    st.ui.lock().expect("ui").trusted.clone()
+}
+
 /// 별명 바꾸기. 정리한 별명과 새 핸들을 돌려준다.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -345,6 +415,10 @@ fn set_nickname(app: AppHandle, name: String) -> NameResult {
     let clean = p2ps_core::sanitize::sanitize_display_name(&name);
     st.update_ui(|u| u.nickname = clean.clone());
     p2ps_core::transfer::set_local_identity("p2ps-desktop", &clean);
+    // 주변 기기로 알리는 중이면 새 별명으로 다시 알린다.
+    if let Some(ep) = st.ep.get() {
+        nearby::publish(&app, ep);
+    }
     NameResult { handle: state::handle(&clean, &st.key.public().to_string()), nickname: clean }
 }
 
@@ -423,6 +497,14 @@ fn main() {
             clear_records,
             resend_plan,
             set_nickname,
+            send_push,
+            get_nearby,
+            set_discover,
+            get_trusted,
+            trust_request,
+            trust_answer,
+            trust_remove,
+            trust_set_auto,
             keep_open,
             quit_app,
         ])

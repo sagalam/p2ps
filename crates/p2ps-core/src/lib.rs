@@ -27,6 +27,12 @@ pub mod transfer;
 /// 부스·베타 빌드는 이후 빌드와의 호환을 보장하지 않는다 (D48).
 pub const ALPN: &[u8] = b"p2ps/xfer/0";
 
+/// 밀어 보내기 (v0.3.0~, 데스크톱 앱): 보내는 쪽이 받는 기기에 바로 연결한다. 연결 뒤 흐름은 `ALPN`과 같다.
+pub const ALPN_PUSH: &[u8] = b"p2ps/push/0";
+
+/// 신뢰하는 기기 신청·수락·해제 (v0.3.0~, 데스크톱 앱).
+pub const ALPN_TRUST: &[u8] = b"p2ps/trust/0";
+
 /// HELLO에 넣는 minor 버전.
 pub const PROTOCOL_MINOR: u32 = 0;
 
