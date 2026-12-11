@@ -51,6 +51,10 @@ jobs:
       - name: 테스트 (앱)
         run: cargo test -p p2ps-desktop --locked
 
+      - name: 지난 빌드의 설치 파일 지우기 (캐시에 남은 옛 버전이 섞이지 않게)
+        shell: pwsh
+        run: Remove-Item -Recurse -Force target/release/bundle -ErrorAction SilentlyContinue
+
       - name: 설치 파일 빌드 (NSIS + MSI, C 런타임 정적 링크)
         working-directory: apps/p2ps-desktop/src-tauri
         run: cargo tauri build --ci
@@ -59,11 +63,13 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
-          $setup = Get-ChildItem target/release/bundle/nsis/*-setup.exe | Select-Object -First 1
-          if (-not $setup) { throw "NSIS 설치 파일이 없어요" }
+          $setup = @(Get-ChildItem target/release/bundle/nsis/*-setup.exe)
+          if ($setup.Count -ne 1) { throw "NSIS 설치 파일이 1개가 아니에요: $($setup.Name -join ', ')" }
+          $setup = $setup[0]
           Copy-Item $setup.FullName dist/
-          $msi = Get-ChildItem target/release/bundle/msi/*.msi | Select-Object -First 1
-          if (-not $msi) { throw "MSI 설치 파일이 없어요" }
+          $msi = @(Get-ChildItem target/release/bundle/msi/*.msi)
+          if ($msi.Count -ne 1) { throw "MSI 설치 파일이 1개가 아니에요: $($msi.Name -join ', ')" }
+          $msi = $msi[0]
           Copy-Item $msi.FullName dist/
           $exe = @("target/release/P2PS.exe", "target/release/p2ps-desktop.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
           if (-not $exe) { throw "앱 실행 파일이 없어요" }
