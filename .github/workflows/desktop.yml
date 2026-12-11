@@ -51,7 +51,7 @@ jobs:
       - name: 테스트 (앱)
         run: cargo test -p p2ps-desktop --locked
 
-      - name: 설치 파일 빌드 (NSIS, C 런타임 정적 링크)
+      - name: 설치 파일 빌드 (NSIS + MSI, C 런타임 정적 링크)
         working-directory: apps/p2ps-desktop/src-tauri
         run: cargo tauri build --ci
 
@@ -62,12 +62,15 @@ jobs:
           $setup = Get-ChildItem target/release/bundle/nsis/*-setup.exe | Select-Object -First 1
           if (-not $setup) { throw "NSIS 설치 파일이 없어요" }
           Copy-Item $setup.FullName dist/
+          $msi = Get-ChildItem target/release/bundle/msi/*.msi | Select-Object -First 1
+          if (-not $msi) { throw "MSI 설치 파일이 없어요" }
+          Copy-Item $msi.FullName dist/
           $exe = @("target/release/P2PS.exe", "target/release/p2ps-desktop.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
           if (-not $exe) { throw "앱 실행 파일이 없어요" }
           Copy-Item $exe dist/P2PS-portable.exe
           Copy-Item dist-assets/APP-USAGE-ko.txt dist/
           $lines = @()
-          foreach ($f in Get-ChildItem dist/*.exe) {
+          foreach ($f in Get-ChildItem dist/* -Include *.exe, *.msi) {
             $h = (Get-FileHash $f.FullName -Algorithm SHA256).Hash.ToLower()
             $lines += "$h  $($f.Name)"
           }

@@ -26,7 +26,10 @@
   },
   "bundle": {
     "active": true,
-    "targets": ["nsis"],
+    "targets": [
+      "nsis",
+      "msi"
+    ],
     "publisher": "sagalam",
     "copyright": "© 2026 sagalam · MIT OR Apache-2.0",
     "category": "Utility",
@@ -42,10 +45,15 @@
     "windows": {
       "nsis": {
         "installMode": "currentUser",
-        "languages": ["Korean"],
+        "languages": [
+          "Korean"
+        ],
         "installerIcon": "icons/icon.ico",
         "headerImage": "icons/nsis-header.bmp",
         "sidebarImage": "icons/nsis-sidebar.bmp"
+      },
+      "wix": {
+        "language": "ko-KR"
       }
     }
   }
