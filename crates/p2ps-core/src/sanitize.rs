@@ -15,6 +15,30 @@ fn is_bidi_control(c: char) -> bool {
     matches!(c, '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
 }
 
+/// 보이지 않거나 빈칸처럼 보이는 글자 (이름 속이기에 쓰인다).
+fn is_invisible(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}' | '\u{115F}' | '\u{1160}' | '\u{180E}' | '\u{200B}'..='\u{200D}' | '\u{2060}'..='\u{2064}' | '\u{2800}' | '\u{3164}' | '\u{FEFF}' | '\u{FFA0}'
+    )
+}
+
+/// 기기 별명 최대 길이 (글자 수).
+pub const NAME_MAX_CHARS: usize = 20;
+
+/// 사람이 보는 기기 별명을 정리한다 (내가 정할 때와 상대에게서 받을 때 모두).
+///
+/// NFC 정규화 → 제어·방향 제어·보이지 않는 글자 제거 → `@` 제거(핸들 `별명@ID`와 헷갈리지 않게) →
+/// 공백 여러 개는 하나로, 앞뒤 공백 제거 → 최대 20자. 결과가 비면 "별명 없음".
+pub fn sanitize_display_name(name: &str) -> String {
+    let cleaned: String = name
+        .nfc()
+        .filter(|c| !c.is_control() && !is_bidi_control(*c) && !is_invisible(*c) && *c != '@' && *c != '＠')
+        .collect();
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    collapsed.chars().take(NAME_MAX_CHARS).collect::<String>().trim_end().to_string()
+}
+
 /// 경로 구성 요소(파일·폴더 이름) 하나를 정리한다.
 ///
 /// NFC 정규화 → 제어 문자·방향 제어 문자 제거 → Windows 금지 문자 치환 →
@@ -118,6 +142,17 @@ pub fn mark_of_the_web(path: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn display_names() {
+        assert_eq!(sanitize_display_name("  민수   노트북 "), "민수 노트북");
+        assert_eq!(sanitize_display_name("a@b"), "ab");
+        assert_eq!(sanitize_display_name("선생님\u{202E}CP"), "선생님CP");
+        assert_eq!(sanitize_display_name("\u{3164}\u{200B}"), "");
+        assert_eq!(sanitize_display_name("줄\n바꿈"), "줄바꿈");
+        assert_eq!(sanitize_display_name(&"가".repeat(30)).chars().count(), NAME_MAX_CHARS);
+        assert_eq!(sanitize_display_name("abcdefghijklmnopqrs tu"), "abcdefghijklmnopqrs");
+    }
 
     #[test]
     fn components() {

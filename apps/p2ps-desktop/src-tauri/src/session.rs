@@ -22,8 +22,9 @@ use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::{mpsc, oneshot};
 
+use crate::records::{self, PathStep, Peer, RecFile, Record};
 use crate::slog::SessionLog;
-use crate::state::{App, RecentItem, Role};
+use crate::state::{self, App, Role};
 use crate::sys;
 
 /// 받는 PC가 보내는 PC에 연결을 시도하는 최대 시간 (CLI와 같음, L9).
@@ -83,6 +84,8 @@ struct RequestEv {
     id: u64,
     device: String,
     code: String,
+    /// 지난 기록에 남은 이 기기의 별명 (있으면).
+    known_name: Option<String>,
 }
 
 #[derive(Clone, Serialize)]
@@ -107,6 +110,7 @@ struct ConnectedEv {
     device: String,
     secs: f64,
     vpn: bool,
+    known_name: Option<String>,
 }
 
 #[derive(Clone, Serialize)]
@@ -129,6 +133,9 @@ struct OfferEv {
     /// FAT32 드라이브인데 4 GB가 넘는 파일이 있다.
     fat_problem: bool,
     has_big_file: bool,
+    /// 보내는 기기 핸들 `별명@앞6글자`와 앱 종류(desktop/cli/unknown).
+    peer_handle: String,
+    peer_kind: &'static str,
 }
 
 #[derive(Clone, Serialize)]
@@ -188,6 +195,10 @@ struct DoneEv {
     direct_from: Option<f64>,
     folder: Option<String>,
     files: Vec<DoneFile>,
+    /// 남긴 기록 번호 (없으면 기록 안 함).
+    record_id: Option<u64>,
+    /// 상대 핸들.
+    peer_handle: Option<String>,
 }
 
 #[derive(Clone, Serialize)]
@@ -226,6 +237,7 @@ pub fn spawn_session(
                 if let Some(c) = conn {
                     c.close(net::CLOSE_CANCELED, b"canceled");
                 }
+                record_failure(&app, id, role, "이 PC에서 그만뒀어요", None);
                 emit(&app, "canceled", IdOnly { id });
             }
             Some(Err(e)) => {
@@ -234,6 +246,7 @@ pub fn spawn_session(
                 if let Some(c) = conn {
                     c.close(net::CLOSE_ERROR, b"error");
                 }
+                record_failure(&app, id, role, &records::short_reason(&message), Some(message.clone()));
                 let log_path = log.path().map(|p| p.display().to_string());
                 emit(&app, "failed", FailedEv { id, role, message, log: log_path });
             }
@@ -277,6 +290,8 @@ fn track_paths(app: &AppHandle, id: u64, conn: &Connection, start: Instant, log:
             // 주소는 로그에만 남긴다. 화면(부스 모니터)에는 경로 종류만 보여 준다.
             log2.line(&format!("[{:>6.2}초] 경로: {} ({})", ch.elapsed.as_secs_f64(), ch.kind.label(), ch.addr));
             emit(&app2, "path", PathEv { id, secs: ch.elapsed.as_secs_f64(), kind: kind_key(ch.kind), label: ch.kind.label() });
+            let step = PathStep { secs: ch.elapsed.as_secs_f64(), kind: kind_key(ch.kind).to_string() };
+            app2.state::<App>().with(id, |s| s.draft.paths.push(step));
             *cur2.lock().expect("lock") = Some(ch.kind);
             hist2.lock().expect("lock").push(ch);
         }
@@ -402,23 +417,13 @@ fn finish_report(app: &AppHandle, id: u64, role: Role, report: &Report, tracker:
         if !report.peer_app.is_empty() {
             log.line(&format!("상대 앱: {}", report.peer_app));
         }
-
-        let title = match report.files.as_slice() {
-            [] => "(파일 없음)".to_string(),
-            [one] => one.rel_path.clone(),
-            [first, rest @ ..] => format!("{} 외 {}개", first.rel_path, rest.len()),
-        };
-        app.state::<App>().push_recent(RecentItem {
-            id: 0,
-            role,
-            title,
-            bytes: report.bytes,
-            path: hist.last().map(|h| kind_key(h.kind).to_string()),
-            mbps: mb_per_s.map(|m| m * 8.0),
-            at: chrono::Local::now().format("%-m월 %-d일 %H:%M").to_string(),
-            ok: report.all_ok(),
-        });
+        if !report.peer_name.is_empty() {
+            log.line(&format!("상대 별명: {}", report.peer_name));
+        }
     }
+
+    let record_id = record_success(app, id, role, report, mb_per_s, secs);
+    let peer_handle = app.state::<App>().with(id, |s| s.draft.peer.clone()).flatten().map(|p| state::handle(&p.name, &p.id));
 
     emit(
         app,
@@ -435,8 +440,122 @@ fn finish_report(app: &AppHandle, id: u64, role: Role, report: &Report, tracker:
             direct_from,
             folder: folder.map(|p| p.display().to_string()),
             files,
+            record_id,
+            peer_handle,
         },
     );
+}
+
+/// 끝난 전송(정상 종료)의 기록. 모두 해시가 맞으면 성공, 일부 실패·보낸 쪽에서 본 "안 받음"은 실패.
+/// 받는 쪽이 스스로 [안 받기]를 누른 건 남기지 않는다.
+fn record_success(app: &AppHandle, id: u64, role: Role, report: &Report, mb_per_s: Option<f64>, secs: f64) -> Option<u64> {
+    let st = app.state::<App>();
+    // 상대 정보는 HELLO 뒤에야 알 수 있으므로 여기서 채운다.
+    st.with(id, |s| {
+        if let Some(p) = s.draft.peer.as_mut() {
+            if !report.peer_name.is_empty() {
+                p.name = report.peer_name.clone();
+            }
+            p.app = report.peer_app.clone();
+        }
+    });
+    let draft = st.with(id, |s| std::mem::take(&mut s.draft))?;
+    if report.declined && role == Role::Receive {
+        return None;
+    }
+    draft.started.as_ref()?;
+    let ok = report.all_ok() && !report.declined;
+
+    // 보낸 쪽: 원래 경로(draft) + 결과(report)를 순서대로 맞춘다.
+    let files: Vec<RecFile> = if report.files.is_empty() {
+        draft.files.clone()
+    } else {
+        report
+            .files
+            .iter()
+            .enumerate()
+            .map(|(i, f)| RecFile {
+                name: f.rel_path.clone(),
+                size: f.size,
+                ok: f.ok,
+                saved_as: f.saved_as.as_ref().map(|p| p.display().to_string()),
+                src: draft.files.get(i).filter(|d| d.name == f.rel_path).and_then(|d| d.src.clone()),
+            })
+            .collect()
+    };
+    let names: Vec<String> = files.iter().map(|f| f.name.clone()).collect();
+    let reason = if report.declined {
+        Some("받는 쪽에서 안 받았어요".to_string())
+    } else if !ok {
+        Some("일부 파일의 해시가 맞지 않았어요".to_string())
+    } else {
+        None
+    };
+    let r = Record {
+        id: 0,
+        role,
+        ok,
+        reason,
+        detail: None,
+        title: records::title_of(&names),
+        file_count: files.len() as u32,
+        files: files.into_iter().take(records::FILES_MAX).collect(),
+        bytes: draft.total,
+        done_bytes: report.bytes,
+        started: draft.started.clone().unwrap_or_default(),
+        finished: records::now_full(),
+        at: records::now_short(),
+        secs: (!report.declined).then_some(secs),
+        mbps: mb_per_s.map(|m| m * 8.0),
+        path: draft.paths.last().map(|p| p.kind.clone()),
+        paths: draft.paths.clone(),
+        peer: draft.peer.clone(),
+        folder: draft.folder.clone(),
+        log: draft.log.clone(),
+        legacy: false,
+    };
+    let rid = st.push_record(r);
+    if ok && let Some(old) = draft.resend_of {
+        st.remove_record(old);
+    }
+    // 핸들 표시용으로 상대 정보는 다시 돌려 둔다 (세션이 곧 끝난다).
+    st.with(id, |s| s.draft.peer = draft.peer.clone());
+    Some(rid)
+}
+
+/// 멈춘 전송(오류·취소)의 실패 기록. 상대와 주고받기를 시작하기 전(파일 목록이 정해지기 전)이면 남기지 않는다.
+fn record_failure(app: &AppHandle, id: u64, role: Role, reason: &str, detail: Option<String>) {
+    let st = app.state::<App>();
+    let Some(draft) = st.with(id, |s| std::mem::take(&mut s.draft)) else { return };
+    if draft.started.is_none() || draft.files.is_empty() {
+        return;
+    }
+    let done = draft.progress.as_ref().map(|p| p.snapshot().0).unwrap_or(0);
+    let names: Vec<String> = draft.files.iter().map(|f| f.name.clone()).collect();
+    let r = Record {
+        id: 0,
+        role,
+        ok: false,
+        reason: Some(reason.to_string()),
+        detail,
+        title: records::title_of(&names),
+        file_count: draft.files.len() as u32,
+        files: draft.files.iter().take(records::FILES_MAX).map(|f| RecFile { ok: false, saved_as: None, ..f.clone() }).collect(),
+        bytes: draft.total,
+        done_bytes: done,
+        started: draft.started.clone().unwrap_or_default(),
+        finished: records::now_full(),
+        at: records::now_short(),
+        secs: None,
+        mbps: None,
+        path: draft.paths.last().map(|p| p.kind.clone()),
+        paths: draft.paths,
+        peer: draft.peer,
+        folder: draft.folder,
+        log: draft.log,
+        legacy: false,
+    };
+    st.push_record(r);
 }
 
 // ───────────────────────── 보내기 (SP) ─────────────────────────
@@ -468,7 +587,8 @@ pub async fn send_body(app: AppHandle, id: u64, ep: Endpoint, mut rx: mpsc::Rece
 
         let (atx, arx) = oneshot::channel();
         st.with(id, |s| s.approve = Some(atx));
-        emit(&app, "send:request", RequestEv { id, device: rp.fmt_short().to_string(), code });
+        let known_name = st.known_name(&rp.to_string());
+        emit(&app, "send:request", RequestEv { id, device: state::short_id(&rp.to_string()), code, known_name });
         // 답을 기다리는 동안 받는 PC가 포기·종료하면 바로 알아챈다 (L9).
         let answer: Result<bool, ConnectionError> = tokio::select! {
             a = arx => Ok(a.unwrap_or(false)),
@@ -479,14 +599,20 @@ pub async fn send_body(app: AppHandle, id: u64, ep: Endpoint, mut rx: mpsc::Rece
             Err(err) => {
                 let reason = net::explain_close(&err);
                 log.line(&format!("승인 전에 연결이 끊김: {reason}"));
-                st.with(id, |s| s.conn = None);
+                st.with(id, |s| {
+                    s.conn = None;
+                    s.draft.paths.clear();
+                });
                 emit(&app, "send:request-gone", ReasonEv { id, reason });
                 continue;
             }
             Ok(false) => {
                 log.line("거절함");
                 conn.close(net::CLOSE_REJECTED, b"rejected");
-                st.with(id, |s| s.conn = None);
+                st.with(id, |s| {
+                    s.conn = None;
+                    s.draft.paths.clear();
+                });
                 emit(&app, "send:rejected", IdOnly { id });
                 continue;
             }
@@ -512,6 +638,19 @@ pub async fn send_body(app: AppHandle, id: u64, ep: Endpoint, mut rx: mpsc::Rece
         emit(&app, "send:approved", IdOnly { id });
 
         let progress = Arc::new(Progress::default());
+        let peer = Peer { id: rp.to_string(), name: st.known_name(&rp.to_string()).unwrap_or_default(), app: String::new() };
+        let rec_files: Vec<RecFile> = files
+            .iter()
+            .map(|f| RecFile { name: f.entry.rel_path.clone(), size: f.entry.size, ok: false, saved_as: None, src: Some(f.path.display().to_string()) })
+            .collect();
+        let total: u64 = files.iter().map(|f| f.entry.size).sum();
+        st.with(id, |s| {
+            s.draft.started = Some(records::now_full());
+            s.draft.peer = Some(peer);
+            s.draft.files = rec_files;
+            s.draft.total = total;
+            s.draft.progress = Some(progress.clone());
+        });
         let ticker = spawn_ticker(app.clone(), id, Role::Send, progress.clone(), tracker.current.clone(), ep.clone(), log.clone());
         let result = transfer::send(&conn, files, progress).await;
         ticker.abort();
@@ -610,10 +749,23 @@ pub async fn receive_body(app: AppHandle, id: u64, ep: Endpoint, addr: EndpointA
     st.with(id, |s| s.conn = Some(conn.clone()));
     let code = confirm::format_code(confirm::confirm_code(addr.id.as_bytes(), ep.id().as_bytes()));
     log.line(&format!("연결됨 ({:.2}초) / 확인 코드 {code}", start.elapsed().as_secs_f64()));
+    let peer_id = addr.id.to_string();
+    let known_name = st.known_name(&peer_id);
+    st.with(id, |s| {
+        s.draft.peer = Some(Peer { id: peer_id.clone(), name: known_name.clone().unwrap_or_default(), app: String::new() });
+        s.draft.folder = Some(out.display().to_string());
+    });
     emit(
         &app,
         "recv:connected",
-        ConnectedEv { id, code, device: addr.id.fmt_short().to_string(), secs: start.elapsed().as_secs_f64(), vpn: net::looks_like_vpn(&ep) },
+        ConnectedEv {
+            id,
+            code,
+            device: state::short_id(&peer_id),
+            secs: start.elapsed().as_secs_f64(),
+            vpn: net::looks_like_vpn(&ep),
+            known_name,
+        },
     );
     let tracker = track_paths(&app, id, &conn, start, &log);
     let progress = Arc::new(Progress::default());
@@ -622,6 +774,7 @@ pub async fn receive_body(app: AppHandle, id: u64, ep: Endpoint, addr: EndpointA
     let user_declined = Arc::new(AtomicBool::new(false));
     let decide = {
         let (app, conn, out, declined, log) = (app.clone(), conn.clone(), out.clone(), user_declined.clone(), log.clone());
+        let progress_for_draft = progress.clone();
         move |v: OfferView<'_>| {
             let files: Vec<OfferFile> = v
                 .offer
@@ -639,12 +792,45 @@ pub async fn receive_body(app: AppHandle, id: u64, ep: Endpoint, addr: EndpointA
                 log.line(&format!("  - {} ({}) → {}", f.name, progress::human_bytes(f.size), f.target));
             }
             log.line(&format!("남은 공간 {:?}, 파일 시스템 {:?}", free, fs));
+            if !v.peer_name.is_empty() {
+                log.line(&format!("보내는 기기 별명: {}", v.peer_name));
+            }
             let (otx, orx) = oneshot::channel();
-            app.state::<App>().with(id, |s| s.offer = Some(otx));
+            let rec_files: Vec<RecFile> = files
+                .iter()
+                .map(|f| RecFile { name: f.name.clone(), size: f.size, ok: false, saved_as: Some(f.target.clone()), src: None })
+                .collect();
+            let peer_name = v.peer_name.to_string();
+            let peer_app = v.peer_app.to_string();
+            let mut peer_handle = String::new();
+            app.state::<App>().with(id, |s| {
+                s.offer = Some(otx);
+                s.draft.files = rec_files;
+                s.draft.total = total;
+                s.draft.progress = Some(progress_for_draft.clone());
+                if let Some(p) = s.draft.peer.as_mut() {
+                    if !peer_name.is_empty() {
+                        p.name = peer_name.clone();
+                    }
+                    p.app = peer_app.clone();
+                    peer_handle = state::handle(&p.name, &p.id);
+                }
+            });
             emit(
                 &app,
                 "recv:offer",
-                OfferEv { id, files, total, folder: out.display().to_string(), free, fs, fat_problem, has_big_file },
+                OfferEv {
+                    id,
+                    files,
+                    total,
+                    folder: out.display().to_string(),
+                    free,
+                    fs,
+                    fat_problem,
+                    has_big_file,
+                    peer_handle,
+                    peer_kind: transfer::peer_kind(&peer_app),
+                },
             );
             async move {
                 // 답을 기다리는 동안 보내는 PC가 그만두면 "안 받기"로 끝내고, 아래에서 이유를 알린다.
@@ -656,7 +842,10 @@ pub async fn receive_body(app: AppHandle, id: u64, ep: Endpoint, addr: EndpointA
                 st.with(id, |s| s.offer = None);
                 match answer {
                     Some(true) => {
-                        st.with(id, |s| s.busy = true);
+                        st.with(id, |s| {
+                            s.busy = true;
+                            s.draft.started = Some(records::now_full());
+                        });
                         log.line("받기 시작");
                         true
                     }

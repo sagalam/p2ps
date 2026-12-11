@@ -51,9 +51,13 @@ pub struct Hello {
     pub minor: u32,
     #[serde(default)]
     pub caps: Vec<String>,
-    /// 사람이 읽는 앱 이름·버전 (로그용).
+    /// 사람이 읽는 앱 이름·버전 (로그용). `p2ps-cli 0.2.2` / `p2ps-desktop 0.2.2`.
     #[serde(default)]
     pub app: String,
+    /// 기기 별명 (v0.2.2~, 없으면 빈 문자열). 받는 쪽은 `sanitize::sanitize_display_name`으로 다시 정리한다.
+    /// CBOR라 이 칸을 모르는 v0.1.x·v0.2.0·v0.2.1은 그냥 무시한다.
+    #[serde(default)]
+    pub name: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -304,6 +308,24 @@ mod tests {
         let bytes = encode(&HelloV1 { minor: 3, caps: vec![], app: "x".into(), future_field: 42 }).unwrap();
         let h: Hello = ciborium::from_reader(bytes.as_slice()).unwrap();
         assert_eq!(h.minor, 3);
+    }
+
+    #[test]
+    fn hello_name_is_optional() {
+        // v0.2.1 이하가 보낸 HELLO(이름 칸 없음)도 읽힌다.
+        #[derive(Serialize)]
+        struct HelloOld {
+            minor: u32,
+            caps: Vec<String>,
+            app: String,
+        }
+        let old = encode(&HelloOld { minor: 0, caps: vec![], app: "p2ps-cli 0.1.2".into() }).unwrap();
+        let h: Hello = ciborium::from_reader(old.as_slice()).unwrap();
+        assert_eq!(h.name, "");
+        // 새 HELLO는 이름까지 왕복한다.
+        let new = encode(&Hello { minor: 0, caps: vec![], app: "p2ps-desktop 0.2.2".into(), name: "민수 노트북".into() }).unwrap();
+        let h: Hello = ciborium::from_reader(new.as_slice()).unwrap();
+        assert_eq!(h.name, "민수 노트북");
     }
 
     #[tokio::test]

@@ -27,6 +27,10 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 tauri = { version = "2.13.0", features = ["image-png"] }
 tauri-plugin-dialog = "2.9.0"
 tauri-plugin-single-instance = "2.5.5"
+# 주변 기기 (같은 LAN, mDNS). P2PS 전용 서비스 이름 + 사설 LAN 주소만 알린다 (D34 걱정 대응)
+iroh-mdns-address-lookup = "0.6.1"
+n0-future.workspace = true
+ciborium.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }

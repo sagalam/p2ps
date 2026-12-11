@@ -2,6 +2,8 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+
+use crate::records::{self, Draft, LegacyItem, Record};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use iroh::endpoint::Connection;
@@ -42,6 +44,8 @@ pub struct Session {
     pub files: Vec<PathBuf>,
     /// 데이터를 주고받는 중인지 (창을 닫을 때 확인을 받는다).
     pub busy: bool,
+    /// 기록 재료 (상대·파일·경로·진행률).
+    pub draft: Draft,
 }
 
 /// 메인 화면 위 상태 표시.
@@ -63,35 +67,51 @@ impl NetStatus {
     }
 }
 
-/// 최근 전송 한 줄 (메인 화면).
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RecentItem {
-    /// 한 줄씩 지울 때 쓰는 번호 (v0.2.0 첫 빌드의 기록에는 없어서 읽을 때 채운다).
-    #[serde(default)]
-    pub id: u64,
-    pub role: Role,
-    pub title: String,
-    pub bytes: u64,
-    pub path: Option<String>,
-    pub mbps: Option<f64>,
-    pub at: String,
-    pub ok: bool,
-}
-
-/// `ui-state.json`: 첫 실행 안내를 봤는지, 최근 전송, 마지막 저장 폴더.
+/// `ui-state.json`: 첫 실행 안내를 봤는지, 별명, 최근 기록(성공·실패), 마지막 저장 폴더.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UiState {
     #[serde(default)]
     pub notice_ack: bool,
+    /// 기기 별명 (정리한 뒤, 비면 `P2PS@…`로 보임).
     #[serde(default)]
-    pub recent: Vec<RecentItem>,
+    pub nickname: String,
+    #[serde(default)]
+    pub records_ok: Vec<Record>,
+    #[serde(default)]
+    pub records_fail: Vec<Record>,
+    /// v0.2.0·v0.2.1의 최근 전송. 읽을 때 `records_ok`·`records_fail`로 옮기고 비운다.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent: Vec<LegacyItem>,
     #[serde(default)]
     pub out_dir: Option<String>,
 }
 
-const RECENT_MAX: usize = 8;
+impl UiState {
+    /// 예전 `recent`를 새 목록으로 옮긴다. 옮겼으면 true.
+    fn migrate(&mut self) -> bool {
+        if self.recent.is_empty() {
+            return false;
+        }
+        let old = std::mem::take(&mut self.recent);
+        let mut id = self.max_record_id();
+        // 예전 목록은 최신이 앞에 있으므로 뒤에서부터 넣어 순서를 지킨다.
+        for item in old.into_iter().rev() {
+            id += 1;
+            let r = item.into_record(id);
+            if r.ok {
+                records::push_front(&mut self.records_ok, r);
+            } else {
+                records::push_front(&mut self.records_fail, r);
+            }
+        }
+        true
+    }
+
+    pub fn max_record_id(&self) -> u64 {
+        self.records_ok.iter().chain(&self.records_fail).map(|r| r.id).max().unwrap_or(0)
+    }
+}
 
 pub struct App {
     pub key: SecretKey,
@@ -139,7 +159,7 @@ impl App {
         }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
-        *g = Some(Session { id, role, cancel: Some(tx), approve: None, offer: None, conn: None, files, busy: false });
+        *g = Some(Session { id, role, cancel: Some(tx), approve: None, offer: None, conn: None, files, busy: false, draft: Draft::default() });
         Ok((id, rx))
     }
 
@@ -187,24 +207,68 @@ impl App {
         save_ui(&self.data_dir, &g);
     }
 
-    pub fn push_recent(&self, mut item: RecentItem) {
+    /// 기록을 성공·실패 목록 맨 앞에 넣는다. 번호를 붙여 돌려준다.
+    pub fn push_record(&self, mut r: Record) -> u64 {
+        let mut id = 0;
         self.update_ui(|u| {
-            item.id = u.recent.iter().map(|r| r.id).max().unwrap_or(0) + 1;
-            u.recent.insert(0, item);
-            u.recent.truncate(RECENT_MAX);
+            id = u.max_record_id() + 1;
+            r.id = id;
+            if r.ok {
+                records::push_front(&mut u.records_ok, r);
+            } else {
+                records::push_front(&mut u.records_fail, r);
+            }
         });
+        id
     }
 
-    /// 최근 전송 한 줄 지우기. 지웠으면 true.
-    pub fn remove_recent(&self, id: u64) -> bool {
+    /// 기록 하나 지우기 (어느 목록이든). 지웠으면 true.
+    pub fn remove_record(&self, id: u64) -> bool {
         let mut removed = false;
         self.update_ui(|u| {
-            let before = u.recent.len();
-            u.recent.retain(|r| r.id != id);
-            removed = u.recent.len() != before;
+            let before = u.records_ok.len() + u.records_fail.len();
+            u.records_ok.retain(|r| r.id != id);
+            u.records_fail.retain(|r| r.id != id);
+            removed = u.records_ok.len() + u.records_fail.len() != before;
         });
         removed
     }
+
+    pub fn find_record(&self, id: u64) -> Option<Record> {
+        let u = self.ui.lock().expect("ui lock");
+        u.records_ok.iter().chain(&u.records_fail).find(|r| r.id == id).cloned()
+    }
+
+    /// 지난 기록에 남은 그 기기의 별명 (가장 최근 것).
+    pub fn known_name(&self, peer_id: &str) -> Option<String> {
+        let u = self.ui.lock().expect("ui lock");
+        let mut all: Vec<&Record> = u.records_ok.iter().chain(&u.records_fail).collect();
+        all.sort_by_key(|r| std::cmp::Reverse(r.id));
+        all.into_iter()
+            .filter_map(|r| r.peer.as_ref())
+            .find(|p| p.id == peer_id && !p.name.is_empty())
+            .map(|p| p.name.clone())
+    }
+
+    pub fn nickname(&self) -> String {
+        self.ui.lock().expect("ui lock").nickname.clone()
+    }
+
+    /// 이 기기의 짧은 ID (공개키 앞 6글자).
+    pub fn short_id(&self) -> String {
+        short_id(&self.key.public().to_string())
+    }
+}
+
+/// 전체 기기 ID(16진수) → 핸들에 붙는 앞 6글자.
+pub fn short_id(full: &str) -> String {
+    full.chars().take(6).collect()
+}
+
+/// 핸들 `별명@앞6글자`. 별명이 없으면 `P2PS@…`.
+pub fn handle(name: &str, full_id: &str) -> String {
+    let n = if name.is_empty() { "P2PS" } else { name };
+    format!("{n}@{}", short_id(full_id))
 }
 
 fn ui_path(dir: &Path) -> PathBuf {
@@ -213,20 +277,10 @@ fn ui_path(dir: &Path) -> PathBuf {
 
 fn load_ui(dir: &Path) -> UiState {
     let mut ui: UiState = std::fs::read(ui_path(dir)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-    fill_recent_ids(&mut ui.recent);
+    if ui.migrate() {
+        save_ui(dir, &ui);
+    }
     ui
-}
-
-/// 번호가 없거나 겹치는 기록에 번호를 새로 붙인다 (최신 줄이 가장 큰 번호).
-fn fill_recent_ids(recent: &mut [RecentItem]) {
-    let mut seen = std::collections::HashSet::new();
-    if recent.iter().all(|r| r.id != 0 && seen.insert(r.id)) {
-        return;
-    }
-    let n = recent.len() as u64;
-    for (i, r) in recent.iter_mut().enumerate() {
-        r.id = n - i as u64;
-    }
 }
 
 fn save_ui(dir: &Path, ui: &UiState) {
@@ -244,27 +298,31 @@ fn save_ui(dir: &Path, ui: &UiState) {
 mod tests {
     use super::*;
 
-    fn item(id: u64) -> RecentItem {
-        RecentItem { id, role: Role::Send, title: "a".into(), bytes: 1, path: None, mbps: None, at: String::new(), ok: true }
+    #[test]
+    fn old_recent_moves_to_records() {
+        // v0.2.1이 남긴 파일 모양 (id 있음/없음 섞임)
+        let j = r#"{"noticeAck":true,"recent":[
+            {"id":3,"role":"receive","title":"test-3GB.bin","bytes":3221225472,"path":"lan","mbps":254.0,"at":"12월 11일 10:52","ok":true},
+            {"role":"send","title":"x.zip","bytes":5,"path":null,"mbps":null,"at":"12월 11일 10:49","ok":false},
+            {"id":1,"role":"send","title":"g.exe","bytes":289000000,"path":"lan","mbps":798.0,"at":"12월 11일 10:48","ok":true}]}"#;
+        let mut ui: UiState = serde_json::from_str(j).unwrap();
+        assert!(ui.migrate());
+        assert!(ui.recent.is_empty());
+        assert_eq!(ui.records_ok.iter().map(|r| r.title.as_str()).collect::<Vec<_>>(), vec!["test-3GB.bin", "g.exe"]);
+        assert_eq!(ui.records_fail.len(), 1);
+        assert!(ui.records_ok.iter().all(|r| r.legacy));
+        // 최신이 가장 큰 번호
+        assert!(ui.records_ok[0].id > ui.records_ok[1].id);
+        // 다시 읽어도 또 옮기지 않는다
+        let again: UiState = serde_json::from_str(&serde_json::to_string(&ui).unwrap()).unwrap();
+        assert!(again.recent.is_empty());
+        assert_eq!(again.records_ok.len(), 2);
     }
 
     #[test]
-    fn old_records_get_ids() {
-        let mut v = vec![item(0), item(0), item(0)];
-        fill_recent_ids(&mut v);
-        assert_eq!(v.iter().map(|r| r.id).collect::<Vec<_>>(), vec![3, 2, 1]);
-        let mut w = vec![item(5), item(5)];
-        fill_recent_ids(&mut w);
-        assert_eq!(w.iter().map(|r| r.id).collect::<Vec<_>>(), vec![2, 1]);
-        let mut ok = vec![item(9), item(4)];
-        fill_recent_ids(&mut ok);
-        assert_eq!(ok.iter().map(|r| r.id).collect::<Vec<_>>(), vec![9, 4]);
-    }
-
-    #[test]
-    fn old_json_without_id_parses() {
-        let j = r#"{"noticeAck":true,"recent":[{"role":"send","title":"x","bytes":5,"path":"lan","mbps":1.0,"at":"12월 11일 10:48","ok":true}]}"#;
-        let ui: UiState = serde_json::from_str(j).unwrap();
-        assert_eq!(ui.recent[0].id, 0);
+    fn handles() {
+        let id = "1631a3868f0123456789abcdef";
+        assert_eq!(handle("민수 노트북", id), "민수 노트북@1631a3");
+        assert_eq!(handle("", id), "P2PS@1631a3");
     }
 }

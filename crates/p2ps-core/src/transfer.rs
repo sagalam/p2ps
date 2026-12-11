@@ -71,6 +71,8 @@ pub struct Report {
     /// - RP: ACCEPT를 보낸 때부터 마지막 청크를 받아 쓴 때까지.
     pub data_elapsed: Duration,
     pub peer_app: String,
+    /// 상대가 HELLO로 알려 준 별명 (정리한 뒤, 없으면 빈 문자열).
+    pub peer_name: String,
     pub declined: bool,
 }
 
@@ -89,8 +91,29 @@ impl Report {
     }
 }
 
-fn app_string() -> String {
-    format!("p2ps-cli {}", crate::VERSION)
+/// 이 프로그램이 HELLO로 알리는 앱 이름과 별명. 데스크톱 앱이 시작할 때·별명을 바꿀 때 정한다.
+static LOCAL_IDENTITY: std::sync::RwLock<(String, String)> = std::sync::RwLock::new((String::new(), String::new()));
+
+/// HELLO에 넣을 앱 이름(`p2ps-desktop` 등)과 별명을 정한다. 정하지 않으면 `p2ps-cli`, 별명 없음.
+pub fn set_local_identity(app: &str, name: &str) {
+    *LOCAL_IDENTITY.write().expect("identity lock") = (app.to_string(), sanitize::sanitize_display_name(name));
+}
+
+fn hello() -> Hello {
+    let (app, name) = LOCAL_IDENTITY.read().expect("identity lock").clone();
+    let app = if app.is_empty() { "p2ps-cli".to_string() } else { app };
+    Hello { minor: crate::PROTOCOL_MINOR, caps: vec![], app: format!("{app} {}", crate::VERSION), name }
+}
+
+/// 상대 앱 종류: `"desktop"` / `"cli"` / `"unknown"`.
+pub fn peer_kind(app: &str) -> &'static str {
+    if app.starts_with("p2ps-desktop") {
+        "desktop"
+    } else if app.starts_with("p2ps-cli") {
+        "cli"
+    } else {
+        "unknown"
+    }
 }
 
 fn mtime_ns(meta: &std::fs::Metadata) -> i64 {
@@ -160,8 +183,7 @@ pub async fn send(conn: &Connection, files: Arc<Vec<LocalFile>>, progress: Arc<P
 
 async fn send_inner(conn: &Connection, files: Arc<Vec<LocalFile>>, progress: Arc<Progress>) -> Result<Report> {
     let (mut ctl_tx, mut ctl_rx) = conn.open_bi().await.map_err(|e| anyhow::anyhow!(explain_close(&e)))?;
-    proto::write_msg(&mut ctl_tx, FrameType::Hello, &Hello { minor: crate::PROTOCOL_MINOR, caps: vec![], app: app_string() })
-        .await?;
+    proto::write_msg(&mut ctl_tx, FrameType::Hello, &hello()).await?;
     let peer: Hello = proto::expect(&mut ctl_rx, FrameType::Hello).await?;
 
     let offer = Offer {
@@ -172,7 +194,7 @@ async fn send_inner(conn: &Connection, files: Arc<Vec<LocalFile>>, progress: Arc
     proto::write_msg(&mut ctl_tx, FrameType::Offer, &offer).await?;
     let acc: Accept = proto::expect(&mut ctl_rx, FrameType::Accept).await?;
 
-    let mut report = Report { peer_app: peer.app, ..Default::default() };
+    let mut report = Report { peer_name: sanitize::sanitize_display_name(&peer.name), peer_app: peer.app, ..Default::default() };
     let accepted: Vec<usize> = files
         .iter()
         .enumerate()
@@ -314,6 +336,8 @@ pub struct OfferView<'a> {
     /// 파일별 저장 예정 위치 (안전 규칙 적용 후).
     pub targets: &'a [PathBuf],
     pub peer_app: &'a str,
+    /// 상대 별명 (정리한 뒤, 없으면 빈 문자열).
+    pub peer_name: &'a str,
 }
 
 /// RP: 연결된 SP로부터 파일을 받는다. `decide`가 false를 돌려주면 받지 않는다.
@@ -336,8 +360,7 @@ where
     // SP가 승인해야 제어 스트림을 연다. 거절하면 연결이 닫힌다.
     let (mut ctl_tx, mut ctl_rx) = conn.accept_bi().await.map_err(|e| anyhow::anyhow!(explain_close(&e)))?;
     let peer: Hello = proto::expect(&mut ctl_rx, FrameType::Hello).await?;
-    proto::write_msg(&mut ctl_tx, FrameType::Hello, &Hello { minor: crate::PROTOCOL_MINOR, caps: vec![], app: app_string() })
-        .await?;
+    proto::write_msg(&mut ctl_tx, FrameType::Hello, &hello()).await?;
     let offer: Offer = proto::expect(&mut ctl_rx, FrameType::Offer).await?;
     ensure!(
         (1..=MAX_DATA_STREAMS).contains(&offer.data_streams),
@@ -358,8 +381,9 @@ where
         targets.push(t);
     }
 
-    let mut report = Report { peer_app: peer.app.clone(), ..Default::default() };
-    let yes = decide(OfferView { offer: &offer, targets: &targets, peer_app: &peer.app }).await;
+    let peer_name = sanitize::sanitize_display_name(&peer.name);
+    let mut report = Report { peer_app: peer.app.clone(), peer_name: peer_name.clone(), ..Default::default() };
+    let yes = decide(OfferView { offer: &offer, targets: &targets, peer_app: &peer.app, peer_name: &peer_name }).await;
     if !yes {
         report.declined = true;
         progress.set_phase(Phase::Done);

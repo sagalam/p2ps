@@ -30,7 +30,17 @@ const S = {
   speeds: [],
   offerFiles: [],
   toastTimer: null,
+  recordsOk: [],
+  recordsFail: [],
+  recTab: 'ok',
+  nickname: '',
+  handle: '',
+  deviceFull: '',
+  resendOf: null,
+  openRecord: null,
 };
+
+const KIND_APP = { desktop: '데스크톱 앱', cli: 'CLI', unknown: '알 수 없음' };
 
 // ───────────── 글자 만들기 ─────────────
 
@@ -163,7 +173,8 @@ function endSession() {
   if (S.sid !== null) S.lastSid = Math.max(S.lastSid, S.sid);
   S.sid = null;
   $('modal-approve').hidden = true;
-  invoke('app_info').then((i) => { S.info = i; renderRecent(i.recent); }).catch(() => {});
+  refreshRecords();
+  $('settings-btn').disabled = false;
 }
 
 // ───────────── 상태 표시 ─────────────
@@ -195,32 +206,182 @@ function renderNet(n) {
   $('net-text').textContent = text;
 }
 
-function renderRecent(list) {
+function setRecords(lists) {
+  S.recordsOk = lists.recordsOk || [];
+  S.recordsFail = lists.recordsFail || [];
+  renderRecords();
+}
+
+function refreshRecords() {
+  invoke('get_records').then(setRecords).catch(() => {});
+}
+
+function peerAppKind(app) {
+  if (!app) return null;
+  if (app.startsWith('p2ps-desktop')) return 'desktop';
+  if (app.startsWith('p2ps-cli')) return 'cli';
+  return 'unknown';
+}
+
+function handleOf(peer) {
+  if (!peer) return null;
+  return `${peer.name || 'P2PS'}@${peer.id.slice(0, 6)}`;
+}
+
+function renderRecords() {
   const box = $('recent-list');
   box.replaceChildren();
-  $('recent-count').textContent = list && list.length ? `${list.length}개` : '';
-  if (!list || !list.length) {
-    box.append(el('div', { class: 'empty', text: '아직 주고받은 파일이 없어요.' }));
+  const fail = S.recTab === 'fail';
+  $('rec-count-ok').textContent = S.recordsOk.length ? String(S.recordsOk.length) : '';
+  $('rec-count-fail').textContent = S.recordsFail.length ? String(S.recordsFail.length) : '';
+  $('rec-tab-ok').setAttribute('aria-selected', String(!fail));
+  $('rec-tab-fail').setAttribute('aria-selected', String(fail));
+  const list = fail ? S.recordsFail : S.recordsOk;
+  if (!list.length) {
+    box.append(el('div', { class: 'empty', text: fail ? '실패한 전송이 없어요.' : '아직 주고받은 파일이 없어요.' }));
     return;
   }
   for (const r of list) {
-    const tag = !r.ok
-      ? el('span', { class: 'tag fail', text: '실패' })
-      : el('span', { class: `tag ${r.role}`, text: r.role === 'send' ? '보냄' : '받음' });
-    box.append(el('div', { class: 'recent-row' },
-      el('div', { class: 'recent-left' }, tag, el('span', { class: 'recent-name', title: r.title, text: r.title }), el('span', { class: 'muted small', text: hb(r.bytes) })),
-      el('div', { class: 'recent-right' },
-        r.path ? el('span', { class: 'path-text', 'data-kind': r.path, text: KIND_LABEL[r.path] || r.path }) : null,
-        r.mbps != null ? el('span', { text: `${Math.round(r.mbps)} Mbps` }) : null,
-        el('span', { text: r.at }),
-        el('button', {
-          type: 'button', class: 'recent-x', title: '이 기록 지우기', 'aria-label': `${r.title} 기록 지우기`, text: '×',
-          onclick: async () => renderRecent(await invoke('remove_recent', { id: r.id })),
-        }))));
+    const tag = el('span', { class: `tag ${r.role}`, text: r.role === 'send' ? '보냄' : '받음' });
+    const right = el('div', { class: 'recent-right' });
+    if (fail) {
+      right.append(el('span', { class: 'recent-reason', title: r.reason || '', text: r.reason || '실패' }));
+      if (r.role === 'send' && !r.legacy) {
+        right.append(el('button', {
+          type: 'button', class: 'btn ghost sm', text: '다시 보내기',
+          onclick: (e) => { e.stopPropagation(); resend(r.id); },
+        }));
+      }
+    } else if (r.path) {
+      right.append(el('span', { class: 'path-text', 'data-kind': r.path, text: KIND_LABEL[r.path] || r.path }));
+    }
+    right.append(el('button', {
+      type: 'button', class: 'recent-x', title: '이 기록 지우기', 'aria-label': `${r.title} 기록 지우기`, text: '×',
+      onclick: async (e) => { e.stopPropagation(); setRecords(await invoke('remove_record', { id: r.id })); },
+    }));
+    const row = el('div', {
+      class: 'recent-row', role: 'button', tabindex: '0', title: '자세히 보기',
+      onclick: () => openRecord(r),
+      onkeydown: (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openRecord(r); } },
+    },
+    el('div', { class: 'recent-left' }, tag, el('span', { class: 'recent-name', title: r.title, text: r.title }), el('span', { class: 'muted small', text: hb(r.bytes) })),
+    right);
+    box.append(row);
+  }
+}
+
+// ───────────── 기록 상세 ─────────────
+
+function kvRow(grid, label, value) {
+  if (value === null || value === undefined || value === '') return;
+  grid.append(el('span', { class: 'muted', text: label }));
+  grid.append(typeof value === 'string' ? el('span', { text: value }) : value);
+}
+
+function openRecord(r) {
+  S.openRecord = r;
+  const send = r.role === 'send';
+  const tag = $('rec-tag');
+  tag.className = `tag ${r.role}`;
+  tag.textContent = send ? '보냄' : '받음';
+  $('rec-title').textContent = r.title;
+  $('rec-title').title = r.title;
+  const st = $('rec-status');
+  st.dataset.ok = r.ok ? '1' : '0';
+  st.textContent = r.ok
+    ? (send ? '✓ 받는 쪽에서 모든 파일의 해시가 맞았어요' : '✓ 모든 파일의 해시가 맞았어요')
+    : `실패 · ${r.reason || '알 수 없는 이유'}`;
+
+  const g = $('rec-kv');
+  g.replaceChildren();
+  if (r.peer) {
+    const kind = peerAppKind(r.peer.app);
+    const who = el('span', { class: 'id-line' },
+      el('span', { class: 'mono strong', text: handleOf(r.peer) }),
+      kind ? el('span', { class: 'muted small', text: KIND_APP[kind] }) : null);
+    kvRow(g, send ? '받은 PC' : '보낸 PC', who);
+    kvRow(g, '전체 기기 ID', el('span', { class: 'id-line' },
+      el('span', { class: 'mono small break', text: r.peer.id }),
+      el('button', { type: 'button', class: 'btn ghost sm', text: '복사', onclick: async () => { if (await copyText(r.peer.id)) toast('기기 ID를 복사했어요.'); } })));
+  }
+  kvRow(g, '시작', r.started || null);
+  kvRow(g, '끝', r.finished || r.at);
+  if (r.secs != null) kvRow(g, '걸린 시간', r.secs < 10 ? `${r.secs.toFixed(1)}초` : hd(r.secs));
+  if (r.mbps != null) kvRow(g, '평균 속도', `${(r.mbps / 8).toFixed(1)} MB/s · ${Math.round(r.mbps)} Mbps${send ? ' (받는 쪽 확인까지)' : ''}`);
+  else if (r.ok && !r.legacy) kvRow(g, '평균 속도', '작은 파일이라 생략');
+  kvRow(g, r.ok ? '양' : '주고받은 양', r.ok ? hb(r.bytes) : `${hb(r.doneBytes || 0)} / ${hb(r.bytes)}`);
+  if (r.paths && r.paths.length) {
+    const seq = [];
+    for (const p of r.paths) if (!seq.length || seq[seq.length - 1] !== p.kind) seq.push(p.kind);
+    const box = el('span', {});
+    seq.forEach((k, i) => { if (i) box.append(' → '); box.append(el('span', { class: 'path-text', 'data-kind': k, text: KIND_LABEL[k] || k })); });
+    const firstRelay = r.paths[0].kind === 'relay';
+    const direct = r.paths.find((p) => p.kind === 'lan' || p.kind === 'direct');
+    if (firstRelay && direct) box.append(el('span', { class: 'muted small', text: `  (${direct.secs.toFixed(2)}초부터 직통)` }));
+    kvRow(g, '경로', box);
+  } else if (r.path) {
+    kvRow(g, '경로', el('span', { class: 'path-text', 'data-kind': r.path, text: KIND_LABEL[r.path] || r.path }));
+  }
+  if (r.folder) kvRow(g, '저장 폴더', el('span', { class: 'small break', text: r.folder }));
+
+  const files = r.files || [];
+  $('rec-files-head').textContent = files.length ? `파일 ${r.fileCount || files.length}개` : '';
+  const ul = $('rec-files');
+  ul.replaceChildren();
+  for (const f of files) {
+    const mark = r.ok || f.ok
+      ? el('span', { class: f.ok ? 'file-ok' : 'file-bad', text: f.ok ? '✓' : '✗' })
+      : el('span', { class: 'file-bad', text: '멈춤' });
+    ul.append(el('li', {},
+      el('div', { class: 'file-main' }, nameNode(f.name), el('span', { class: 'file-sub', title: f.savedAs || f.src || '', text: f.savedAs || f.src || '' })),
+      el('span', { class: 'file-size', text: hb(f.size) }),
+      mark,
+      !send && f.ok && f.savedAs ? el('button', { type: 'button', class: 'btn ghost sm', text: '보기', onclick: () => invoke('open_path', { path: f.savedAs, select: true }).catch((e) => toast(errText(e))) }) : null));
+  }
+  if ((r.fileCount || 0) > files.length) ul.append(el('li', { class: 'muted small', text: `… 외 ${r.fileCount - files.length}개` }));
+
+  const det = $('rec-detail');
+  const notes = [];
+  if (r.detail && r.reason && !r.detail.trim().endsWith(r.reason.replace(/…$/, ''))) notes.push(r.detail);
+  else if (r.detail && !r.reason) notes.push(r.detail);
+  if (r.legacy) notes.push('v0.2.1 이전에 남은 기록이라 상대 기기·파일 목록 같은 자세한 정보가 없어요.');
+  if (!r.ok && !send) notes.push('받은 쪽에서는 다시 받을 수 없어요. 보내는 PC에서 다시 보내 달라고 해 주세요.');
+  det.textContent = notes.join('\n\n');
+  det.hidden = !notes.length;
+  det.classList.toggle('error-msg', !r.legacy || !r.ok);
+
+  $('rec-log').hidden = !r.log;
+  $('rec-folder').hidden = !r.folder;
+  $('rec-resend').hidden = r.ok || !send || r.legacy;
+  $('modal-record').hidden = false;
+  $('rec-close').focus();
+}
+
+function closeRecord() {
+  $('modal-record').hidden = true;
+  S.openRecord = null;
+}
+
+async function resend(id) {
+  if (S.sid !== null) { toast('이미 다른 전송이 진행 중이에요.'); return; }
+  try {
+    const plan = await invoke('resend_plan', { id });
+    if (!plan.paths.length) {
+      toast(plan.missing.length ? `원래 파일을 찾을 수 없어요:\n${plan.missing.join('\n')}` : '다시 보낼 파일이 없어요.', 7000);
+      return;
+    }
+    closeRecord();
+    await startSend(plan.paths, id);
+    if (plan.missing.length) toast(`없어진 파일 ${plan.missing.length}개는 빼고 보내요.`, 6000);
+  } catch (e) {
+    toast(errText(e), 7000);
   }
 }
 
 function renderOutDir() {
+  const so = $('set-out-dir');
+  so.textContent = shortPath(S.outDir);
+  so.title = S.outDir;
   const o = $('out-dir');
   o.textContent = shortPath(S.outDir);
   o.title = S.outDir;
@@ -267,10 +428,11 @@ function renderPaths() {
 
 // ───────────── 보내기 ─────────────
 
-async function startSend(paths) {
+async function startSend(paths, resendOf) {
   if (S.sid !== null) { toast('이미 다른 전송이 진행 중이에요.'); return; }
   try {
-    const r = await invoke('send_start', { paths });
+    const r = await invoke('send_start', { paths, resendOf: resendOf || null });
+    $('settings-btn').disabled = true;
     S.role = 'send';
     S.files = r.files;
     S.ticket = null;
@@ -353,7 +515,7 @@ on('send:ticket', (p) => {
 });
 
 on('send:request', (p) => {
-  $('approve-device').textContent = p.device;
+  $('approve-device').textContent = p.knownName ? `${p.knownName}@${p.device} (지난 기록의 별명)` : `@${p.device} (처음 보는 기기)`;
   $('approve-code').textContent = p.code;
   renderPaths();
   $('modal-approve').hidden = false;
@@ -374,7 +536,7 @@ on('send:rejected', () => {
 
 on('send:approved', () => {
   S.approved = true;
-  S.peer = $('approve-device').textContent;
+  S.peer = $('approve-device').textContent.replace(/ \(.*\)$/, '');
   renderSendFiles();
   $('send-status-line').textContent = '허용했어요.';
   $('send-wait-text').textContent = '받는 PC에서 받을지 고르는 중…';
@@ -416,6 +578,7 @@ async function startReceive(ev) {
     const id = await invoke('receive_start', { ticket: $('ticket-input').value, outDir: S.outDir });
     S.role = 'receive';
     S.peer = '';
+    $('settings-btn').disabled = true;
     resetPaths();
     resetRecvUi();
     show('recv');
@@ -442,11 +605,11 @@ on('recv:retry', () => {
 
 on('recv:connected', (p) => {
   setStep(2);
-  S.peer = p.device;
+  S.peer = p.knownName ? `${p.knownName}@${p.device}` : `@${p.device}`;
   $('recv-status-line').textContent = `연결됐어요 (${p.secs.toFixed(2)}초)`;
   $('recv-code').textContent = p.code;
   $('recv-code-help').textContent = '보내는 PC 화면의 코드와 같은지 확인하세요. 다르면 그만두세요.';
-  $('recv-device').textContent = p.device;
+  $('recv-device').textContent = S.peer;
   $('recv-vpn').hidden = !p.vpn;
   $('recv-wait-title').textContent = '보내는 PC에서 허용을 기다리는 중…';
   $('recv-wait-sub').textContent = '보내는 PC 화면에 같은 확인 코드가 보이면 "허용"을 눌러 달라고 하세요';
@@ -456,6 +619,10 @@ on('recv:offer', (p) => {
   setStep(3);
   $('recv-status-line').textContent = '보내는 PC가 허용했어요. 받을지 골라 주세요.';
   S.offerFiles = p.files;
+  if (p.peerHandle) {
+    S.peer = p.peerHandle;
+    $('recv-device').textContent = `${p.peerHandle} · ${KIND_APP[p.peerKind] || ''}`;
+  }
   $('offer-title').textContent = `보내는 PC가 보낸 파일 ${p.files.length}개`;
   $('offer-total').textContent = `합계 ${hb(p.total)}`;
   const ul = $('offer-files');
@@ -594,6 +761,8 @@ on('done', (p) => {
   const send = p.role === 'send';
   endSession();
   if (p.declined) {
+    $('done-detail').hidden = true;
+    $('done-peer').hidden = true;
     if (send) {
       $('done-icon').dataset.ok = '2';
       $('done-title').textContent = '받는 쪽에서 받지 않기로 했어요';
@@ -610,7 +779,16 @@ on('done', (p) => {
     return;
   }
   $('done-stats').hidden = false;
-  $('done-icon').dataset.ok = p.allOk ? '1' : '0';
+  const peerLine = $('done-peer');
+  peerLine.hidden = !p.peerHandle;
+  peerLine.textContent = p.peerHandle ? `${send ? '받은 PC' : '보낸 PC'}: ${p.peerHandle}` : '';
+  const det = $('done-detail');
+  det.hidden = p.recordId == null;
+  det.onclick = () => {
+    const r = [...S.recordsOk, ...S.recordsFail].find((x) => x.id === p.recordId);
+    if (r) openRecord(r);
+    else invoke('get_records').then((l) => { setRecords(l); const x = [...S.recordsOk, ...S.recordsFail].find((y) => y.id === p.recordId); if (x) openRecord(x); });
+  };
   $('done-title').textContent = p.allOk ? (send ? '다 보냈어요' : '다 받았어요') : '일부 파일이 실패했어요';
   $('done-sub').textContent = p.allOk
     ? (send ? '받는 PC에서 모든 파일이 해시까지 일치한다고 확인했어요.' : '모든 파일이 해시까지 일치해요.')
@@ -736,27 +914,97 @@ function wire() {
   $('close-no').addEventListener('click', () => { $('modal-close').hidden = true; invoke('keep_open'); });
   $('close-yes').addEventListener('click', () => { $('modal-close').hidden = true; invoke('quit_app'); });
 
-  const menu = $('menu');
-  const menuBtn = $('menu-btn');
-  const closeMenu = () => { menu.hidden = true; menuBtn.setAttribute('aria-expanded', 'false'); };
-  menuBtn.addEventListener('click', (e) => {
-    e.stopPropagation();
-    menu.hidden = !menu.hidden;
-    menuBtn.setAttribute('aria-expanded', String(!menu.hidden));
+  // 최근 전송 성공·실패 탭
+  for (const b of document.querySelectorAll('.seg-btn')) {
+    b.addEventListener('click', () => { S.recTab = b.dataset.which; renderRecords(); });
+  }
+
+  // 기록 상세 창
+  $('rec-close').addEventListener('click', closeRecord);
+  $('modal-record').addEventListener('click', (e) => { if (e.target === $('modal-record')) closeRecord(); });
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && !$('modal-record').hidden) closeRecord(); });
+  $('rec-delete').addEventListener('click', async () => {
+    if (!S.openRecord) return;
+    setRecords(await invoke('remove_record', { id: S.openRecord.id }));
+    closeRecord();
   });
-  document.addEventListener('click', (e) => { if (!menu.contains(e.target)) closeMenu(); });
-  document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeMenu(); });
-  menu.addEventListener('click', async (e) => {
-    const act = e.target.dataset && e.target.dataset.act;
-    if (!act) return;
-    closeMenu();
-    if (act === 'open-logs') invoke('open_logs').catch((er) => toast(errText(er)));
-    if (act === 'clear-recent') { await invoke('clear_recent'); renderRecent([]); }
+  $('rec-log').addEventListener('click', () => { if (S.openRecord && S.openRecord.log) invoke('open_path', { path: S.openRecord.log, select: true }).catch((e) => toast(errText(e))); });
+  $('rec-folder').addEventListener('click', () => { if (S.openRecord && S.openRecord.folder) invoke('open_path', { path: S.openRecord.folder, select: false }).catch((e) => toast(errText(e))); });
+  $('rec-resend').addEventListener('click', () => { if (S.openRecord) resend(S.openRecord.id); });
+
+  // 설정
+  $('settings-btn').addEventListener('click', openSettings);
+  $('settings-close').addEventListener('click', closeSettings);
+  for (const t of document.querySelectorAll('.tab')) {
+    t.addEventListener('click', () => showTab(t.dataset.tab));
+  }
+  $('set-change-dir').addEventListener('click', async () => {
+    const p = await invoke('pick_folder', { start: S.outDir });
+    if (p) { S.outDir = p; renderOutDir(); }
   });
+  $('set-open-logs').addEventListener('click', () => invoke('open_logs').catch((er) => toast(errText(er))));
+  $('set-clear-ok').addEventListener('click', async () => { setRecords(await invoke('clear_records', { which: 'ok' })); toast('성공 기록을 지웠어요.'); });
+  $('set-clear-fail').addEventListener('click', async () => { setRecords(await invoke('clear_records', { which: 'fail' })); toast('실패 기록을 지웠어요.'); });
+  $('set-nickname').addEventListener('input', () => {
+    const v = cleanName($('set-nickname').value);
+    $('set-handle-preview').textContent = `${v || 'P2PS'}@${S.deviceFull.slice(0, 6)}`;
+  });
+  $('set-nickname').addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); saveName(); } });
+  $('set-save-name').addEventListener('click', saveName);
+  $('about-copy-id').addEventListener('click', async () => { if (await copyText(S.deviceFull)) toast('기기 ID를 복사했어요.'); });
 
   // 파일을 창에 떨어뜨렸을 때 웹뷰가 그 파일을 열어 버리지 않게.
   window.addEventListener('dragover', (e) => e.preventDefault());
   window.addEventListener('drop', (e) => e.preventDefault());
+}
+
+// ───────────── 설정 ─────────────
+
+/** 화면 미리 보기용 별명 정리 (진짜 정리는 Rust가 한다). */
+function cleanName(v) {
+  return v.normalize('NFC')
+    .replace(/[\u0000-\u001f\u007f-\u009f\u200e\u200f\u202a-\u202e\u2066-\u2069\u00ad\u115f\u1160\u180e\u200b-\u200d\u2060-\u2064\u2800\u3164\ufeff\uffa0@＠]/g, '')
+    .split(/\s+/).filter(Boolean).join(' ')
+    .slice(0, 20).trimEnd();
+}
+
+function showTab(name) {
+  for (const t of document.querySelectorAll('.tab')) t.setAttribute('aria-selected', String(t.dataset.tab === name));
+  for (const p of document.querySelectorAll('.settings-panel')) p.hidden = p.dataset.panel !== name;
+}
+
+function openSettings() {
+  if (S.sid !== null) { toast('주고받는 동안에는 설정을 열 수 없어요.'); return; }
+  S.prevScreen = S.screen === 'settings' ? 'home' : S.screen;
+  $('set-out-dir').textContent = shortPath(S.outDir);
+  $('set-out-dir').title = S.outDir;
+  $('set-nickname').value = S.nickname;
+  $('set-handle-preview').textContent = S.handle;
+  $('about-version').textContent = `v${S.info.version}${S.info.tempKey ? ' · 임시 키(시험용)' : ''}`;
+  $('about-handle').textContent = S.handle;
+  $('about-id').textContent = S.deviceFull;
+  $('about-key').textContent = S.info.keyFile;
+  $('about-logs').textContent = S.info.logDir;
+  show('settings');
+}
+
+function closeSettings() {
+  show(S.prevScreen && S.prevScreen !== 'settings' ? S.prevScreen : 'home');
+}
+
+async function saveName() {
+  try {
+    const r = await invoke('set_nickname', { name: $('set-nickname').value });
+    S.nickname = r.nickname;
+    S.handle = r.handle;
+    $('set-nickname').value = r.nickname;
+    $('set-handle-preview').textContent = r.handle;
+    $('about-handle').textContent = r.handle;
+    $('device-id').textContent = r.handle;
+    toast(`별명을 저장했어요: ${r.handle}`);
+  } catch (e) {
+    toast(errText(e));
+  }
 }
 
 async function startNetwork(ack) {
@@ -772,11 +1020,13 @@ async function init() {
   const i = await invoke('app_info');
   S.info = i;
   S.outDir = i.outDir;
-  $('device-id').textContent = i.device;
+  S.nickname = i.nickname;
+  S.handle = i.handle;
+  S.deviceFull = i.deviceFull;
+  $('device-id').textContent = i.handle;
   $('footer-right').textContent = `v${i.version} · 부스 테스트 빌드 · 서명 없음${i.tempKey ? ' · 임시 키' : ''}`;
-  $('menu-note').textContent = `P2PS v${i.version}${i.tempKey ? ' · 임시 키(시험용)' : ''}`;
   renderOutDir();
-  renderRecent(i.recent);
+  setRecords(i);
   renderNet(i.net);
   if (i.keyNote) toast(i.keyNote, 8000);
   if (i.firstRun) {

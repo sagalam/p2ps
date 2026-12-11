@@ -7,6 +7,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod engine;
+mod records;
 mod session;
 mod slog;
 mod state;
@@ -26,7 +27,8 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::session::FileItem;
 use crate::slog::SessionLog;
-use crate::state::{App, NetStatus, RecentItem, Role};
+use crate::records::Record;
+use crate::state::{App, NetStatus, Role};
 
 // ───────────────────────── 창 아이콘 (테마별) ─────────────────────────
 
@@ -46,11 +48,17 @@ fn theme_icon(theme: Theme) -> Option<Image<'static>> {
 #[serde(rename_all = "camelCase")]
 struct AppInfo {
     version: &'static str,
+    /// 짧은 ID (공개키 앞 6글자) / 전체 ID / 핸들.
     device: String,
+    device_full: String,
+    nickname: String,
+    handle: String,
+    key_file: String,
     first_run: bool,
     temp_key: bool,
     key_note: Option<String>,
-    recent: Vec<RecentItem>,
+    records_ok: Vec<Record>,
+    records_fail: Vec<Record>,
     out_dir: String,
     log_dir: String,
     net: NetStatus,
@@ -72,13 +80,19 @@ fn default_out_dir(app: &AppHandle) -> PathBuf {
 fn app_info(app: AppHandle) -> AppInfo {
     let st = app.state::<App>();
     let ui = st.ui.lock().expect("ui").clone();
+    let full = st.key.public().to_string();
     AppInfo {
         version: p2ps_core::VERSION,
-        device: st.key.public().fmt_short().to_string(),
+        device: st.short_id(),
+        handle: state::handle(&ui.nickname, &full),
+        device_full: full,
+        nickname: ui.nickname.clone(),
+        key_file: if st.temp_key { "(임시 키 — 저장 안 함)".into() } else { st.data_dir.join("desktop.key").display().to_string() },
         first_run: !ui.notice_ack,
         temp_key: st.temp_key,
         key_note: app.state::<KeyNote>().0.clone(),
-        recent: ui.recent,
+        records_ok: ui.records_ok,
+        records_fail: ui.records_fail,
         out_dir: ui.out_dir.unwrap_or_else(|| default_out_dir(&app).display().to_string()),
         log_dir: st.log_dir().display().to_string(),
         net: st.net.lock().expect("net").clone(),
@@ -153,7 +167,7 @@ struct SendStarted {
 }
 
 #[tauri::command]
-async fn send_start(app: AppHandle, paths: Vec<String>) -> Result<SendStarted, String> {
+async fn send_start(app: AppHandle, paths: Vec<String>, resend_of: Option<u64>) -> Result<SendStarted, String> {
     let paths = to_paths(&paths);
     let files = session::file_items(&paths)?;
     let ep = engine::ensure_endpoint(&app).await?;
@@ -162,6 +176,11 @@ async fn send_start(app: AppHandle, paths: Vec<String>) -> Result<SendStarted, S
     let (tx, rx) = mpsc::channel(1);
     *st.inbox.lock().expect("inbox") = Some(tx);
     let log = SessionLog::open(&st.log_dir(), "send");
+    let log_path = log.path().map(|p| p.display().to_string());
+    st.with(id, |s| {
+        s.draft.log = log_path;
+        s.draft.resend_of = resend_of;
+    });
     session::log_header(&app, &log, Role::Send);
     let body = session::send_body(app.clone(), id, ep.clone(), rx, log.clone());
     session::spawn_session(app.clone(), id, Role::Send, cancel, ep, log, body);
@@ -204,6 +223,8 @@ async fn receive_start(app: AppHandle, ticket: String, out_dir: String) -> Resul
     let st = app.state::<App>();
     let (id, cancel) = st.begin(Role::Receive, Vec::new())?;
     let log = SessionLog::open(&st.log_dir(), "receive");
+    let log_path = log.path().map(|p| p.display().to_string());
+    st.with(id, |s| s.draft.log = log_path);
     session::log_header(&app, &log, Role::Receive);
     let body = session::receive_body(app.clone(), id, ep.clone(), addr, out, log.clone());
     session::spawn_session(app.clone(), id, Role::Receive, cancel, ep, log, body);
@@ -238,16 +259,93 @@ fn open_logs(app: AppHandle) -> Result<(), String> {
     sys::open_in_explorer(&dir, false).map_err(|e| format!("탐색기를 열지 못했어요: {e}"))
 }
 
-#[tauri::command]
-fn remove_recent(app: AppHandle, id: u64) -> Vec<RecentItem> {
-    let st = app.state::<App>();
-    st.remove_recent(id);
-    st.ui.lock().expect("ui").recent.clone()
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RecordLists {
+    records_ok: Vec<Record>,
+    records_fail: Vec<Record>,
+}
+
+fn record_lists(st: &App) -> RecordLists {
+    let u = st.ui.lock().expect("ui");
+    RecordLists { records_ok: u.records_ok.clone(), records_fail: u.records_fail.clone() }
 }
 
 #[tauri::command]
-fn clear_recent(app: AppHandle) {
-    app.state::<App>().update_ui(|u| u.recent.clear());
+fn get_records(app: AppHandle) -> RecordLists {
+    record_lists(&app.state::<App>())
+}
+
+#[tauri::command]
+fn remove_record(app: AppHandle, id: u64) -> RecordLists {
+    let st = app.state::<App>();
+    st.remove_record(id);
+    record_lists(&st)
+}
+
+/// which: "ok" | "fail" | "all"
+#[tauri::command]
+fn clear_records(app: AppHandle, which: String) -> RecordLists {
+    let st = app.state::<App>();
+    st.update_ui(|u| {
+        if which == "ok" || which == "all" {
+            u.records_ok.clear();
+        }
+        if which == "fail" || which == "all" {
+            u.records_fail.clear();
+        }
+    });
+    record_lists(&st)
+}
+
+/// 실패한 "보낸" 기록을 다시 보낼 파일 목록. 일부 실패면 실패한 파일만, 아니면 전부.
+/// 없어진 파일이 있으면 알려 준다.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ResendPlan {
+    paths: Vec<String>,
+    missing: Vec<String>,
+}
+
+#[tauri::command]
+fn resend_plan(app: AppHandle, id: u64) -> Result<ResendPlan, String> {
+    let r = app.state::<App>().find_record(id).ok_or("기록을 찾지 못했어요.")?;
+    if r.role != Role::Send {
+        return Err("받은 기록은 이 PC에서 다시 받을 수 없어요. 보내는 PC에서 다시 보내 달라고 해 주세요.".into());
+    }
+    if r.legacy || r.files.iter().all(|f| f.src.is_none()) {
+        return Err("이 기록에는 원래 파일 위치가 없어요 (v0.2.1 이전 기록). 파일을 다시 골라 주세요.".into());
+    }
+    let some_ok = r.files.iter().any(|f| f.ok);
+    let mut paths = Vec::new();
+    let mut missing = Vec::new();
+    for f in r.files.iter().filter(|f| !some_ok || !f.ok) {
+        if let Some(src) = &f.src {
+            if std::path::Path::new(src).is_file() {
+                paths.push(src.clone());
+            } else {
+                missing.push(src.clone());
+            }
+        }
+    }
+    Ok(ResendPlan { paths, missing })
+}
+
+/// 별명 바꾸기. 정리한 별명과 새 핸들을 돌려준다.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct NameResult {
+    nickname: String,
+    handle: String,
+}
+
+#[tauri::command]
+fn set_nickname(app: AppHandle, name: String) -> NameResult {
+    let st = app.state::<App>();
+    let clean = p2ps_core::sanitize::sanitize_display_name(&name);
+    st.update_ui(|u| u.nickname = clean.clone());
+    p2ps_core::transfer::set_local_identity("p2ps-desktop", &clean);
+    NameResult { handle: state::handle(&clean, &st.key.public().to_string()), nickname: clean }
 }
 
 /// "닫을까요?"에 "계속하기"를 눌렀다. 다음 닫기 때 다시 묻는다.
@@ -320,12 +418,18 @@ fn main() {
             cancel,
             open_path,
             open_logs,
-            remove_recent,
-            clear_recent,
+            get_records,
+            remove_record,
+            clear_records,
+            resend_plan,
+            set_nickname,
             keep_open,
             quit_app,
         ])
         .setup(move |app| {
+            // HELLO로 알릴 앱 이름·별명
+            let nick = app.state::<App>().nickname();
+            p2ps_core::transfer::set_local_identity("p2ps-desktop", &nick);
             if let Some(w) = app.get_webview_window("main") {
                 if temp_key || mode == NetMode::LocalOnly {
                     let _ = w.set_title("P2PS (시험용 실행)");

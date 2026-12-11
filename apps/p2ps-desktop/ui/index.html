@@ -19,13 +19,9 @@
   </div>
   <div class="top-right">
     <div class="chip" id="net-chip" data-state="off"><span class="dot"></span><span id="net-text">시작 전</span></div>
-    <button type="button" class="icon-btn" id="menu-btn" aria-label="메뉴" aria-haspopup="menu" aria-expanded="false">
-      <svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="12" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="19" cy="12" r="1.8"/></svg>
+    <button type="button" class="icon-btn" id="settings-btn" aria-label="설정" title="설정">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg>
     </button>
-    <div class="menu" id="menu" role="menu" hidden>
-      <button type="button" role="menuitem" data-act="open-logs">로그 폴더 열기</button>
-      <button type="button" role="menuitem" data-act="clear-recent">최근 전송 기록 지우기</button>
-      <div class="menu-note" id="menu-note"></div>
     </div>
   </div>
 </header>
@@ -97,9 +93,12 @@
     <section class="card recent-card">
       <div class="row-between">
         <h2 class="h-sm">최근 전송</h2>
-        <span class="muted small" id="recent-count"></span>
+        <div class="seg" role="tablist" aria-label="최근 전송 종류">
+          <button type="button" role="tab" class="seg-btn" id="rec-tab-ok" data-which="ok" aria-selected="true">성공 <span id="rec-count-ok"></span></button>
+          <button type="button" role="tab" class="seg-btn" id="rec-tab-fail" data-which="fail" aria-selected="false">실패 <span id="rec-count-fail"></span></button>
+        </div>
       </div>
-      <div id="recent-list" class="recent-list"></div>
+      <div id="recent-list" class="recent-list" role="tabpanel"></div>
     </section>
   </section>
 
@@ -246,6 +245,7 @@
           <div>
             <h1 id="done-title">다 받았어요</h1>
             <p class="muted" id="done-sub">모든 파일이 해시까지 일치해요.</p>
+            <p class="small" id="done-peer" hidden></p>
           </div>
         </div>
         <div class="stats4" id="done-stats">
@@ -257,11 +257,70 @@
         <ul class="file-list" id="done-files"></ul>
         <p class="muted small" id="done-motw" hidden>받은 파일에는 '인터넷에서 받은 파일' 표시가 붙어요. 실행 파일을 열면 Windows가 한 번 더 확인할 수 있어요.</p>
         <div class="row-end">
+          <button type="button" class="btn ghost" id="done-detail" hidden>기록 자세히</button>
           <button type="button" class="btn ghost" id="done-home">처음으로</button>
           <button type="button" class="btn recv" id="done-open" hidden>폴더 열기</button>
         </div>
       </section>
     </div>
+  </section>
+
+  <!-- 설정 (앱 창 안, 2026-12-11 사용자 결정) -->
+  <section class="screen" id="screen-settings" hidden>
+    <div class="screen-head">
+      <div>
+        <h1>설정</h1>
+        <p class="muted">이 PC의 P2PS 설정이에요</p>
+      </div>
+      <button type="button" class="btn ghost" id="settings-close">돌아가기</button>
+    </div>
+    <div class="tabs" role="tablist" aria-label="설정">
+      <button type="button" role="tab" class="tab" data-tab="general" aria-selected="true">일반</button>
+      <button type="button" role="tab" class="tab" data-tab="nearby" aria-selected="false">주변 기기</button>
+      <button type="button" role="tab" class="tab" data-tab="about" aria-selected="false">정보</button>
+    </div>
+
+    <section class="card settings-panel" data-panel="general">
+      <div class="set-row">
+        <div class="set-label"><strong>받은 파일 저장 위치</strong><span class="muted small">받기 화면의 기본 폴더예요</span></div>
+        <div class="set-value"><span class="folder-path" id="set-out-dir"></span><button type="button" class="btn ghost sm" id="set-change-dir">바꾸기</button></div>
+      </div>
+      <div class="set-row">
+        <div class="set-label"><strong>로그</strong><span class="muted small">전송마다 하나, 최근 30개. IP 주소가 들어 있으니 공개하지 마세요</span></div>
+        <div class="set-value"><button type="button" class="btn ghost sm" id="set-open-logs">로그 폴더 열기</button></div>
+      </div>
+      <div class="set-row">
+        <div class="set-label"><strong>최근 전송 기록</strong><span class="muted small">성공·실패 각각 20개까지 남아요. 부스 PC는 끝나고 지워 주세요</span></div>
+        <div class="set-value"><button type="button" class="btn ghost sm" id="set-clear-ok">성공 기록 지우기</button><button type="button" class="btn ghost sm" id="set-clear-fail">실패 기록 지우기</button></div>
+      </div>
+    </section>
+
+    <section class="card settings-panel" data-panel="nearby" hidden>
+      <div class="set-row column">
+        <div class="set-label"><strong>기기 별명</strong><span class="muted small">상대 화면에 <b>별명@기기 ID 앞 6글자</b>로 보여요. 1~20자, @는 못 써요. 비우면 P2PS로 보여요</span></div>
+        <div class="name-edit">
+          <input type="text" id="set-nickname" maxlength="20" autocomplete="off" spellcheck="false" placeholder="예: 민수 노트북">
+          <button type="button" class="btn primary sm" id="set-save-name">저장</button>
+        </div>
+        <div class="handle-preview">상대에게 보이는 이름 <span class="mono handle" id="set-handle-preview"></span></div>
+        <p class="muted small">별명은 누구나 같은 걸 쓸 수 있어요. 처음 연결할 때는 꼭 양쪽 화면의 <b>확인 코드 6자리</b>를 비교하세요.</p>
+      </div>
+      <div class="set-row">
+        <div class="set-label"><strong>주변 기기로 탐색</strong><span class="muted small">같은 네트워크의 P2PS에 이 PC를 보여 줘요</span></div>
+        <div class="set-value"><span class="soon">다음 업데이트</span></div>
+      </div>
+    </section>
+
+    <section class="card settings-panel" data-panel="about" hidden>
+      <div class="kv-grid">
+        <span class="muted">버전</span><span id="about-version"></span>
+        <span class="muted">이 PC</span><span class="mono" id="about-handle"></span>
+        <span class="muted">전체 기기 ID</span><span class="id-line"><span class="mono small break" id="about-id"></span><button type="button" class="btn ghost sm" id="about-copy-id">복사</button></span>
+        <span class="muted">기기 키 파일</span><span class="small break" id="about-key"></span>
+        <span class="muted">로그 폴더</span><span class="small break" id="about-logs"></span>
+        <span class="muted">빌드</span><span>부스 테스트 빌드 · 서명 없음 · MIT OR Apache-2.0</span>
+      </div>
+    </section>
   </section>
 
   <!-- 오류 -->
@@ -288,7 +347,7 @@
 </main>
 
 <footer class="footer">
-  <span>이 PC의 기기 ID <span class="mono text-2" id="device-id">-</span></span>
+  <span>이 PC <span class="mono text-2" id="device-id">-</span></span>
   <span id="footer-right">부스 테스트 빌드 · 서명 없음</span>
 </footer>
 
@@ -305,6 +364,28 @@
     <div class="row-end">
       <button type="button" class="btn ghost" id="approve-no">거절</button>
       <button type="button" class="btn primary" id="approve-yes">허용</button>
+    </div>
+  </div>
+</div>
+
+<!-- 최근 전송 상세 정보 -->
+<div class="modal-back" id="modal-record" hidden>
+  <div class="modal wide" role="dialog" aria-modal="true" aria-labelledby="rec-title">
+    <div class="rec-head">
+      <span class="tag" id="rec-tag"></span>
+      <h2 id="rec-title" class="rec-title"></h2>
+      <button type="button" class="file-x" id="rec-close" aria-label="닫기" title="닫기">×</button>
+    </div>
+    <div class="rec-status" id="rec-status"></div>
+    <div class="kv-grid" id="rec-kv"></div>
+    <div class="rec-files-head small strong" id="rec-files-head"></div>
+    <ul class="file-list compact" id="rec-files"></ul>
+    <div class="error-msg small" id="rec-detail" hidden></div>
+    <div class="row-end">
+      <button type="button" class="btn ghost sm" id="rec-delete">기록 지우기</button>
+      <button type="button" class="btn ghost sm" id="rec-log">로그 보기</button>
+      <button type="button" class="btn ghost sm" id="rec-folder">폴더 열기</button>
+      <button type="button" class="btn primary sm" id="rec-resend">다시 보내기</button>
     </div>
   </div>
 </div>

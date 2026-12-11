@@ -1,0 +1,232 @@
+//! 최근 기록: 성공·실패를 따로 각각 20개까지 (2026-12-11 사용자 결정 U19).
+//!
+//! 기록은 `ui-state.json`에 들어간다. 파일 이름·상대 기기 ID가 남으므로 부스 PC에서는 끝나고 지운다.
+
+use std::sync::Arc;
+
+use p2ps_core::progress::Progress;
+use serde::{Deserialize, Serialize};
+
+use crate::state::Role;
+
+/// 성공·실패 목록 각각의 최대 개수.
+pub const RECORDS_MAX: usize = 20;
+/// 기록 하나에 남기는 파일 줄 수 (나머지는 개수만).
+pub const FILES_MAX: usize = 200;
+
+/// 상대 기기.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Peer {
+    /// 전체 기기 ID (공개키 64글자 16진수).
+    pub id: String,
+    /// 상대 별명 (정리한 뒤, 없으면 빈 문자열).
+    #[serde(default)]
+    pub name: String,
+    /// 상대 앱 (`p2ps-desktop 0.2.2` 등, 모르면 빈 문자열).
+    #[serde(default)]
+    pub app: String,
+}
+
+/// 기록 속 파일 하나.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct RecFile {
+    pub name: String,
+    pub size: u64,
+    /// 해시까지 맞았는지. 끝나기 전에 멈췄으면 false.
+    #[serde(default)]
+    pub ok: bool,
+    /// 받은 쪽: 저장된 위치.
+    #[serde(default)]
+    pub saved_as: Option<String>,
+    /// 보낸 쪽: 원래 파일 위치 (다시 보내기용).
+    #[serde(default)]
+    pub src: Option<String>,
+}
+
+/// 경로 변화 한 번.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct PathStep {
+    pub secs: f64,
+    pub kind: String,
+}
+
+/// 기록 하나 (성공 또는 실패).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Record {
+    pub id: u64,
+    pub role: Role,
+    /// 성공 목록에 있으면 true.
+    pub ok: bool,
+    /// 실패 이유 한 줄.
+    #[serde(default)]
+    pub reason: Option<String>,
+    /// 실패 이유 전체 (오류 문구).
+    #[serde(default)]
+    pub detail: Option<String>,
+    pub title: String,
+    #[serde(default)]
+    pub files: Vec<RecFile>,
+    #[serde(default)]
+    pub file_count: u32,
+    /// 주고받으려던 전체 크기.
+    pub bytes: u64,
+    /// 실제로 주고받은 양 (실패면 멈춘 지점).
+    #[serde(default)]
+    pub done_bytes: u64,
+    /// 시작·끝 시각 (로컬, `2026-12-11 10:48:03`).
+    #[serde(default)]
+    pub started: String,
+    #[serde(default)]
+    pub finished: String,
+    /// 목록에 보이는 짧은 시각 (`12월 11일 10:48`).
+    pub at: String,
+    /// 데이터 시간(초). 보낸 쪽은 받는 쪽 확인까지.
+    #[serde(default)]
+    pub secs: Option<f64>,
+    /// 평균 속도(Mbps). 작은 파일이면 없음.
+    #[serde(default)]
+    pub mbps: Option<f64>,
+    /// 마지막 경로 종류 (lan / direct / relay / other).
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub paths: Vec<PathStep>,
+    #[serde(default)]
+    pub peer: Option<Peer>,
+    /// 받은 쪽: 저장 폴더.
+    #[serde(default)]
+    pub folder: Option<String>,
+    /// 이 전송의 로그 파일.
+    #[serde(default)]
+    pub log: Option<String>,
+    /// v0.2.0·v0.2.1이 남긴 기록에서 옮김 (상대 정보·파일 목록 없음).
+    #[serde(default)]
+    pub legacy: bool,
+}
+
+/// v0.2.0·v0.2.1의 최근 전송 한 줄 (옮기기용).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LegacyItem {
+    #[serde(default)]
+    pub id: u64,
+    pub role: Role,
+    pub title: String,
+    pub bytes: u64,
+    pub path: Option<String>,
+    pub mbps: Option<f64>,
+    pub at: String,
+    pub ok: bool,
+}
+
+impl LegacyItem {
+    pub fn into_record(self, id: u64) -> Record {
+        Record {
+            id,
+            role: self.role,
+            ok: self.ok,
+            reason: (!self.ok).then(|| "일부 파일이 실패했어요".to_string()),
+            detail: None,
+            title: self.title,
+            files: Vec::new(),
+            file_count: 0,
+            bytes: self.bytes,
+            done_bytes: self.bytes,
+            started: String::new(),
+            finished: String::new(),
+            at: self.at,
+            secs: None,
+            mbps: self.mbps,
+            path: self.path,
+            paths: Vec::new(),
+            peer: None,
+            folder: None,
+            log: None,
+            legacy: true,
+        }
+    }
+}
+
+/// 진행 중인 전송에서 모으는 기록 재료. 끝나는 방식(성공·실패·취소)과 상관없이 기록을 만들 수 있게.
+#[derive(Default)]
+pub struct Draft {
+    /// 상대와 연결된 시각 (연결되기 전에 끝나면 기록하지 않는다).
+    pub started: Option<String>,
+    pub peer: Option<Peer>,
+    pub files: Vec<RecFile>,
+    pub total: u64,
+    pub folder: Option<String>,
+    pub paths: Vec<PathStep>,
+    pub progress: Option<Arc<Progress>>,
+    pub log: Option<String>,
+    /// 실패 기록에서 "다시 보내기"로 시작했으면 그 기록 번호 (성공하면 그 실패 기록을 지운다).
+    pub resend_of: Option<u64>,
+}
+
+pub fn now_full() -> String {
+    chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string()
+}
+
+pub fn now_short() -> String {
+    chrono::Local::now().format("%-m월 %-d일 %H:%M").to_string()
+}
+
+/// 파일 목록으로 기록 제목 (`a.pptx 외 2개`).
+pub fn title_of(names: &[String]) -> String {
+    match names {
+        [] => "(파일 없음)".to_string(),
+        [one] => one.clone(),
+        [first, rest @ ..] => format!("{first} 외 {}개", rest.len()),
+    }
+}
+
+/// 실패 이유 한 줄: 오류 문구의 첫 줄, 앞의 "보내지 못했어요: " 같은 머리말은 뺀다.
+pub fn short_reason(message: &str) -> String {
+    let first = message.lines().next().unwrap_or("").trim();
+    let last = first.rsplit(": ").next().unwrap_or(first).trim();
+    let s = if last.is_empty() { first } else { last };
+    let mut out: String = s.chars().take(60).collect();
+    if s.chars().count() > 60 {
+        out.push('…');
+    }
+    out
+}
+
+/// 목록 맨 앞에 넣고 20개로 자른다.
+pub fn push_front(list: &mut Vec<Record>, r: Record) {
+    list.insert(0, r);
+    list.truncate(RECORDS_MAX);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn titles() {
+        assert_eq!(title_of(&[]), "(파일 없음)");
+        assert_eq!(title_of(&["a".into()]), "a");
+        assert_eq!(title_of(&["a".into(), "b".into(), "c".into()]), "a 외 2개");
+    }
+
+    #[test]
+    fn reasons() {
+        assert_eq!(short_reason("보내지 못했어요: 상대가 전송을 그만뒀어요 (Ctrl+C 또는 취소)"), "상대가 전송을 그만뒀어요 (Ctrl+C 또는 취소)");
+        assert_eq!(short_reason("60초 동안 연결하지 못했어요. 확인해 주세요:\n· 티켓"), "60초 동안 연결하지 못했어요. 확인해 주세요:");
+        assert!(short_reason(&"가".repeat(100)).ends_with('…'));
+    }
+
+    #[test]
+    fn caps_at_twenty() {
+        let mut v = Vec::new();
+        for i in 0..25 {
+            push_front(&mut v, LegacyItem { id: 0, role: Role::Send, title: "x".into(), bytes: 1, path: None, mbps: None, at: String::new(), ok: true }.into_record(i));
+        }
+        assert_eq!(v.len(), RECORDS_MAX);
+        assert_eq!(v[0].id, 24);
+    }
+}
