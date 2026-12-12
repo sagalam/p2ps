@@ -396,6 +396,9 @@ fn summarize(log: &Log, report: &Report, tracker: &PathTracker, sending: bool) -
     } else {
         log.say(&format!("전송량 {} · {:.2}초 (작은 파일이라 속도는 생략)", human_bytes(report.bytes), secs));
     }
+    if let Some(t) = report.finish_text() {
+        log.say(&t);
+    }
     if let Some(cs) = &report.compress {
         let eff = report.speed_meaningful().then(|| report.mb_per_s() * 8.0);
         log.say(&cs.describe(eff, sending));

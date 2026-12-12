@@ -355,10 +355,11 @@ fn spawn_ticker(
                 let (done, wire) = (progress.done.load(std::sync::atomic::Ordering::Relaxed), progress.wire());
                 if live.active && wire > 0 {
                     log.line(&format!(
-                        "압축: 지금 {} · 회선 추정 {} · 지금까지 {:.2}배",
+                        "압축: 지금 {} · 회선 추정 {} · 지금까지 {:.2}배{}",
                         live.codec,
                         live.link_mbps.map(|m| format!("{m:.0} Mbps")).unwrap_or_else(|| "재는 중".into()),
-                        done as f64 / wire as f64
+                        done as f64 / wire as f64,
+                        live.bottleneck.map(|b| format!(" · 병목 {b}")).unwrap_or_default()
                     ));
                 }
             }
@@ -459,6 +460,9 @@ fn finish_report(app: &AppHandle, id: u64, role: Role, report: &Report, tracker:
             if role == Role::Send { "(받는 쪽 확인까지)" } else { "" },
             mb_per_s.map(|m| format!("{m:.1} MB/s ({:.0} Mbps)", m * 8.0)).unwrap_or_else(|| "작은 파일이라 속도 생략".into())
         ));
+        if let Some(t) = report.finish_text() {
+            log.line(&t);
+        }
         let labels: Vec<&str> = {
             let mut v: Vec<&str> = hist.iter().map(|h| h.kind.label()).collect();
             v.dedup();

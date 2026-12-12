@@ -17,10 +17,10 @@
 //! 지운다(이어받기가 없으니 남겨 봐야 디스크만 차지한다).
 
 use std::collections::{HashMap, VecDeque};
-use std::fs::{File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
@@ -78,9 +78,17 @@ pub struct Report {
     /// 압축 요약 (v0.5.0~). 보내는 쪽: 압축 설정이 켜져 있으면 항상(상대가 지원 안 하면 `negotiated = false`).
     /// 받는 쪽: 압축된 청크를 하나라도 받았을 때만.
     pub compress: Option<compress::Stats>,
+    /// RP: 데이터를 다 받은 뒤 파일을 마무리(디스크 저장 확정·이름 바꾸기)하는 데 걸린 시간 (v0.5.1).
+    pub finish_elapsed: Option<Duration>,
 }
 
 impl Report {
+    /// `마무리(저장 확정·이름 바꾸기): 파일 289개 · 0.42초` (받는 쪽만).
+    pub fn finish_text(&self) -> Option<String> {
+        let t = self.finish_elapsed?;
+        Some(format!("마무리(저장 확정·이름 바꾸기): 파일 {}개 · {:.2}초", self.files.len(), t.as_secs_f64()))
+    }
+
     pub fn all_ok(&self) -> bool {
         !self.declined && self.files.iter().all(|f| f.ok)
     }
@@ -309,6 +317,10 @@ async fn send_inner(conn: &Connection, files: Arc<Vec<LocalFile>>, progress: Arc
     let start = Instant::now();
     let pacer = Arc::new(Pacer::default());
     let ctrl = Arc::new(Mutex::new(Ctrl::new(mode, ladder.clone(), offer.data_streams, link_guess(conn))));
+    if let Some(n) = crate::net::net_sample(conn) {
+        // 데이터를 보내기 전 RTT = 회선에 아무것도 쌓이지 않았을 때 (병목 판단 기준, v0.5.1)
+        ctrl.lock().expect("ctrl").set_base_rtt(n.rtt);
+    }
     *progress.live.lock().expect("live") = ctrl.lock().expect("ctrl").live();
     if let Some(p) = cached
         && !ladder.is_empty()
@@ -400,7 +412,7 @@ async fn send_inner(conn: &Connection, files: Arc<Vec<LocalFile>>, progress: Arc
                 let wait = t.elapsed().as_secs_f64();
                 {
                     let mut c = ctrl.lock().expect("ctrl");
-                    c.observe(tried, job.sent, len as usize, job.compressed, wire, job.comp_secs, wait);
+                    c.observe(tried, job.sent, len as usize, job.compressed, wire, job.comp_secs, wait, || crate::net::net_sample(&conn));
                     if c.enabled() {
                         *progress.live.lock().expect("live") = c.live();
                     }
@@ -586,6 +598,41 @@ struct RecvFile {
     part: PathBuf,
     hashes: Mutex<Vec<Option<[u8; 32]>>>,
     bad: Mutex<Vec<u64>>,
+    /// 받는 동안 열어 두는 임시 파일 (v0.5.1: 청크마다 다시 열지 않는다 — Windows에서 열고 닫을 때마다
+    /// 백신 검사가 끼어든다). 마무리할 때 꺼내서 닫는다.
+    file: Mutex<Option<Arc<File>>>,
+    /// 아직 안 온 청크 수. 0이 되면 디스크 저장 확정(fsync)을 바로 백그라운드로 시작한다.
+    left: AtomicU64,
+    /// 미리 시작한 저장 확정 작업 (성공하면 true).
+    synced: Mutex<Option<tokio::task::JoinHandle<bool>>>,
+}
+
+/// 받은 파일을 동시에 몇 개까지 마무리(저장 확정·이름 바꾸기)할지 (v0.5.1).
+const FINISH_PARALLEL: usize = 8;
+/// 다 받은 파일의 저장 확정(fsync)을 받는 중에 동시에 몇 개까지 할지 (v0.5.1).
+const SYNC_PARALLEL: usize = 4;
+
+/// 파일의 `off` 위치에 `buf`를 끝까지 쓴다. 파일 위치(커서)를 쓰지 않아 여러 스트림이 같은 핸들로 써도 된다.
+#[cfg(unix)]
+fn write_all_at(f: &File, buf: &[u8], off: u64) -> std::io::Result<()> {
+    std::os::unix::fs::FileExt::write_all_at(f, buf, off)
+}
+
+#[cfg(windows)]
+fn write_all_at(f: &File, mut buf: &[u8], mut off: u64) -> std::io::Result<()> {
+    use std::os::windows::fs::FileExt;
+    while !buf.is_empty() {
+        match f.seek_write(buf, off) {
+            Ok(0) => return Err(std::io::Error::new(std::io::ErrorKind::WriteZero, "파일에 쓰지 못했어요")),
+            Ok(n) => {
+                buf = &buf[n..];
+                off += n as u64;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 /// RP: 받을지 물어볼 때 UI에 넘기는 정보.
@@ -651,26 +698,40 @@ where
         return Ok(report);
     }
 
-    // 임시 파일 준비
-    let mut state: HashMap<u32, Arc<RecvFile>> = HashMap::new();
-    let mut cleanup = PartCleanup(Vec::new());
-    for (f, target) in offer.files.iter().zip(&targets) {
-        if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent).with_context(|| format!("폴더를 만들 수 없어요: {}", parent.display()))?;
+    // 임시 파일 준비 (v0.5.1: 백그라운드 스레드에서 한꺼번에 만들고, 핸들은 받는 동안 계속 연다).
+    // 정리 목록을 state보다 먼저 만든다 — 오류로 빠져나가면 핸들(state)이 먼저 닫히고 나서 임시 파일을 지운다.
+    let parts: Vec<PathBuf> = targets.iter().map(|t| sanitize::part_path(t)).collect();
+    let cleanup = PartCleanup(parts.clone());
+    let plan: Vec<(PathBuf, PathBuf, u64)> =
+        targets.iter().zip(&parts).zip(&offer.files).map(|((t, p), f)| (t.clone(), p.clone(), f.size)).collect();
+    let handles: Vec<File> = tokio::task::spawn_blocking(move || -> Result<Vec<File>> {
+        let mut out = Vec::with_capacity(plan.len());
+        for (target, part, size) in plan {
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent).with_context(|| format!("폴더를 만들 수 없어요: {}", parent.display()))?;
+            }
+            let file = File::create(&part).with_context(|| format!("임시 파일을 만들 수 없어요: {}", part.display()))?;
+            file.set_len(size).context("저장 공간이 부족하거나 파일 크기를 정할 수 없어요")?;
+            out.push(file);
         }
-        let part = sanitize::part_path(target);
-        cleanup.0.push(part.clone());
-        let file = File::create(&part).with_context(|| format!("임시 파일을 만들 수 없어요: {}", part.display()))?;
-        file.set_len(f.size).context("저장 공간이 부족하거나 파일 크기를 정할 수 없어요")?;
-        let n = chunk_count(f.size, f.chunk_size) as usize;
+        Ok(out)
+    })
+    .await
+    .context("임시 파일을 준비하다 중단됐어요")??;
+    let mut state: HashMap<u32, Arc<RecvFile>> = HashMap::new();
+    for ((f, target), (part, file)) in offer.files.iter().zip(&targets).zip(parts.into_iter().zip(handles)) {
+        let n = chunk_count(f.size, f.chunk_size);
         state.insert(
             f.file_id,
             Arc::new(RecvFile {
                 entry: f.clone(),
                 target: target.clone(),
                 part,
-                hashes: Mutex::new(vec![None; n]),
+                hashes: Mutex::new(vec![None; n as usize]),
                 bad: Mutex::new(vec![]),
+                file: Mutex::new(Some(Arc::new(file))),
+                left: AtomicU64::new(n),
+                synced: Mutex::new(None),
             }),
         );
     }
@@ -685,12 +746,14 @@ where
     let state = Arc::new(state);
     let start = Instant::now();
     let rstats = Arc::new(Mutex::new(compress::Stats { mode: "상대가 압축함".into(), negotiated: true, ..Default::default() }));
+    let sync_sem = Arc::new(tokio::sync::Semaphore::new(SYNC_PARALLEL));
     let mut tasks = JoinSet::new();
     for _ in 0..offer.data_streams {
         let mut stream = conn.accept_uni().await.map_err(|e| anyhow::anyhow!(explain_close(&e)))?;
         let state = state.clone();
         let progress = progress.clone();
         let rstats = rstats.clone();
+        let sync_sem = sync_sem.clone();
         tasks.spawn(async move {
             while let Some(frame) = proto::read_frame(&mut stream).await? {
                 ensure!(frame.ty == FrameType::Chunk, "데이터 스트림에 CHUNK가 아닌 {:?}가 왔어요", frame.ty);
@@ -712,31 +775,39 @@ where
                 let codec = h.codec;
                 let data = data.to_vec();
                 let rf2 = rf.clone();
-                tokio::task::spawn_blocking(move || -> Result<()> {
+                let file = rf.file.lock().expect("lock").clone().context("이미 마무리한 파일에 청크가 왔어요")?;
+                let complete = tokio::task::spawn_blocking(move || -> Result<bool> {
+                    let i = h.chunk_index as usize;
+                    let fresh = rf2.hashes.lock().expect("lock")[i].is_none() && !rf2.bad.lock().expect("lock").contains(&h.chunk_index);
                     // 원본 길이까지만 푼다 (압축 폭탄 방지). 못 풀면 해시가 틀린 청크와 같이 실패로 처리.
-                    let data = if codec == compress::ID_RAW {
-                        data
-                    } else {
-                        match compress::decompress(codec, &data, want as usize) {
-                            Some(d) => d,
-                            None => {
-                                rf2.bad.lock().expect("lock").push(h.chunk_index);
-                                return Ok(());
-                            }
+                    let data = if codec == compress::ID_RAW { Some(data) } else { compress::decompress(codec, &data, want as usize) };
+                    match data.map(|d| (chunk_hash(&d), d)) {
+                        Some((got, d)) if got == h.blake3 => {
+                            write_all_at(&file, &d, h.offset)?;
+                            rf2.hashes.lock().expect("lock")[i] = Some(got);
                         }
-                    };
-                    let got = chunk_hash(&data);
-                    if got != h.blake3 {
-                        rf2.bad.lock().expect("lock").push(h.chunk_index);
-                        return Ok(());
+                        _ => rf2.bad.lock().expect("lock").push(h.chunk_index),
                     }
-                    let mut f = OpenOptions::new().write(true).open(&rf2.part)?;
-                    f.seek(SeekFrom::Start(h.offset))?;
-                    f.write_all(&data)?;
-                    rf2.hashes.lock().expect("lock")[h.chunk_index as usize] = Some(got);
-                    Ok(())
+                    drop(file);
+                    if !fresh {
+                        return Ok(false);
+                    }
+                    // 처음 온 청크만 센다 (같은 청크가 두 번 와도 0 아래로 내려가지 않게).
+                    let prev = rf2.left.fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| v.checked_sub(1));
+                    Ok(prev == Ok(1) && rf2.bad.lock().expect("lock").is_empty())
                 })
                 .await??;
+                if complete {
+                    // 파일의 마지막 청크까지 썼다 → 저장 확정(fsync)을 미리 시작 (받기는 계속, 동시에 최대 4개).
+                    let rf3 = rf.clone();
+                    let sem = sync_sem.clone();
+                    let job = tokio::spawn(async move {
+                        let Ok(_permit) = sem.acquire_owned().await else { return false };
+                        let Some(file) = rf3.file.lock().expect("lock").clone() else { return false };
+                        tokio::task::spawn_blocking(move || file.sync_all().is_ok()).await.unwrap_or(false)
+                    });
+                    *rf.synced.lock().expect("lock") = Some(job);
+                }
                 progress.done.fetch_add(want, Ordering::Relaxed);
                 progress.wire.fetch_add(wire, Ordering::Relaxed);
                 rstats.lock().expect("stats").add(codec_name(codec), want, wire);
@@ -756,10 +827,20 @@ where
     }
     progress.set_phase(Phase::Finishing);
 
-    // DONE → 루트 해시 검사 → VERIFIED
+    // DONE → 루트 해시 검사 → 저장 확정·이름 바꾸기 → VERIFIED
+    // v0.5.1: 파일 하나씩 순서대로 하던 마무리를 동시에 최대 8개씩 한다 (실측: 작은 파일 289개에 1.5~2초).
+    // VERIFIED는 실제로 저장한 뒤에 보낸다. 순서는 상관없다 — 보내는 쪽은 file_id로 찾는다.
+    // 보내는 쪽은 DONE을 모두 보낸 다음에 VERIFIED를 기다리므로, DONE을 먼저 다 읽어도 막히지 않는다.
+    let fin_start = Instant::now();
+    let mut dones: Vec<Done> = Vec::with_capacity(accepted_ids.len());
     for _ in &accepted_ids {
-        let d: Done = proto::expect(&mut ctl_rx, FrameType::Done).await?;
-        let rf = state.get(&d.file_id).with_context(|| format!("모르는 파일 번호: {}", d.file_id))?;
+        dones.push(proto::expect(&mut ctl_rx, FrameType::Done).await?);
+    }
+    let mut results: Vec<Option<FileResult>> = vec![None; dones.len()];
+    let fin_sem = Arc::new(tokio::sync::Semaphore::new(FINISH_PARALLEL));
+    let mut fin = JoinSet::new();
+    for (idx, d) in dones.into_iter().enumerate() {
+        let rf = state.get(&d.file_id).with_context(|| format!("모르는 파일 번호: {}", d.file_id))?.clone();
         let hs = rf.hashes.lock().expect("lock").clone();
         let mut failed: Vec<u64> = rf.bad.lock().expect("lock").clone();
         failed.extend(hs.iter().enumerate().filter(|(_, h)| h.is_none()).map(|(i, _)| i as u64));
@@ -768,22 +849,52 @@ where
         let mine: Vec<[u8; 32]> = hs.iter().map(|h| h.unwrap_or([0; 32])).collect();
         let root = root_hash(rf.entry.chunk_size, rf.entry.size, &mine);
         let ok = failed.is_empty() && root == d.root_hash;
-        proto::write_msg(&mut ctl_tx, FrameType::Verified, &Verified { file_id: d.file_id, ok, failed_chunks: failed.clone() })
-            .await?;
-
-        let mut saved_as = None;
-        if ok {
-            if let Ok(f) = File::open(&rf.part) {
-                let _ = f.sync_all();
+        let sem = fin_sem.clone();
+        fin.spawn(async move {
+            let _permit = sem.acquire_owned().await.ok();
+            let early = rf.synced.lock().expect("lock").take();
+            let synced = match early {
+                Some(job) => job.await.unwrap_or(false),
+                None => false,
+            };
+            let file = rf.file.lock().expect("lock").take();
+            let rf2 = rf.clone();
+            let saved = tokio::task::spawn_blocking(move || -> Result<Option<PathBuf>> {
+                if !ok {
+                    drop(file);
+                    let _ = std::fs::remove_file(&rf2.part);
+                    return Ok(None);
+                }
+                if let Some(f) = file {
+                    if !synced {
+                        let _ = f.sync_all();
+                    }
+                    drop(f); // 이름을 바꾸기 전에 닫는다
+                }
+                let final_path = if rf2.target.exists() { sanitize::unique_path(&rf2.target, &[]) } else { rf2.target.clone() };
+                std::fs::rename(&rf2.part, &final_path).with_context(|| format!("파일 이름을 바꾸지 못했어요: {}", final_path.display()))?;
+                sanitize::mark_of_the_web(&final_path);
+                Ok(Some(final_path))
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("파일 마무리 작업이 중단됐어요: {e}"))
+            .and_then(|r| r);
+            (idx, d.file_id, root, failed, rf, saved)
+        });
+    }
+    let mut first_err: Option<anyhow::Error> = None;
+    while let Some(j) = fin.join_next().await {
+        let (idx, file_id, root, failed, rf, saved) = j.context("파일 마무리 작업이 중단됐어요")?;
+        let (ok, saved_as) = match saved {
+            Ok(Some(p)) => (true, Some(p)),
+            Ok(None) => (false, None),
+            Err(e) => {
+                first_err.get_or_insert(e);
+                (false, None)
             }
-            let final_path = if rf.target.exists() { sanitize::unique_path(&rf.target, &[]) } else { rf.target.clone() };
-            std::fs::rename(&rf.part, &final_path).with_context(|| format!("파일 이름을 바꾸지 못했어요: {}", final_path.display()))?;
-            sanitize::mark_of_the_web(&final_path);
-            saved_as = Some(final_path);
-        } else {
-            let _ = std::fs::remove_file(&rf.part);
-        }
-        report.files.push(FileResult {
+        };
+        proto::write_msg(&mut ctl_tx, FrameType::Verified, &Verified { file_id, ok, failed_chunks: failed.clone() }).await?;
+        results[idx] = Some(FileResult {
             rel_path: rf.entry.rel_path.clone(),
             size: rf.entry.size,
             root_hash: root,
@@ -791,6 +902,11 @@ where
             saved_as,
             failed_chunks: failed,
         });
+    }
+    report.files = results.into_iter().flatten().collect();
+    report.finish_elapsed = Some(fin_start.elapsed());
+    if let Some(e) = first_err {
+        return Err(e);
     }
     progress.set_phase(Phase::Done);
     drop(cleanup);

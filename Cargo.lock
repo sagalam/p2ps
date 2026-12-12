@@ -3779,7 +3779,7 @@ dependencies = [
 
 [[package]]
 name = "p2ps-cli"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3792,7 +3792,7 @@ dependencies = [
 
 [[package]]
 name = "p2ps-core"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "blake3",
@@ -3814,7 +3814,7 @@ dependencies = [
 
 [[package]]
 name = "p2ps-desktop"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "chrono",

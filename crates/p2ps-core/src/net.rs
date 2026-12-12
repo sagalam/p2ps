@@ -189,19 +189,35 @@ pub struct QuicSample {
     pub sent_packets: u64,
     pub lost_packets: u64,
     pub lost_bytes: u64,
+    /// 혼잡 제어가 추정한 회선 대역폭 (비트/초). BBR3만 알려 준다 (v0.5.1).
+    pub bw_est_bps: Option<u64>,
 }
 
 pub fn quic_sample(conn: &Connection) -> Option<QuicSample> {
     let paths = conn.paths();
     let p = paths.iter().find(|p| p.is_selected())?;
     let cwnd = conn.congestion_state(p.id()).map(|c| c.window()).unwrap_or(0);
+    let ps = p.stats();
     let st = conn.stats();
     Some(QuicSample {
-        rtt_ms: p.rtt().as_secs_f64() * 1000.0,
+        rtt_ms: ps.rtt.as_secs_f64() * 1000.0,
         cwnd,
         sent_packets: st.sent_packets,
         lost_packets: st.lost_packets,
         lost_bytes: st.lost_bytes,
+        bw_est_bps: ps.bandwidth_estimate,
+    })
+}
+
+/// 압축 조절기가 쓰는 형태로 (v0.5.1).
+pub fn net_sample(conn: &Connection) -> Option<crate::compress::NetSample> {
+    let q = quic_sample(conn)?;
+    Some(crate::compress::NetSample {
+        rtt: q.rtt_ms / 1000.0,
+        cwnd: q.cwnd,
+        bw_est: q.bw_est_bps.map(|b| b as f64 / 8.0),
+        sent_packets: q.sent_packets,
+        lost_packets: q.lost_packets,
     })
 }
 
