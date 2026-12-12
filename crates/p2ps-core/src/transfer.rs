@@ -939,3 +939,45 @@ mod pace_tests {
         assert!(t.elapsed() < Duration::from_millis(50));
     }
 }
+
+#[cfg(test)]
+mod write_tests {
+    use super::*;
+    use std::io::Read;
+
+    /// v0.5.1: 받는 쪽은 핸들 하나를 여러 스트림이 같이 쓰며 위치 지정 쓰기를 한다 (Windows는 seek_write).
+    /// 순서가 뒤섞여도, 동시에 써도 내용이 맞는지.
+    #[test]
+    fn positional_writes_from_many_threads() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x.p2ps-part");
+        let chunk = 64 * 1024;
+        let n = 48usize;
+        let f = File::create(&path).unwrap();
+        f.set_len((chunk * n) as u64).unwrap();
+        let f = Arc::new(f);
+        let mut order: Vec<usize> = (0..n).rev().collect();
+        order.swap(3, 40);
+        std::thread::scope(|s| {
+            for part in order.chunks(12) {
+                let f = f.clone();
+                s.spawn(move || {
+                    for &i in part {
+                        let buf = vec![(i % 251) as u8; chunk];
+                        write_all_at(&f, &buf, (i * chunk) as u64).unwrap();
+                    }
+                });
+            }
+        });
+        f.sync_all().unwrap();
+        drop(f);
+        let mut all = Vec::new();
+        File::open(&path).unwrap().read_to_end(&mut all).unwrap();
+        assert_eq!(all.len(), chunk * n);
+        for i in 0..n {
+            assert!(all[i * chunk..(i + 1) * chunk].iter().all(|&b| b == (i % 251) as u8), "청크 {i}");
+        }
+        // 이름 바꾸기 전에 닫았으므로 바로 바꿀 수 있어야 한다 (Windows)
+        std::fs::rename(&path, dir.path().join("x.bin")).unwrap();
+    }
+}
