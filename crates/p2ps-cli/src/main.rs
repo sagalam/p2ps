@@ -399,6 +399,9 @@ fn summarize(log: &Log, report: &Report, tracker: &PathTracker, sending: bool) -
     if let Some(t) = report.finish_text() {
         log.say(&t);
     }
+    if let Some(t) = report.steps_text() {
+        log.say(&t);
+    }
     if let Some(cs) = &report.compress {
         let eff = report.speed_meaningful().then(|| report.mb_per_s() * 8.0);
         log.say(&cs.describe(eff, sending));

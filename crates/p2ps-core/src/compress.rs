@@ -373,6 +373,11 @@ pub struct Stats {
     pub win_link: u32,
     pub win_peer: u32,
     pub win_compute: u32,
+    /// 처음 회선 추정 (Mbps, 보내는 쪽만, v0.5.2). `link_remembered`면 같은 기기와의 지난 전송에서 기억한 값.
+    pub link_start_mbps: Option<f64>,
+    pub link_remembered: bool,
+    /// 잘 줄어드는 큰 파일이라 청크를 키운(1 MiB) 파일 수 (보내는 쪽만, v0.5.2).
+    pub wide_files: u32,
 }
 
 impl Stats {
@@ -412,6 +417,14 @@ impl Stats {
         if self.win_link + self.win_peer + self.win_compute > 0 {
             parts.push(format!("병목 판단 회선 {} · 받는 쪽 {} · 압축 계산 {}", self.win_link, self.win_peer, self.win_compute));
         }
+        if self.link_remembered
+            && let Some(l) = self.link_start_mbps
+        {
+            parts.push(format!("처음 회선 추정 {l:.0} Mbps(지난 전송에서 기억)"));
+        }
+        if self.wide_files > 0 {
+            parts.push(format!("큰 파일 {}개는 청크 1 MiB", self.wide_files));
+        }
         if let Some(ms) = self.probe_ms {
             parts.push(format!("코덱 속도 재기 {ms:.0} ms"));
         }
@@ -449,6 +462,8 @@ pub struct Ctrl {
     last_limit: Option<Limit>,
     /// 지난 구간 끝의 QUIC 상태 (손실률 계산용).
     last_net: Option<NetSample>,
+    /// 회선·받는 쪽 판단 구간에서 잰 마지막 회선 추정 (압축 계산 구간의 \"2배 시험\"은 뺌, v0.5.2 기억용).
+    trusted_link: Option<f64>,
 }
 
 impl Ctrl {
@@ -475,7 +490,19 @@ impl Ctrl {
             raw_streak: 0,
             last_limit: None,
             last_net: None,
+            trusted_link: None,
         }
+    }
+
+    /// 처음 회선 추정이 어디서 왔는지 기록에 남긴다 (v0.5.2).
+    pub fn note_link_start(&mut self, remembered: bool) {
+        self.stats.link_start_mbps = Some(self.link * 8.0 / 1e6);
+        self.stats.link_remembered = remembered;
+    }
+
+    /// 다음 전송의 처음 추정으로 기억해도 될 회선 추정 (바이트/초). 회선·받는 쪽 판단이 2번 이상 있었을 때만.
+    pub fn trusted_link(&self) -> Option<f64> {
+        (self.stats.win_link + self.stats.win_peer >= 2).then_some(self.trusted_link).flatten()
     }
 
     /// 데이터를 보내기 전(연결이 한가할 때)의 RTT (초). 회선에 쌓인 대기 시간을 재는 기준.
@@ -586,11 +613,13 @@ impl Ctrl {
             match limit {
                 Limit::Link => {
                     self.link = bw.unwrap_or(measured).max(1.0);
+                    self.trusted_link = Some(self.link);
                     self.stats.win_link += 1;
                 }
                 Limit::Peer => {
                     // 받는 쪽이 느려서 기다린 것 → 회선 추정을 낮추지 않는다 (v0.5.0은 여기서 15 Mbps로 착각).
                     self.link = bw.unwrap_or(self.link.max(measured)).max(1.0);
+                    self.trusted_link = Some(self.link);
                     self.stats.win_peer += 1;
                 }
                 Limit::Compute => {
@@ -815,6 +844,18 @@ mod tests {
         let after = c.pick();
         let idx = |x: Codec| LADDER.iter().position(|y| *y == x).unwrap();
         assert!(idx(after) < idx(before), "CPU가 느려지면 가볍게: {before:?} → {after:?}");
+    }
+
+    #[test]
+    fn trusted_link_needs_real_measurements() {
+        // v0.5.2: 처음 가정·압축 계산 구간의 "2배 시험" 값은 다음 전송에 기억하지 않는다.
+        let both = vec![CAP_LZ4.to_string(), CAP_ZSTD.to_string()];
+        let mut c = Ctrl::new(Mode::Auto, ladder_for(Mode::Auto, &both), 4, 1e9 / 8.0);
+        c.note_link_start(true);
+        assert_eq!(c.trusted_link(), None);
+        let st = c.stats();
+        assert!(st.link_remembered && (st.link_start_mbps.unwrap() - 1000.0).abs() < 1e-6);
+        assert!(st.describe(None, true).contains("처음 회선 추정 1000 Mbps(지난 전송에서 기억)"));
     }
 
     #[test]

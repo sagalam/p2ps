@@ -17,6 +17,18 @@ pub fn chunk_size(file_size: u64) -> u32 {
     pow2.clamp(MIN_CHUNK, MAX_CHUNK) as u32
 }
 
+/// 잘 줄어드는 큰 파일의 청크 크기 하한 (v0.5.2). 청크마다 따로 압축하므로 청크가 크면 압축률이 오른다
+/// (시험 세트 2, zstd 9: 128 KiB 6.25배 → 1 MiB 6.52배). 받는 쪽은 2의 거듭제곱이고 128 KiB~16 MiB면
+/// 어떤 크기든 받으므로(v0.1~) 옛 버전과도 호환된다.
+pub const WIDE_CHUNK: u64 = 1024 * 1024;
+/// 청크를 키울지 따져 볼 파일 크기 하한 (v0.5.2).
+pub const WIDE_MIN_FILE: u64 = 8 * 1024 * 1024;
+
+/// 잘 줄어드는 큰 파일용 청크 크기: `max(기본 공식, 1 MiB)`.
+pub fn wide_chunk_size(file_size: u64) -> u32 {
+    (chunk_size(file_size) as u64).max(WIDE_CHUNK) as u32
+}
+
 /// `chunk_count = ceil(file_size / chunk_size)`. 0바이트 파일은 0개.
 pub fn chunk_count(file_size: u64, chunk_size: u32) -> u64 {
     file_size.div_ceil(chunk_size as u64)
@@ -78,6 +90,18 @@ mod tests {
         assert_eq!(chunk_count(big, chunk_size(big)), 6400);
         assert!(chunk_count(32000 * MIB, chunk_size(32000 * MIB)) <= 2000);
         assert_eq!(chunk_size(u64::MAX), 16 * MIB as u32);
+    }
+
+    #[test]
+    fn wide_chunks_stay_legal() {
+        // v0.5.2: 잘 줄어드는 큰 파일은 1 MiB 이상. 받는 쪽 규칙(2의 거듭제곱, 128 KiB~16 MiB)을 지킨다.
+        for size in [WIDE_MIN_FILE, 24 * MIB, 250 * MIB, 1000 * MIB, 2000 * MIB, 100 * 1024 * MIB] {
+            let cs = wide_chunk_size(size) as u64;
+            assert!(cs.is_power_of_two() && (MIN_CHUNK..=MAX_CHUNK).contains(&cs), "{size}: {cs}");
+            assert!(cs >= WIDE_CHUNK && cs >= chunk_size(size) as u64);
+        }
+        assert_eq!(wide_chunk_size(24 * MIB), MIB as u32);
+        assert_eq!(wide_chunk_size(4000 * MIB), 2 * MIB as u32);
     }
 
     #[test]

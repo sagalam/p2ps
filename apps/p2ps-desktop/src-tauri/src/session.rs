@@ -463,6 +463,9 @@ fn finish_report(app: &AppHandle, id: u64, role: Role, report: &Report, tracker:
         if let Some(t) = report.finish_text() {
             log.line(&t);
         }
+        if let Some(t) = report.steps_text() {
+            log.line(&t);
+        }
         let labels: Vec<&str> = {
             let mut v: Vec<&str> = hist.iter().map(|h| h.kind.label()).collect();
             v.dedup();

@@ -126,16 +126,20 @@ pub fn part_path(final_path: &Path) -> PathBuf {
 }
 
 /// Mark-of-the-Web(`Zone.Identifier`, ZoneId=3)을 붙인다. NTFS가 아니면 조용히 넘어간다.
-pub fn mark_of_the_web(path: &Path) {
+/// 돌려주는 값: 붙였거나 붙일 필요가 없으면(Windows가 아님) `true`, 못 붙였으면(FAT32 등) `false`.
+/// v0.5.2: 받는 쪽은 임시 파일(`.p2ps-part`)에 미리 붙인다 — NTFS는 같은 볼륨 안 이름 바꾸기에서
+/// 대체 데이터 스트림을 그대로 유지한다.
+pub fn mark_of_the_web(path: &Path) -> bool {
     #[cfg(windows)]
     {
         let mut ads = path.as_os_str().to_os_string();
         ads.push(":Zone.Identifier");
-        let _ = std::fs::write(PathBuf::from(ads), b"[ZoneTransfer]\r\nZoneId=3\r\n");
+        std::fs::write(PathBuf::from(ads), b"[ZoneTransfer]\r\nZoneId=3\r\n").is_ok()
     }
     #[cfg(not(windows))]
     {
         let _ = path;
+        true
     }
 }
 
