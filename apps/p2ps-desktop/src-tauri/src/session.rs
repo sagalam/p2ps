@@ -148,8 +148,10 @@ struct ProgressEv {
     done: u64,
     total: u64,
     phase: &'static str,
-    /// 최근 3초 평균 (바이트/초). 아직 모르면 None.
+    /// 최근 3초 평균 (바이트/초, 원본 기준 = 체감). 아직 모르면 None.
     speed: Option<f64>,
+    /// 최근 3초 평균 회선 속도 (바이트/초, 실제로 오간 데이터, v0.5.0~). 압축하면 `speed`보다 작다.
+    wire_speed: Option<f64>,
     eta: Option<f64>,
     elapsed: Option<f64>,
     path: Option<&'static str>,
@@ -201,6 +203,10 @@ struct DoneEv {
     record_id: Option<u64>,
     /// 상대 핸들.
     peer_handle: Option<String>,
+    /// 압축률 (원본 ÷ 회선, v0.5.0~). 압축하지 않았으면 None.
+    compress_ratio: Option<f64>,
+    /// 압축 요약 한 줄 (로그와 같은 글).
+    compress_text: Option<String>,
 }
 
 #[derive(Clone, Serialize)]
@@ -316,6 +322,7 @@ fn spawn_ticker(
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut meter = SpeedMeter::new(SPEED_WINDOW);
+        let mut wire_meter = SpeedMeter::new(SPEED_WINDOW);
         let mut rate_limit_seen = net::relay_rate_limited(&ep);
         let mut started: Option<Instant> = None;
         let mut tick: u32 = 0;
@@ -338,6 +345,20 @@ fn spawn_ticker(
                         progress::human_bytes(q.cwnd),
                         q.sent_packets,
                         q.lost_packets
+                    ));
+                }
+            }
+
+            // 2초마다 압축 상태 (보내는 쪽: 고른 코덱·회선 추정, 지금까지의 압축률)
+            if tick.is_multiple_of(4) && progress.phase() == Phase::Transferring {
+                let live = progress.live();
+                let (done, wire) = (progress.done.load(std::sync::atomic::Ordering::Relaxed), progress.wire());
+                if live.active && wire > 0 {
+                    log.line(&format!(
+                        "압축: 지금 {} · 회선 추정 {} · 지금까지 {:.2}배",
+                        live.codec,
+                        live.link_mbps.map(|m| format!("{m:.0} Mbps")).unwrap_or_else(|| "재는 중".into()),
+                        done as f64 / wire as f64
                     ));
                 }
             }
@@ -369,6 +390,10 @@ fn spawn_ticker(
                 Phase::Transferring if total >= 1_000_000 => meter.sample(now, done),
                 _ => None,
             };
+            let wire_speed = match phase {
+                Phase::Transferring if total >= 1_000_000 => wire_meter.sample(now, progress.wire()),
+                _ => None,
+            };
             let eta = speed.and_then(|r| progress::eta(total.saturating_sub(done), r)).map(|d| d.as_secs_f64());
             emit(
                 &app,
@@ -380,6 +405,7 @@ fn spawn_ticker(
                     total,
                     phase: phase_key(phase),
                     speed,
+                    wire_speed,
                     eta,
                     elapsed: Some(now.duration_since(since).as_secs_f64()),
                     path: path.map(kind_key),
@@ -446,6 +472,11 @@ fn finish_report(app: &AppHandle, id: u64, role: Role, report: &Report, tracker:
             log.line(&format!("상대 별명: {}", report.peer_name));
         }
     }
+    let compress_text = report.compress.as_ref().filter(|_| !report.declined).map(|c| c.describe(mb_per_s.map(|m| m * 8.0), role == Role::Send));
+    if let Some(t) = &compress_text {
+        log.line(t);
+    }
+    let compress_ratio = report.compress.as_ref().filter(|c| c.negotiated && c.wire_bytes > 0).map(|c| c.ratio());
 
     let record_id = record_success(app, id, role, report, mb_per_s, secs);
     let peer_handle = app.state::<App>().with(id, |s| s.draft.peer.clone()).flatten().map(|p| state::handle(&p.name, &p.id));
@@ -485,6 +516,8 @@ fn finish_report(app: &AppHandle, id: u64, role: Role, report: &Report, tracker:
             files,
             record_id,
             peer_handle,
+            compress_ratio,
+            compress_text,
         },
     );
 }
@@ -558,6 +591,7 @@ fn record_success(app: &AppHandle, id: u64, role: Role, report: &Report, mb_per_
         legacy: false,
         method: draft.method.clone(),
         quic: draft.quic.summary(),
+        compress: report.compress.clone().filter(|_| !report.declined),
     };
     let rid = st.push_record(r);
     if ok && let Some(old) = draft.resend_of {
@@ -606,6 +640,7 @@ fn record_failure(app: &AppHandle, id: u64, role: Role, reason: &str, detail: Op
         legacy: false,
         method: draft.method,
         quic: draft.quic.summary(),
+        compress: None,
     };
     st.push_record(r);
 }
@@ -614,6 +649,8 @@ fn record_failure(app: &AppHandle, id: u64, role: Role, reason: &str, detail: Op
 
 pub fn file_items(paths: &[PathBuf]) -> Result<Vec<FileItem>, String> {
     let files = transfer::prepare_files(paths).map_err(|e| format!("{e:#}"))?;
+    // 받는 기기를 고르고 기다리는 동안 코덱 속도를 미리 잰다 (압축 자동일 때만, 백그라운드).
+    transfer::prewarm_probe(Arc::new(files.clone()));
     Ok(files
         .iter()
         .map(|f| FileItem { name: f.entry.rel_path.clone(), size: f.entry.size, path: f.path.display().to_string() })

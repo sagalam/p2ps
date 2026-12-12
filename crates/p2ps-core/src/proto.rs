@@ -2,7 +2,7 @@
 //!
 //! 프레임: `u32 length(BE) | u8 type | payload` — length는 type + payload 바이트 수.
 //! 메시지 페이로드는 CBOR. 모르는 필드는 무시한다(serde 기본 동작).
-//! CHUNK 페이로드만 예외: `u16 header_len(BE) | CBOR 헤더 | 원본 데이터`.
+//! CHUNK 페이로드만 예외: `u16 header_len(BE) | CBOR 헤더 | 데이터`. 데이터는 원본, 또는 헤더 `codec`의 형식으로 압축한 것.
 
 use std::collections::BTreeMap;
 
@@ -110,9 +110,19 @@ pub struct ChunkHeader {
     pub file_id: u32,
     pub chunk_index: u64,
     pub offset: u64,
+    /// 원본 길이 (압축했어도 원본 기준).
     pub len: u32,
+    /// 원본의 BLAKE3 (압축했어도 원본 기준).
     #[serde(with = "serde_bytes_32")]
     pub blake3: [u8; 32],
+    /// 데이터 형식 (v0.5.0~): 0 = 원본, 1 = lz4-block, 2 = zstd (`compress::ID_*`).
+    /// 0이면 아예 쓰지 않아서 원본 청크는 옛 버전과 바이트까지 같다. 상대 HELLO caps에 있는 코덱만 쓴다.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub codec: u8,
+}
+
+fn is_zero(v: &u8) -> bool {
+    *v == 0
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -302,7 +312,7 @@ mod tests {
             data_streams: 4,
         };
         write_msg(&mut buf, FrameType::Offer, &offer).await.unwrap();
-        let hdr = ChunkHeader { file_id: 1, chunk_index: 0, offset: 0, len: 3, blake3: [9; 32] };
+        let hdr = ChunkHeader { file_id: 1, chunk_index: 0, offset: 0, len: 3, blake3: [9; 32], codec: 0 };
         write_chunk(&mut buf, &hdr, b"abc").await.unwrap();
 
         let mut r = buf.as_slice();
@@ -326,6 +336,31 @@ mod tests {
         let bytes = encode(&HelloV1 { minor: 3, caps: vec![], app: "x".into(), future_field: 42 }).unwrap();
         let h: Hello = ciborium::from_reader(bytes.as_slice()).unwrap();
         assert_eq!(h.minor, 3);
+    }
+
+    /// v0.5.0 압축: 원본 청크 헤더는 옛 버전과 바이트까지 같고, 압축 청크 헤더도 옛 버전이 읽을 수는 있다
+    /// (그래서 옛 버전은 길이 검사에서 멈춘다 → 보내는 쪽이 caps로 미리 걸러야 한다).
+    #[test]
+    fn chunk_header_codec_is_backward_compatible() {
+        #[derive(Serialize, Deserialize, PartialEq, Debug)]
+        struct ChunkHeaderOld {
+            file_id: u32,
+            chunk_index: u64,
+            offset: u64,
+            len: u32,
+            #[serde(with = "serde_bytes_32")]
+            blake3: [u8; 32],
+        }
+        let old = ChunkHeaderOld { file_id: 3, chunk_index: 7, offset: 917504, len: 131072, blake3: [5; 32] };
+        let raw = ChunkHeader { file_id: 3, chunk_index: 7, offset: 917504, len: 131072, blake3: [5; 32], codec: 0 };
+        assert_eq!(encode(&raw).unwrap(), encode(&old).unwrap(), "원본 청크 헤더는 옛 형식과 같은 바이트");
+        let from_old: ChunkHeader = ciborium::from_reader(encode(&old).unwrap().as_slice()).unwrap();
+        assert_eq!(from_old.codec, 0);
+        let zstd = ChunkHeader { codec: crate::compress::ID_ZSTD, ..raw };
+        let seen_by_old: ChunkHeaderOld = ciborium::from_reader(encode(&zstd).unwrap().as_slice()).unwrap();
+        assert_eq!(seen_by_old, old, "옛 버전은 codec 칸을 무시");
+        let back: ChunkHeader = ciborium::from_reader(encode(&zstd).unwrap().as_slice()).unwrap();
+        assert_eq!(back.codec, crate::compress::ID_ZSTD);
     }
 
     #[test]

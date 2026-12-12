@@ -21,6 +21,9 @@ tracing.workspace = true
 n0-future.workspace = true
 unicode-normalization.workspace = true
 reqwest.workspace = true
+# 청크 압축 (v0.5.0). zstd는 C 라이브러리(zstd-sys), lz4_flex는 안전한 Rust만. 프레임 형식·옛 zstd 형식은 쓰지 않는다.
+zstd = { version = "0.14", default-features = false }
+lz4_flex = { version = "0.14", default-features = false, features = ["std", "safe-encode", "safe-decode", "checked-decode"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }

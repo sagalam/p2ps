@@ -6,6 +6,9 @@
 //! p2ps id                       이 PC의 기기 ID
 //! ```
 //!
+//! 압축(v0.5.0~): 기본 `--compress auto`(회선·CPU를 재서 lz4·zstd 중 자동). `off`면 보내지도 받지도 않는다.
+//! 상대가 옛 버전이거나 압축을 껐으면 자동으로 원본을 보낸다.
+//!
 //! 종료 코드: 0 성공 · 1 오류 · 2 일부 실패·거절·받지 않음 · 130 Ctrl+C
 
 mod log;
@@ -24,6 +27,7 @@ use p2ps_core::net::{self, NetMode, PathChange, PathKind};
 use p2ps_core::progress::{self, Phase, Progress, SpeedMeter, human_bytes, human_duration};
 use p2ps_core::relays::{self, RelayChoice};
 use p2ps_core::transfer::{self, LocalFile, OfferView, Report};
+use p2ps_core::compress::{self, Mode as CompressMode};
 use p2ps_core::{ALPN, chunk, confirm, device_key};
 use tokio::sync::mpsc;
 
@@ -91,6 +95,13 @@ struct Common {
     /// 로그 파일을 만들지 않기
     #[arg(long)]
     no_log: bool,
+    /// 압축: auto(기본 — 회선·CPU를 재서 lz4·zstd 중 자동) · off(보내지도 받지도 않음) · lz4 · zstd:1~19 (시험용 고정)
+    #[arg(long, default_value = "auto", value_parser = parse_compress, value_name = "auto|off|lz4|zstd:N")]
+    compress: CompressMode,
+}
+
+fn parse_compress(s: &str) -> Result<CompressMode, String> {
+    CompressMode::parse(s).ok_or_else(|| format!("'{s}'은(는) 모르는 압축 설정이에요. auto · off · lz4 · zstd:1~19 중 하나"))
 }
 
 impl Common {
@@ -212,7 +223,9 @@ async fn setup(role: &str, c: &Common, listen: bool) -> Result<(Endpoint, Log)> 
     log.header(&format!("키 파일: {}", key_path.map(|p| p.display().to_string()).unwrap_or_else(|| "(임시 키)".into())));
     let mode = c.mode();
     let relays = choose_relays(c).await;
+    compress::set_mode(c.compress);
     log.say(&format!("연결 방식: {}", mode_label(mode)));
+    log.header(&format!("압축 설정: {}", c.compress.label()));
     log.header(&format!("릴레이 목록: {}", relays.describe()));
     let ep = net::bind(key, mode, &relays, listen).await?;
     Ok((ep, log))
@@ -290,6 +303,7 @@ fn spawn_progress(
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut meter = SpeedMeter::new(SPEED_WINDOW);
+        let mut wire_meter = SpeedMeter::new(SPEED_WINDOW);
         let mut rate_limit_seen = net::relay_rate_limited(&ep);
         loop {
             tokio::time::sleep(Duration::from_millis(500)).await;
@@ -317,15 +331,25 @@ fn spawn_progress(
                 Phase::Finishing if sending => "받는 쪽 확인 기다리는 중...".to_string(),
                 Phase::Finishing => "해시 확인·저장 중...".to_string(),
                 _ if total < 1_000_000 => String::new(),
-                _ => match meter.sample(Instant::now(), done) {
-                    Some(r) => {
-                        let eta = progress::eta(total.saturating_sub(done), r)
-                            .map(|d| format!(" · 남은 약 {}", human_duration(d)))
-                            .unwrap_or_default();
-                        format!("{:>6.1} MB/s{eta}", r / 1e6)
+                _ => {
+                    let now = Instant::now();
+                    let wire = wire_meter.sample(now, progress.wire());
+                    match meter.sample(now, done) {
+                        Some(r) => {
+                            let eta = progress::eta(total.saturating_sub(done), r)
+                                .map(|d| format!(" · 남은 약 {}", human_duration(d)))
+                                .unwrap_or_default();
+                            // 압축으로 회선보다 빨라 보이면 둘 다 보여 준다 (체감 = 원본 기준, 회선 = 실제로 오간 바이트).
+                            match wire {
+                                Some(w) if w > 0.0 && r > w * 1.05 => {
+                                    format!("체감 {:>6.1} MB/s · 회선 {:.1} MB/s{eta}", r / 1e6, w / 1e6)
+                                }
+                                _ => format!("{:>6.1} MB/s{eta}", r / 1e6),
+                            }
+                        }
+                        None => "속도 재는 중...".to_string(),
                     }
-                    None => "속도 재는 중...".to_string(),
-                },
+                }
             };
             let path = path.map(|k| k.label()).unwrap_or("확인 중");
             log.progress(&format!(
@@ -372,6 +396,10 @@ fn summarize(log: &Log, report: &Report, tracker: &PathTracker, sending: bool) -
     } else {
         log.say(&format!("전송량 {} · {:.2}초 (작은 파일이라 속도는 생략)", human_bytes(report.bytes), secs));
     }
+    if let Some(cs) = &report.compress {
+        let eff = report.speed_meaningful().then(|| report.mb_per_s() * 8.0);
+        log.say(&cs.describe(eff, sending));
+    }
     let hist = tracker.history.lock().expect("lock");
     if let Some(last) = hist.last() {
         let mut used: Vec<&str> = hist.iter().map(|h| h.kind.label()).collect();
@@ -407,6 +435,8 @@ async fn finish(ep: &Endpoint, log: &Log, with_report: bool) {
 async fn cmd_send(paths: Vec<PathBuf>, c: Common) -> Result<i32> {
     let files = Arc::new(transfer::prepare_files(&paths)?);
     let (ep, log) = setup("send", &c, true).await?;
+    // 받는 PC를 기다리는 동안 코덱 속도를 미리 잰다 (압축 자동일 때만).
+    transfer::prewarm_probe(files.clone());
     let active = ActiveConn::default();
     let body = send_body(&ep, &log, &c, files, &active);
     Ok(run_session(&ep, &log, &active, body).await)

@@ -277,7 +277,7 @@
           </div>
           <div class="bar" role="progressbar" aria-label="전체 진행률" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="xfer-bar"><div class="bar-fill" id="xfer-fill"></div></div>
           <div class="stats3">
-            <div><span class="muted small">속도 (최근 3초 평균)</span><strong id="xfer-speed">-</strong><span class="muted small" id="xfer-mbps"></span></div>
+            <div><span class="muted small">속도 (최근 3초 평균)</span><strong id="xfer-speed">-</strong><span class="muted small" id="xfer-mbps"></span><span class="muted small" id="xfer-wire" hidden></span></div>
             <div><span class="muted small">남은 시간</span><strong id="xfer-eta">-</strong></div>
             <div><span class="muted small">지난 시간</span><strong id="xfer-elapsed">-</strong></div>
           </div>
@@ -329,7 +329,7 @@
         <div class="stats4" id="done-stats">
           <div><span class="muted small" id="done-bytes-label">받은 양</span><strong id="done-bytes">-</strong></div>
           <div><span class="muted small">걸린 시간</span><strong id="done-time">-</strong></div>
-          <div><span class="muted small">평균 속도</span><strong id="done-speed">-</strong><span class="muted small" id="done-mbps"></span></div>
+          <div><span class="muted small">평균 속도</span><strong id="done-speed">-</strong><span class="muted small" id="done-mbps"></span><span class="muted small" id="done-wire" hidden></span></div>
           <div><span class="muted small">경로</span><strong id="done-path">-</strong><span class="muted small" id="done-path-sub"></span></div>
         </div>
         <ul class="file-list" id="done-files"></ul>
@@ -461,7 +461,24 @@
         </section>
 
         <section class="settings-panel" data-panel="xfer" hidden>
-          <div class="warn-box small">실험 기능이에요. 부스·평소에는 기본값(CUBIC · 창 기본 · 상한 없음)을 그대로 두세요. 바꾸면 <b>다음 연결부터</b> 적용되고, 전송 기록에 어떤 방식이었는지 남아요.</div>
+          <div class="warn-box small">실험 기능이에요. 부스·평소에는 기본값(압축 자동 · CUBIC · 창 기본 · 상한 없음)을 그대로 두세요. 바꾸면 <b>다음 연결부터</b> 적용되고, 전송 기록에 어떤 방식이었는지 남아요.</div>
+          <div class="set-row">
+            <div class="set-label"><strong>압축</strong><span class="muted small">문서·코드처럼 잘 줄어드는 파일을 줄여서 보내요. 자동이면 회선 속도와 이 PC의 CPU를 재서 lz4·zstd 중 가장 빠른 쪽을 골라요. 사진·영상·ZIP처럼 안 줄어드는 파일은 원본 그대로 보내요. 끄면 <b>보내지도 받지도 않아요</b>. 상대가 v0.4.0 이하이거나 압축을 껐으면 원본으로 보내요</span></div>
+            <div class="set-value"><label class="switch"><input type="checkbox" id="pf-compress"><span></span></label></div>
+          </div>
+          <div class="set-row" id="pf-codec-row">
+            <div class="set-label"><strong>압축 방식</strong><span class="muted small">비교 시험용으로 한 가지를 고정할 수 있어요. 평소에는 자동</span></div>
+            <div class="set-value">
+              <select id="pf-codec" aria-label="압축 방식">
+                <option value="auto">자동 (기본)</option>
+                <option value="lz4">lz4 고정 (가장 가벼움)</option>
+                <option value="zstd1">zstd 1 고정</option>
+                <option value="zstd3">zstd 3 고정</option>
+                <option value="zstd9">zstd 9 고정</option>
+                <option value="zstd19">zstd 19 고정 (가장 세게, 느림)</option>
+              </select>
+            </div>
+          </div>
           <div class="set-row">
             <div class="set-label"><strong>혼잡 제어</strong><span class="muted small">"얼마나 빨리 보낼지" 정하는 규칙. 이 PC가 <b>보낼 때</b> 쓰여요. BBR3는 손실·지연이 있는 먼 경로에서 유리할 수 있어요</span></div>
             <div class="set-value">

@@ -562,3 +562,7 @@ select:disabled { opacity: 0.55; cursor: default; }
 .panel-top { flex-wrap: nowrap; }
 .panel-top .set-label { flex: 1 1 auto; }
 .panel-top > .btn { flex: none; }
+
+/* v0.5.0 압축 */
+.set-row.off { opacity: 0.5; }
+#xfer-wire[hidden], #done-wire[hidden] { display: none; }

@@ -20,7 +20,7 @@ use std::collections::{HashMap, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
@@ -29,6 +29,7 @@ use iroh::endpoint::Connection;
 use tokio::task::JoinSet;
 
 use crate::chunk::{self, chunk_count, chunk_hash, chunk_len, root_hash};
+use crate::compress::{self, Codec, Ctrl, Mode};
 use crate::net::explain_close;
 pub use crate::progress::{Phase, Progress};
 use crate::proto::{
@@ -74,6 +75,9 @@ pub struct Report {
     /// 상대가 HELLO로 알려 준 별명 (정리한 뒤, 없으면 빈 문자열).
     pub peer_name: String,
     pub declined: bool,
+    /// 압축 요약 (v0.5.0~). 보내는 쪽: 압축 설정이 켜져 있으면 항상(상대가 지원 안 하면 `negotiated = false`).
+    /// 받는 쪽: 압축된 청크를 하나라도 받았을 때만.
+    pub compress: Option<compress::Stats>,
 }
 
 impl Report {
@@ -147,7 +151,7 @@ pub fn set_local_identity(app: &str, name: &str) {
 fn hello() -> Hello {
     let (app, name) = LOCAL_IDENTITY.read().expect("identity lock").clone();
     let app = if app.is_empty() { "p2ps-cli".to_string() } else { app };
-    Hello { minor: crate::PROTOCOL_MINOR, caps: vec![], app: format!("{app} {}", crate::VERSION), name }
+    Hello { minor: crate::PROTOCOL_MINOR, caps: compress::local_caps(), app: format!("{app} {}", crate::VERSION), name }
 }
 
 /// 상대 앱 종류: `"desktop"` / `"cli"` / `"unknown"`.
@@ -227,6 +231,35 @@ pub async fn send(conn: &Connection, files: Arc<Vec<LocalFile>>, progress: Arc<P
 }
 
 async fn send_inner(conn: &Connection, files: Arc<Vec<LocalFile>>, progress: Arc<Progress>) -> Result<Report> {
+    // 압축 자동이면 코덱 속도를 잰다 (파일 세 군데 × 128 KiB, 보통 0.1~0.3초).
+    // 파일을 고른 때 `prewarm_probe`로 미리 쟀으면 그 값을 쓰고, 아니면 연결·수락을 기다리는 동안 잰다.
+    let mode = compress::mode();
+    let key = probe_key(&files);
+    let cached = if mode == Mode::Auto { cached_probe(key) } else { None };
+    let probe_task = (mode == Mode::Auto && cached.is_none() && needs_probe(&files)).then(|| {
+        let files = files.clone();
+        let pending = probe_pending(key);
+        tokio::task::spawn_blocking(move || {
+            // 파일을 고를 때 시작한 재기가 아직 도는 중이면 새로 재지 않고 그 결과를 기다린다(CPU를 두 번 쓰지 않게).
+            if pending {
+                let t = Instant::now();
+                while t.elapsed() < Duration::from_secs(3) {
+                    if let Some(p) = cached_probe(key) {
+                        return Some(p);
+                    }
+                    if !probe_pending(key) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                if let Some(p) = cached_probe(key) {
+                    return Some(p);
+                }
+            }
+            run_probe(&files, key)
+        })
+    });
+
     let (mut ctl_tx, mut ctl_rx) = conn.open_bi().await.map_err(|e| anyhow::anyhow!(explain_close(&e)))?;
     proto::write_msg(&mut ctl_tx, FrameType::Hello, &hello()).await?;
     let peer: Hello = proto::expect(&mut ctl_rx, FrameType::Hello).await?;
@@ -239,7 +272,9 @@ async fn send_inner(conn: &Connection, files: Arc<Vec<LocalFile>>, progress: Arc
     proto::write_msg(&mut ctl_tx, FrameType::Offer, &offer).await?;
     let acc: Accept = proto::expect(&mut ctl_rx, FrameType::Accept).await?;
 
-    let mut report = Report { peer_name: sanitize::sanitize_display_name(&peer.name), peer_app: peer.app, ..Default::default() };
+    let mut report = Report { peer_name: sanitize::sanitize_display_name(&peer.name), peer_app: peer.app.clone(), ..Default::default() };
+    // 상대가 HELLO caps로 알린 코덱만 쓴다 (옛 버전·압축을 끈 PC에는 원본으로).
+    let ladder = compress::ladder_for(mode, &peer.caps);
     let accepted: Vec<usize> = files
         .iter()
         .enumerate()
@@ -273,8 +308,30 @@ async fn send_inner(conn: &Connection, files: Arc<Vec<LocalFile>>, progress: Arc
 
     let start = Instant::now();
     let pacer = Arc::new(Pacer::default());
+    let ctrl = Arc::new(Mutex::new(Ctrl::new(mode, ladder.clone(), offer.data_streams, link_guess(conn))));
+    *progress.live.lock().expect("live") = ctrl.lock().expect("ctrl").live();
+    if let Some(p) = cached
+        && !ladder.is_empty()
+    {
+        ctrl.lock().expect("ctrl").set_probe(p.subset(&compress::LADDER, &ladder));
+    } else if let Some(task) = probe_task
+        && mode == Mode::Auto
+        && !ladder.is_empty()
+    {
+        let ctrl = ctrl.clone();
+        tokio::spawn(async move {
+            if let Ok(Some(p)) = task.await {
+                let sub = p.subset(&compress::LADDER, &ladder);
+                ctrl.lock().expect("ctrl").set_probe(sub);
+            }
+        });
+    }
+    // 파일마다: 압축해도 연달아 안 줄면(사진·영상·ZIP) 그 파일은 원본으로 보낸다.
+    let skip: Arc<Vec<AtomicU8>> = Arc::new((0..files.len()).map(|_| AtomicU8::new(0)).collect());
     let mut workers = JoinSet::new();
     for _ in 0..offer.data_streams {
+        let ctrl = ctrl.clone();
+        let skip = skip.clone();
         let pacer = pacer.clone();
         let conn = conn.clone();
         let queue = queue.clone();
@@ -291,20 +348,65 @@ async fn send_inner(conn: &Connection, files: Arc<Vec<LocalFile>>, progress: Arc
                 let len = chunk_len(lf.entry.size, cs, ci);
                 let offset = ci * cs as u64;
                 let path = lf.path.clone();
-                let (data, hash) = tokio::task::spawn_blocking(move || -> Result<(Vec<u8>, [u8; 32])> {
+                let tried = if skip[fi].load(Ordering::Relaxed) >= 2 { Codec::Raw } else { ctrl.lock().expect("ctrl").pick() };
+                let job = tokio::task::spawn_blocking(move || -> Result<Prepared> {
                     let mut f = File::open(&path).with_context(|| format!("파일을 열 수 없어요: {}", path.display()))?;
                     f.seek(SeekFrom::Start(offset))?;
                     let mut buf = vec![0u8; len as usize];
                     f.read_exact(&mut buf).context("파일을 읽는 중에 끝에 닿았어요(보내는 중에 파일이 바뀌었을 수 있어요)")?;
-                    let h = chunk_hash(&buf);
-                    Ok((buf, h))
+                    // 해시는 원본으로 (루트 해시·검증은 압축과 무관).
+                    let hash = chunk_hash(&buf);
+                    if tried == Codec::Raw {
+                        return Ok(Prepared { data: buf, hash, sent: Codec::Raw, compressed: 0, comp_secs: 0.0 });
+                    }
+                    let t = Instant::now();
+                    let z = tried.compress(&buf);
+                    let comp_secs = t.elapsed().as_secs_f64();
+                    let compressed = z.len();
+                    Ok(if compress::worth_it(buf.len(), compressed) {
+                        Prepared { data: z, hash, sent: tried, compressed, comp_secs }
+                    } else {
+                        Prepared { data: buf, hash, sent: Codec::Raw, compressed, comp_secs }
+                    })
                 })
                 .await??;
-                hashes[&fi].lock().expect("lock")[ci as usize] = hash;
-                let header = ChunkHeader { file_id: lf.entry.file_id, chunk_index: ci, offset, len: len as u32, blake3: hash };
-                pacer.wait(len).await;
-                proto::write_chunk(&mut stream, &header, &data).await?;
+                if tried != Codec::Raw {
+                    if job.sent == Codec::Raw {
+                        let _ = skip[fi].fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| Some(v.saturating_add(1)));
+                    } else {
+                        skip[fi].store(0, Ordering::Relaxed);
+                    }
+                }
+                hashes[&fi].lock().expect("lock")[ci as usize] = job.hash;
+                let header = ChunkHeader {
+                    file_id: lf.entry.file_id,
+                    chunk_index: ci,
+                    offset,
+                    len: len as u32,
+                    blake3: job.hash,
+                    codec: job.sent.id(),
+                };
+                let mut job = job;
+                if job.sent != Codec::Raw && ci == 1 && test_corrupt_compressed() {
+                    // 시험 전용: 압축 청크 하나를 일부러 깨뜨려 받는 쪽이 "실패"로 처리하는지 본다.
+                    let mid = job.data.len() / 2;
+                    job.data[mid] ^= 0xFF;
+                }
+                let wire = job.data.len();
+                // 속도 상한은 실제로 회선에 나가는 바이트 기준.
+                pacer.wait(wire as u64).await;
+                let t = Instant::now();
+                proto::write_chunk(&mut stream, &header, &job.data).await?;
+                let wait = t.elapsed().as_secs_f64();
+                {
+                    let mut c = ctrl.lock().expect("ctrl");
+                    c.observe(tried, job.sent, len as usize, job.compressed, wire, job.comp_secs, wait);
+                    if c.enabled() {
+                        *progress.live.lock().expect("live") = c.live();
+                    }
+                }
                 progress.done.fetch_add(len, Ordering::Relaxed);
+                progress.wire.fetch_add(wire as u64, Ordering::Relaxed);
             }
             stream.finish().context("데이터 스트림을 닫지 못했어요")?;
             anyhow::Ok(())
@@ -349,9 +451,117 @@ async fn send_inner(conn: &Connection, files: Arc<Vec<LocalFile>>, progress: Arc
         }
     }
     report.data_elapsed = start.elapsed();
+    if mode != Mode::Off {
+        report.compress = Some(ctrl.lock().expect("ctrl").stats());
+    }
     progress.set_phase(Phase::Done);
     let _ = ctl_tx.finish();
     Ok(report)
+}
+
+/// 시험 전용 스위치 `P2PS_TEST_CORRUPT_COMPRESSED=1`: 파일마다 두 번째 청크가 압축됐으면 한 바이트를 뒤집어 보낸다.
+fn test_corrupt_compressed() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("P2PS_TEST_CORRUPT_COMPRESSED").is_ok_and(|v| v == "1"))
+}
+
+/// 보내기 작업자가 읽고 해시하고(필요하면) 압축한 청크.
+struct Prepared {
+    data: Vec<u8>,
+    hash: [u8; 32],
+    sent: Codec,
+    compressed: usize,
+    comp_secs: f64,
+}
+
+/// 최근에 잰 코덱 속도 (파일 목록 → 결과). 같은 파일을 여러 기기에 보낼 때도 다시 재지 않는다.
+static PROBE_CACHE: Mutex<Option<(u64, compress::Probe)>> = Mutex::new(None);
+
+/// 파일 목록(경로·크기·수정 시각)으로 만든 열쇠.
+fn probe_key(files: &[LocalFile]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for f in files {
+        f.path.hash(&mut h);
+        f.entry.size.hash(&mut h);
+        f.entry.mtime_ns.hash(&mut h);
+    }
+    h.finish()
+}
+
+/// 파일을 고를 때 시작한(아직 끝나지 않은) 재기의 열쇠.
+static PROBE_PENDING: Mutex<Option<u64>> = Mutex::new(None);
+
+fn probe_pending(key: u64) -> bool {
+    *PROBE_PENDING.lock().expect("probe pending") == Some(key)
+}
+
+fn cached_probe(key: u64) -> Option<compress::Probe> {
+    PROBE_CACHE.lock().expect("probe cache").as_ref().filter(|(k, _)| *k == key).map(|(_, p)| p.clone())
+}
+
+fn needs_probe(files: &[LocalFile]) -> bool {
+    files.iter().map(|f| f.entry.size).sum::<u64>() >= compress::PROBE_MIN_TOTAL
+}
+
+fn run_probe(files: &[LocalFile], key: u64) -> Option<compress::Probe> {
+    let sizes: Vec<u64> = files.iter().map(|f| f.entry.size).collect();
+    let paths: Vec<PathBuf> = files.iter().map(|f| f.path.clone()).collect();
+    let samples = read_probe_spots(&paths, &sizes)?;
+    let p = compress::probe(&samples, &compress::LADDER);
+    *PROBE_CACHE.lock().expect("probe cache") = Some((key, p.clone()));
+    Some(p)
+}
+
+/// 보낼 파일을 고른 직후에 부른다: 상대가 연결·수락하기를 기다리는 동안 코덱 속도를 미리 잰다 (문서 C1).
+/// 압축이 자동이 아니거나 작은 전송이면 아무것도 하지 않는다. 결과는 `send`가 꺼내 쓴다.
+pub fn prewarm_probe(files: Arc<Vec<LocalFile>>) {
+    if compress::mode() != Mode::Auto || !needs_probe(&files) {
+        return;
+    }
+    let key = probe_key(&files);
+    if cached_probe(key).is_some() || probe_pending(key) {
+        return;
+    }
+    *PROBE_PENDING.lock().expect("probe pending") = Some(key);
+    std::thread::spawn(move || {
+        let _ = run_probe(&files, key);
+        let mut p = PROBE_PENDING.lock().expect("probe pending");
+        if *p == Some(key) {
+            *p = None;
+        }
+    });
+}
+
+/// 코덱 속도 재기용 조각 (파일 처음·1/3·2/3, 각 128 KiB). 못 읽으면 `None` (재지 않고 zstd 3으로 시작).
+fn read_probe_spots(paths: &[PathBuf], sizes: &[u64]) -> Option<Vec<Vec<u8>>> {
+    let mut out = Vec::new();
+    for (fi, start, len) in compress::probe_spots(sizes) {
+        let mut f = File::open(&paths[fi]).ok()?;
+        f.seek(SeekFrom::Start(start)).ok()?;
+        let mut buf = vec![0u8; len];
+        f.read_exact(&mut buf).ok()?;
+        out.push(buf);
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// 회선을 재기 전의 가정: RTT가 아주 짧으면(같은 LAN) 1 Gbps, 아니면 100 Mbps (바이트/초).
+fn link_guess(conn: &Connection) -> f64 {
+    match crate::net::quic_sample(conn) {
+        Some(q) if q.rtt_ms > 0.0 && q.rtt_ms < 3.0 => 1e9 / 8.0,
+        _ => 100e6 / 8.0,
+    }
+}
+
+/// 받은 청크 형식 이름 (받는 쪽은 레벨을 모른다).
+fn codec_name(id: u8) -> String {
+    match id {
+        compress::ID_RAW => "원본".into(),
+        compress::ID_LZ4 => "lz4".into(),
+        compress::ID_ZSTD => "zstd".into(),
+        n => format!("알 수 없음({n})"),
+    }
 }
 
 /// 받기가 끝나기 전에 오류·취소(퓨처가 버려짐)로 빠져나가면 임시 파일을 지운다.
@@ -474,11 +684,13 @@ where
 
     let state = Arc::new(state);
     let start = Instant::now();
+    let rstats = Arc::new(Mutex::new(compress::Stats { mode: "상대가 압축함".into(), negotiated: true, ..Default::default() }));
     let mut tasks = JoinSet::new();
     for _ in 0..offer.data_streams {
         let mut stream = conn.accept_uni().await.map_err(|e| anyhow::anyhow!(explain_close(&e)))?;
         let state = state.clone();
         let progress = progress.clone();
+        let rstats = rstats.clone();
         tasks.spawn(async move {
             while let Some(frame) = proto::read_frame(&mut stream).await? {
                 ensure!(frame.ty == FrameType::Chunk, "데이터 스트림에 CHUNK가 아닌 {:?}가 왔어요", frame.ty);
@@ -489,10 +701,30 @@ where
                 ensure!(h.chunk_index < n, "청크 번호가 범위를 벗어났어요");
                 ensure!(h.offset == h.chunk_index * e.chunk_size as u64, "청크 위치가 이상해요");
                 let want = chunk_len(e.size, e.chunk_size, h.chunk_index);
-                ensure!(h.len as u64 == want && data.len() as u64 == want, "청크 길이가 이상해요");
+                ensure!(h.len as u64 == want, "청크 길이가 이상해요");
+                if h.codec == compress::ID_RAW {
+                    ensure!(data.len() as u64 == want, "청크 길이가 이상해요");
+                } else {
+                    // 압축본은 원본보다 작을 때만 보낸다 (95% 규칙). 같거나 크면 규칙 위반.
+                    ensure!((data.len() as u64) < want, "압축된 청크가 원본보다 커요");
+                }
+                let wire = data.len() as u64;
+                let codec = h.codec;
                 let data = data.to_vec();
                 let rf2 = rf.clone();
                 tokio::task::spawn_blocking(move || -> Result<()> {
+                    // 원본 길이까지만 푼다 (압축 폭탄 방지). 못 풀면 해시가 틀린 청크와 같이 실패로 처리.
+                    let data = if codec == compress::ID_RAW {
+                        data
+                    } else {
+                        match compress::decompress(codec, &data, want as usize) {
+                            Some(d) => d,
+                            None => {
+                                rf2.bad.lock().expect("lock").push(h.chunk_index);
+                                return Ok(());
+                            }
+                        }
+                    };
                     let got = chunk_hash(&data);
                     if got != h.blake3 {
                         rf2.bad.lock().expect("lock").push(h.chunk_index);
@@ -506,6 +738,8 @@ where
                 })
                 .await??;
                 progress.done.fetch_add(want, Ordering::Relaxed);
+                progress.wire.fetch_add(wire, Ordering::Relaxed);
+                rstats.lock().expect("stats").add(codec_name(codec), want, wire);
             }
             anyhow::Ok(())
         });
@@ -514,6 +748,12 @@ where
         r.context("받기 작업이 중단됐어요")??;
     }
     report.data_elapsed = start.elapsed();
+    {
+        let st = rstats.lock().expect("stats").clone();
+        if st.chunks.keys().any(|k| k != "원본") {
+            report.compress = Some(st);
+        }
+    }
     progress.set_phase(Phase::Finishing);
 
     // DONE → 루트 해시 검사 → VERIFIED

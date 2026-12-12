@@ -8,7 +8,7 @@ PC끼리 파일을 **서버에 맡기지 않고 바로** 주고받는 도구예�
 
 > ⚠️ **지금은 부스 시연용 테스트 빌드예요.** 코드 서명이 없고, 이후 버전과 호환되지 않아요.
 
-## 데스크톱 앱 (Windows, v0.2.0~, 지금 v0.4.0)
+## 데스크톱 앱 (Windows, v0.2.0~, 지금 v0.5.0)
 
 GitHub Actions의 `desktop-build` 실행 결과(Artifacts)에서 받을 수 있어요(7일 보관).
 
@@ -29,6 +29,14 @@ v0.4.0에서 더한 것:
 - 설정 화면을 왼쪽 세로 메뉴로.
 - 전송 방식(실험): 혼잡 제어 CUBIC/BBR3/NewReno, QUIC 창 크기, 보내는 속도 상한, QUIC 통계 기록, 속도 시험(`p2ps/bench/0`, 디스크 없이 네트워크만)과 결과 비교 표.
 
+v0.5.0에서 더한 것:
+- **청크 압축 (lz4·zstd, 기본 켜짐).** 파일을 고르는 동안 이 PC에서 코덱 속도를 재 두고, 보내면서 회선 속도를 재서
+  가장 빨리 끝나는 코덱을 8청크마다 다시 골라요(계산형 자동 선택). 안 줄어드는 청크는 원본으로 보내요.
+- HELLO `caps`로 협상해서 v0.4.0 이하와도 그대로 주고받아요(원본으로). 압축을 끄면 보내지도 받지도 않아요.
+- 받는 쪽은 청크 헤더의 원본 길이까지만 풀어요(압축 폭탄 방지). 해시·루트 해시는 원본 기준 그대로.
+- 전송 화면·완료 화면·기록에 **체감 속도(원본 기준)와 회선 속도**를 같이 보여요.
+- 설계·실측 근거는 프로젝트 문서 `claude/P2PS-compression-v1.md`(저장소 밖).
+
 자세한 내용은 [`dist-assets/APP-USAGE-ko.txt`](dist-assets/APP-USAGE-ko.txt).
 
 ## CLI 사용법 (Windows)
@@ -48,6 +56,7 @@ GitHub Actions의 `windows-build` 실행 결과(Artifacts)에서 `p2ps.exe`를 �
 2. 전송 중에 현재 경로(**LAN 직통 연결 / 기기 간 직통 / 중계 서버 경유**)와 속도(최근 3초 평균), 남은 시간이 표시돼요.
    Ctrl+C로 그만두면 상대에게도 바로 알리고, 받다 만 임시 파일은 지워요.
 3. 청크마다 BLAKE3 해시를 확인하고, 끝나면 파일 전체(루트 해시)를 비교해요.
+4. 압축(v0.5.0~): 기본 `--compress auto`. `off` · `lz4` · `zstd:N`(시험용)도 있어요.
 
 자세한 내용은 [`dist-assets/USAGE-ko.txt`](dist-assets/USAGE-ko.txt).
 
@@ -55,7 +64,7 @@ GitHub Actions의 `windows-build` 실행 결과(Artifacts)에서 `p2ps.exe`를 �
 
 | 경로 | 내용 |
 |---|---|
-| `crates/p2ps-core` | iroh 연결, 전송 프로토콜(`p2ps/xfer/0`, CBOR), 청크·BLAKE3, 확인 코드, 파일명 안전 규칙, 기기 키, 진행률·속도 계산(CLI·UI 공용) |
+| `crates/p2ps-core` | iroh 연결, 전송 프로토콜(`p2ps/xfer/0`, CBOR), 청크·BLAKE3, 청크 압축(lz4·zstd, 계산형 자동 선택), 확인 코드, 파일명 안전 규칙, 기기 키, 진행률·속도 계산(CLI·UI 공용) |
 | `crates/p2ps-cli` | 터미널 도구 `p2ps.exe` |
 | `apps/p2ps-desktop` | 데스크톱 앱 (Tauri 2). `src-tauri/`는 Rust, `ui/`는 화면(HTML·CSS·JS, 빌드 도구 없음) |
 | `docs/` | GitHub Pages (`sagalam.github.io/p2ps`). 앱이 읽는 `relays.json` |

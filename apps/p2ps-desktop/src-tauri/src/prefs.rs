@@ -1,4 +1,4 @@
-//! 사용자 설정 (v0.4.0): 신뢰 기본 기간, 트레이, 알림, 전송 방식, 메인 화면 배치.
+//! 사용자 설정 (v0.4.0~): 신뢰 기본 기간, 트레이, 알림, 전송 방식(v0.5.0~ 압축 포함), 메인 화면 배치.
 //! `ui-state.json`의 `prefs`에 들어간다. 빠진 칸은 기본값으로 채운다(옛 파일과 호환).
 
 use std::sync::Arc;
@@ -6,6 +6,7 @@ use std::sync::Arc;
 use iroh::EndpointAddr;
 use iroh::endpoint::{ConnectError, ConnectOptions, Connection, Endpoint, QuicTransportConfig, ServerConfig, VarInt};
 use noq_proto::congestion::{Bbr3Config, ControllerFactory, CubicConfig, NewRenoConfig};
+use p2ps_core::compress::{Codec, Mode as CompressMode};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager};
 
@@ -107,7 +108,33 @@ impl Win {
     }
 }
 
-/// 전송 방식 (실험): 혼잡 제어, QUIC 창, 보내는 속도 상한, QUIC 통계 기록.
+/// 압축 방식 (v0.5.0). `Auto` = 계산형 자동 선택, 나머지는 시험용 고정.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum CodecPref {
+    #[default]
+    Auto,
+    Lz4,
+    Zstd1,
+    Zstd3,
+    Zstd9,
+    Zstd19,
+}
+
+impl CodecPref {
+    pub fn mode(self) -> CompressMode {
+        match self {
+            CodecPref::Auto => CompressMode::Auto,
+            CodecPref::Lz4 => CompressMode::Fixed(Codec::Lz4),
+            CodecPref::Zstd1 => CompressMode::Fixed(Codec::Zstd(1)),
+            CodecPref::Zstd3 => CompressMode::Fixed(Codec::Zstd(3)),
+            CodecPref::Zstd9 => CompressMode::Fixed(Codec::Zstd(9)),
+            CodecPref::Zstd19 => CompressMode::Fixed(Codec::Zstd(19)),
+        }
+    }
+}
+
+/// 전송 방식 (실험): 압축(v0.5.0), 혼잡 제어, QUIC 창, 보내는 속도 상한, QUIC 통계 기록.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Xfer {
@@ -117,19 +144,27 @@ pub struct Xfer {
     pub limit_mbps: u32,
     /// 전송 중 RTT·혼잡 창·잃은 패킷을 로그와 기록에 남김.
     pub quic_log: bool,
+    /// 압축 켜기·끄기 (기본 켜짐). 끄면 보내지도 받지도 않는다 (HELLO caps를 비움).
+    pub compress: bool,
+    /// 압축 방식. 기본 자동, 나머지는 시험용 고정.
+    pub codec: CodecPref,
 }
 
 impl Default for Xfer {
     fn default() -> Self {
-        Self { cc: Cc::Cubic, window: Win::Default, limit_mbps: 0, quic_log: true }
+        Self { cc: Cc::Cubic, window: Win::Default, limit_mbps: 0, quic_log: true, compress: true, codec: CodecPref::Auto }
     }
 }
 
 impl Xfer {
-    /// 기록·로그에 남길 한 줄. 예: "BBR3 · 창 크게 · 상한 50 Mbps"
+    /// 기록·로그에 남길 한 줄. 예: "BBR3 · 창 크게 · 상한 50 Mbps · 압축 자동"
     pub fn label(&self) -> String {
         let limit = if self.limit_mbps == 0 { "상한 없음".to_string() } else { format!("상한 {} Mbps", self.limit_mbps) };
-        format!("{} · {} · {limit}", self.cc.label(), self.window.label())
+        format!("{} · {} · {limit} · {}", self.cc.label(), self.window.label(), self.compress_mode().label())
+    }
+
+    pub fn compress_mode(&self) -> CompressMode {
+        if self.compress { self.codec.mode() } else { CompressMode::Off }
     }
 
     pub fn limit_bytes_per_sec(&self) -> u64 {
@@ -180,9 +215,10 @@ pub fn server_config(app: &AppHandle, ep: &Endpoint) -> Arc<ServerConfig> {
     Arc::new(ep.create_server_config_builder(alpns()).set_transport_config(xfer(app).transport()).build())
 }
 
-/// 전송 방식이 바뀌었을 때 코어에 알린다 (속도 상한).
+/// 전송 방식이 바뀌었을 때 코어에 알린다 (속도 상한, 압축). 압축은 다음 전송부터 적용된다.
 pub fn apply_xfer(x: &Xfer) {
     p2ps_core::transfer::set_rate_limit(x.limit_bytes_per_sec());
+    p2ps_core::compress::set_mode(x.compress_mode());
 }
 
 /// 화면에서 받은 값을 정리한다 (잘못된 값은 기본값으로).
@@ -213,15 +249,23 @@ mod tests {
         let p: Prefs = serde_json::from_str(r#"{"xfer":{"cc":"bbr3"},"notify":{"done":false}}"#).unwrap();
         assert_eq!(p.xfer.cc, Cc::Bbr3);
         assert!(p.xfer.quic_log);
+        // v0.4.0 설정 파일(압축 칸 없음) → 압축 켜짐·자동
+        assert!(p.xfer.compress);
+        assert_eq!(p.xfer.codec, CodecPref::Auto);
         assert!(!p.notify.done && p.notify.trust);
+        let q: Prefs = serde_json::from_str(r#"{"xfer":{"compress":false,"codec":"zstd9"}}"#).unwrap();
+        assert_eq!(q.xfer.compress_mode(), CompressMode::Off);
+        assert_eq!(Xfer { compress: true, ..q.xfer }.compress_mode(), CompressMode::Fixed(Codec::Zstd(9)));
     }
 
     #[test]
     fn labels_and_limits() {
-        let x = Xfer { cc: Cc::Bbr3, window: Win::Large, limit_mbps: 50, quic_log: true };
-        assert_eq!(x.label(), "BBR3 · 창 크게 · 상한 50 Mbps");
+        let x = Xfer { cc: Cc::Bbr3, window: Win::Large, limit_mbps: 50, ..Default::default() };
+        assert_eq!(x.label(), "BBR3 · 창 크게 · 상한 50 Mbps · 압축 자동");
         assert_eq!(x.limit_bytes_per_sec(), 6_250_000);
-        assert_eq!(Xfer::default().label(), "CUBIC · 창 기본 · 상한 없음");
+        assert_eq!(Xfer::default().label(), "CUBIC · 창 기본 · 상한 없음 · 압축 자동");
+        assert_eq!(Xfer { compress: false, ..Default::default() }.label(), "CUBIC · 창 기본 · 상한 없음 · 압축 끔");
+        assert_eq!(Xfer { codec: CodecPref::Lz4, ..Default::default() }.label(), "CUBIC · 창 기본 · 상한 없음 · 압축 lz4 고정");
         let _ = x.transport();
         let p = sanitize(Prefs { trust_days: 3, ..Default::default() });
         assert_eq!(p.trust_days, 7);

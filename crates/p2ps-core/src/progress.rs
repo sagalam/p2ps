@@ -43,6 +43,11 @@ impl Phase {
 pub struct Progress {
     pub done: AtomicU64,
     pub total: AtomicU64,
+    /// 실제로 보낸·받은 데이터 바이트 (v0.5.0~). 압축하면 `done`(원본 기준)보다 작다.
+    /// 화면은 이 값으로 "회선 속도", `done`으로 "체감 속도"를 보여 준다.
+    pub wire: AtomicU64,
+    /// 압축 실시간 상태 (보내는 쪽: 지금 고른 코덱·회선 추정).
+    pub live: std::sync::Mutex<crate::compress::Live>,
     phase: AtomicU8,
 }
 
@@ -58,6 +63,15 @@ impl Progress {
     /// (보낸·받은 바이트, 전체 바이트, 단계)
     pub fn snapshot(&self) -> (u64, u64, Phase) {
         (self.done.load(Ordering::Relaxed), self.total.load(Ordering::Relaxed), self.phase())
+    }
+
+    /// 회선 바이트 (압축 후). 압축하지 않으면 `done`과 같다.
+    pub fn wire(&self) -> u64 {
+        self.wire.load(Ordering::Relaxed)
+    }
+
+    pub fn live(&self) -> crate::compress::Live {
+        self.live.lock().map(|l| l.clone()).unwrap_or_default()
     }
 }
 

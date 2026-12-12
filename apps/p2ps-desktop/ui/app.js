@@ -350,7 +350,8 @@ function openRecord(r) {
   kvRow(g, '시작', r.started || null);
   kvRow(g, '끝', r.finished || r.at);
   if (r.secs != null) kvRow(g, '걸린 시간', r.secs < 10 ? `${r.secs.toFixed(1)}초` : hd(r.secs));
-  if (r.mbps != null) kvRow(g, '평균 속도', `${(r.mbps / 8).toFixed(1)} MB/s · ${Math.round(r.mbps)} Mbps${send ? ' (받는 쪽 확인까지)' : ''}`);
+  const squeezed = r.compress && r.compress.negotiated && r.compress.wireBytes && r.compress.origBytes / r.compress.wireBytes > 1.05;
+  if (r.mbps != null) kvRow(g, '평균 속도', `${(r.mbps / 8).toFixed(1)} MB/s · ${squeezed ? '체감 ' : ''}${Math.round(r.mbps)} Mbps${send ? ' (받는 쪽 확인까지)' : ''}`);
   else if (r.ok && !r.legacy) kvRow(g, '평균 속도', '작은 파일이라 생략');
   kvRow(g, r.ok ? '양' : '주고받은 양', r.ok ? hb(r.bytes) : `${hb(r.doneBytes || 0)} / ${hb(r.bytes)}`);
   if (r.paths && r.paths.length) {
@@ -367,6 +368,7 @@ function openRecord(r) {
   }
   if (r.folder) kvRow(g, '저장 폴더', el('span', { class: 'small break', text: r.folder }));
   if (r.method) kvRow(g, '전송 방식', r.method);
+  if (r.compress) kvRow(g, '압축', compressText(r.compress, r.mbps));
   if (r.quic) {
     const q = r.quic;
     kvRow(g, 'QUIC', `RTT 평균 ${q.rttMs.toFixed(1)}ms (최소 ${q.rttMinMs.toFixed(1)} · 최대 ${q.rttMaxMs.toFixed(1)}) · 혼잡 창 최대 ${hb(q.cwndMax)} · 잃은 패킷 ${q.lostPackets.toLocaleString()} / ${q.sentPackets.toLocaleString()} (${q.lossPct.toFixed(2)}%)`);
@@ -917,12 +919,17 @@ on('progress', (p) => {
   $('xfer-bar').setAttribute('aria-valuenow', String(Math.round(pct)));
   if (p.speed != null) {
     $('xfer-speed').textContent = `${(p.speed / 1e6).toFixed(1)} MB/s`;
-    $('xfer-mbps').textContent = `${Math.round((p.speed * 8) / 1e6)} Mbps`;
+    // 압축으로 회선보다 빨라 보이면 체감·회선을 둘 다 (체감 = 원본 기준, 회선 = 실제로 오간 데이터)
+    const squeezed = p.wireSpeed != null && p.wireSpeed > 0 && p.speed > p.wireSpeed * 1.05;
+    $('xfer-mbps').textContent = squeezed ? `체감 ${Math.round((p.speed * 8) / 1e6)} Mbps` : `${Math.round((p.speed * 8) / 1e6)} Mbps`;
+    $('xfer-wire').hidden = !squeezed;
+    if (squeezed) $('xfer-wire').textContent = `회선 ${Math.round((p.wireSpeed * 8) / 1e6)} Mbps · 압축 ${(p.speed / p.wireSpeed).toFixed(1)}배`;
     S.speeds.push(p.speed);
     drawSpark();
   } else if (p.phase === 'transferring') {
     $('xfer-speed').textContent = p.total < 1e6 ? '-' : '재는 중…';
     $('xfer-mbps').textContent = '';
+    $('xfer-wire').hidden = true;
   }
   $('xfer-eta').textContent = p.phase === 'transferring' && p.eta != null ? `약 ${hd(p.eta)}` : p.phase === 'finishing' ? '곧 끝나요' : '-';
   $('xfer-elapsed').textContent = p.elapsed != null ? hd(p.elapsed) : '-';
@@ -996,13 +1003,16 @@ on('done', (p) => {
   $('done-bytes-label').textContent = send ? '보낸 양' : '받은 양';
   $('done-bytes').textContent = hb(p.bytes);
   $('done-time').textContent = p.secs < 10 ? `${p.secs.toFixed(1)}초` : hd(p.secs);
+  const ratio = p.compressRatio != null && p.compressRatio > 1.05 ? p.compressRatio : null;
   if (p.mbPerS != null) {
     $('done-speed').textContent = `${p.mbPerS.toFixed(1)} MB/s`;
-    $('done-mbps').textContent = `${Math.round(p.mbPerS * 8)} Mbps${send ? ' · 받는 쪽 확인까지' : ''}`;
+    $('done-mbps').textContent = `${ratio ? '체감 ' : ''}${Math.round(p.mbPerS * 8)} Mbps${send ? ' · 받는 쪽 확인까지' : ''}`;
   } else {
     $('done-speed').textContent = '-';
     $('done-mbps').textContent = '작은 파일이라 생략';
   }
+  $('done-wire').hidden = !ratio;
+  if (ratio) $('done-wire').textContent = p.mbPerS != null ? `회선 ${Math.round((p.mbPerS * 8) / ratio)} Mbps · 압축 ${ratio.toFixed(1)}배` : `압축 ${ratio.toFixed(1)}배`;
   $('done-path').replaceChildren(pathsNode(p.paths, p.directFrom));
   const ul = $('done-files');
   ul.replaceChildren();
@@ -1525,8 +1535,28 @@ on('trust:revoked', (handle) => toast(`${handle}이(가) 신뢰하는 기기에�
 const CC_LABEL = { cubic: 'CUBIC', bbr3: 'BBR3', 'new-reno': 'NewReno' };
 const WIN_LABEL = { default: '창 기본', large: '창 크게', huge: '창 아주 크게' };
 
+const CODEC_LABEL = { auto: '자동', lz4: 'lz4 고정', zstd1: 'zstd 1 고정', zstd3: 'zstd 3 고정', zstd9: 'zstd 9 고정', zstd19: 'zstd 19 고정' };
+
+function compressLabel(x) {
+  return x.compress === false ? '압축 끔' : `압축 ${CODEC_LABEL[x.codec] || '자동'}`;
+}
+
 function xferLabel(x) {
-  return `${CC_LABEL[x.cc] || x.cc} · ${WIN_LABEL[x.window] || x.window} · ${x.limitMbps ? `상한 ${x.limitMbps} Mbps` : '상한 없음'}`;
+  return `${CC_LABEL[x.cc] || x.cc} · ${WIN_LABEL[x.window] || x.window} · ${x.limitMbps ? `상한 ${x.limitMbps} Mbps` : '상한 없음'} · ${compressLabel(x)}`;
+}
+
+/// 기록의 압축 요약 한 줄 (보낸 쪽 mode가 "압축 …", 받은 쪽은 "상대가 압축함").
+function compressText(c, mbps) {
+  if (!c) return '';
+  if (!c.negotiated) return `${c.mode} — 상대가 압축을 지원하지 않거나 꺼서 원본으로 보냈어요`;
+  const ratio = c.wireBytes ? c.origBytes / c.wireBytes : 1;
+  const chunks = Object.entries(c.chunks || {}).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).map(([k, n]) => `${k} ${n}`).join(' · ');
+  let t = `${c.mode.replace(/^압축 /, '')} · ${ratio.toFixed(2)}배 (원본 ${hb(c.origBytes)} → 회선 ${hb(c.wireBytes)})`;
+  if (mbps) t += ` · 회선 ${Math.round(mbps / ratio)} Mbps · 체감 ${Math.round(mbps)} Mbps`;
+  if (chunks) t += ` · 청크: ${chunks}`;
+  if (c.linkMbps != null) t += ` · 마지막 회선 추정 ${Math.round(c.linkMbps)} Mbps`;
+  if (c.probeMs != null) t += ` · 코덱 속도 재기 ${Math.round(c.probeMs)} ms`;
+  return t;
 }
 
 async function savePrefs(patch) {
@@ -1558,6 +1588,10 @@ function renderPrefs() {
   if (![...lim.options].some((o) => o.value === String(p.xfer.limitMbps))) lim.append(el('option', { value: String(p.xfer.limitMbps), text: `${p.xfer.limitMbps} Mbps` }));
   lim.value = String(p.xfer.limitMbps);
   $('pf-quic-log').checked = p.xfer.quicLog;
+  $('pf-compress').checked = p.xfer.compress !== false;
+  $('pf-codec').value = p.xfer.codec || 'auto';
+  $('pf-codec').disabled = p.xfer.compress === false;
+  $('pf-codec-row').classList.toggle('off', p.xfer.compress === false);
   $('w-pc-xfer').textContent = xferLabel(p.xfer);
   const tr = S.trusted.filter((t) => t.expires > nowSec()).length;
   $('w-pc-trusted').textContent = tr ? `${tr}대` : '없음';
@@ -1579,8 +1613,13 @@ function wirePrefs() {
   $('pf-window').addEventListener('change', () => xfer({ window: $('pf-window').value }));
   $('pf-limit').addEventListener('change', () => xfer({ limitMbps: Number($('pf-limit').value) }));
   $('pf-quic-log').addEventListener('change', () => xfer({ quicLog: $('pf-quic-log').checked }));
+  $('pf-compress').addEventListener('change', async () => {
+    await xfer({ compress: $('pf-compress').checked });
+    toast(S.prefs.xfer.compress ? '압축을 켰어요. 다음 전송부터 적용돼요.' : '압축을 껐어요. 이 PC는 압축해서 보내지도 받지도 않아요.');
+  });
+  $('pf-codec').addEventListener('change', () => xfer({ codec: $('pf-codec').value }));
   $('pf-xfer-reset').addEventListener('click', async () => {
-    await xfer({ cc: 'cubic', window: 'default', limitMbps: 0, quicLog: true });
+    await xfer({ cc: 'cubic', window: 'default', limitMbps: 0, quicLog: true, compress: true, codec: 'auto' });
     toast('전송 방식을 기본값으로 돌렸어요.');
   });
 }

@@ -112,6 +112,9 @@ pub struct Record {
     /// 전송 중 잰 QUIC 상태 요약 (v0.4.0~, 설정에서 켰을 때).
     #[serde(default)]
     pub quic: Option<QuicSummary>,
+    /// 압축 요약 (v0.5.0~). 보낸 쪽: 압축이 켜져 있었으면 항상, 받은 쪽: 압축된 청크를 받았을 때만.
+    #[serde(default)]
+    pub compress: Option<p2ps_core::compress::Stats>,
 }
 
 /// QUIC 상태 요약: RTT·혼잡 창·잃은 패킷.
@@ -208,6 +211,7 @@ impl LegacyItem {
             legacy: true,
             method: None,
             quic: None,
+            compress: None,
         }
     }
 }
