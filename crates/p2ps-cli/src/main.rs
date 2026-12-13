@@ -10,7 +10,8 @@
 //! 상대가 옛 버전이거나 압축을 껐으면 자동으로 원본을 보낸다.
 //!
 //! 받은 파일 마무리(v0.5.3~, 받을 때만): 기본 `--finish end`(받는 동안 임시 파일을 닫지 않고, 끝에서 열어 둔 핸들로
-//! 이름을 바꾼 뒤 닫음 — Windows 백신 검사는 "완료" 뒤에) · `early`(v0.5.2: 다 받은 파일을 바로 닫음).
+//! 모든 파일 이름을 먼저 바꾼 다음 한꺼번에 닫음(v0.5.4 두 단계) — Windows 백신 검사는 "완료" 뒤에)
+//! · `early`(v0.5.2: 다 받은 파일을 바로 닫음). 파일이 2,000개보다 많으면 end여도 그 전송은 early.
 //! 출처 표시 시점: 기본 `--motw create`(임시 파일을 만들 때) · `done`(v0.5.2: 다 받았을 때).
 //!
 //! 종료 코드: 0 성공 · 1 오류 · 2 일부 실패·거절·받지 않음 · 130 Ctrl+C
@@ -102,7 +103,8 @@ struct Common {
     /// 압축: auto(기본 — 회선·CPU를 재서 lz4·zstd 중 자동) · off(보내지도 받지도 않음) · lz4 · zstd:1~19 (시험용 고정)
     #[arg(long, default_value = "auto", value_parser = parse_compress, value_name = "auto|off|lz4|zstd:N")]
     compress: CompressMode,
-    /// 받은 파일 마무리 (받을 때만): end(기본 — 끝에서 한꺼번에, 백신 검사는 완료 뒤) · early(받는 즉시, v0.5.2)
+    /// 받은 파일 마무리 (받을 때만): end(기본 — 끝에서 한꺼번에: 이름을 다 바꾼 뒤 한꺼번에 닫음, 백신 검사는 완료 뒤,
+    /// 파일 2,000개 넘으면 그 전송은 early) · early(받는 즉시, v0.5.2)
     #[arg(long, default_value = "end", value_parser = parse_finish, value_name = "end|early")]
     finish: FinishMode,
     /// 출처 표시(Mark-of-the-Web) 시점 (받을 때만): create(기본 — 임시 파일을 만들 때) · done(다 받았을 때, v0.5.2)

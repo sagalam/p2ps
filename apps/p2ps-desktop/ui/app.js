@@ -1552,11 +1552,14 @@ function xferLabel(x) {
   return `${CC_LABEL[x.cc] || x.cc} · ${WIN_LABEL[x.window] || x.window} · ${x.limitMbps ? `상한 ${x.limitMbps} Mbps` : '상한 없음'} · ${compressLabel(x)} · 마무리 ${FINISH_LABEL[x.finish || 'end']} · 출처 표시 ${MOTW_LABEL[x.motw || 'create']}`;
 }
 
-/// 걸린 시간을 둘로 나눈 글 (v0.5.3): 받는 쪽 "데이터 받기 · 저장", 보내는 쪽 "데이터 보내기 · 받는 쪽 저장 확인".
+/// 걸린 시간을 둘로 나눈 글 (v0.5.3): 받는 쪽 "데이터 받기 · 저장", 보내는 쪽 "데이터 보내기 · 도착·받는 쪽 저장"(v0.5.4에서 이름 바꿈:
+/// 보내는 쪽 "데이터 보내기"는 마지막 청크를 QUIC에 넘긴 때까지라, 나머지에 아직 날아가는 데이터의 도착 시간이 섞인다).
 function splitText(split, send) {
   if (!split) return '';
   const f = (x) => `${x.toFixed(2)}초`;
-  return send ? `데이터 보내기 ${f(split[0])} · 받는 쪽 저장 확인 ${f(split[1])}` : `데이터 받기 ${f(split[0])} · 저장 ${f(split[1])}`;
+  const parts = send ? [`데이터 보내기 ${f(split[0])}`, `도착·받는 쪽 저장 ${f(split[1])}`] : [`데이터 받기 ${f(split[0])}`, `저장 ${f(split[1])}`];
+  // 줄은 " · "에서만 바뀌게 (v0.5.4: 좁은 칸에서 "도착·받는 쪽 저장"이 중간에 끊기지 않게)
+  return parts.map((p) => p.replace(/ /g, '\u00a0')).join(' · ');
 }
 
 /// 기록의 압축 요약 한 줄 (보낸 쪽 mode가 "압축 …", 받은 쪽은 "상대가 압축함").
