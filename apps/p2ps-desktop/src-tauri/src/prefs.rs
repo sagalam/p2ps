@@ -7,6 +7,7 @@ use iroh::EndpointAddr;
 use iroh::endpoint::{ConnectError, ConnectOptions, Connection, Endpoint, QuicTransportConfig, ServerConfig, VarInt};
 use noq_proto::congestion::{Bbr3Config, ControllerFactory, CubicConfig, NewRenoConfig};
 use p2ps_core::compress::{Codec, Mode as CompressMode};
+use p2ps_core::transfer::{FinishMode, MotwWhen};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager};
 
@@ -134,7 +135,47 @@ impl CodecPref {
     }
 }
 
-/// 전송 방식 (실험): 압축(v0.5.0), 혼잡 제어, QUIC 창, 보내는 속도 상한, QUIC 통계 기록.
+/// 받은 파일 마무리 (v0.5.3, 받는 PC에서 쓰임).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum FinishPref {
+    /// 끝에서 한꺼번에 (기본): 받는 동안 닫지 않고, 끝에서 열어 둔 핸들로 이름을 바꾼 뒤 닫는다. 백신 검사는 "완료" 뒤.
+    #[default]
+    End,
+    /// 받는 즉시 (v0.5.2): 다 받은 파일을 바로 닫는다. 백신 검사가 받는 동안 돈다.
+    Early,
+}
+
+impl FinishPref {
+    pub fn mode(self) -> FinishMode {
+        match self {
+            FinishPref::End => FinishMode::End,
+            FinishPref::Early => FinishMode::Early,
+        }
+    }
+}
+
+/// 출처 표시 시점 (v0.5.3, 받는 PC에서 쓰임).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum MotwPref {
+    /// 임시 파일을 만들 때 (기본)
+    #[default]
+    Create,
+    /// 파일을 다 받았을 때 (v0.5.2)
+    Done,
+}
+
+impl MotwPref {
+    pub fn when(self) -> MotwWhen {
+        match self {
+            MotwPref::Create => MotwWhen::Create,
+            MotwPref::Done => MotwWhen::Done,
+        }
+    }
+}
+
+/// 전송 방식 (실험): 압축(v0.5.0), 혼잡 제어, QUIC 창, 보내는 속도 상한, QUIC 통계 기록, 받은 파일 마무리(v0.5.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Xfer {
@@ -148,19 +189,39 @@ pub struct Xfer {
     pub compress: bool,
     /// 압축 방식. 기본 자동, 나머지는 시험용 고정.
     pub codec: CodecPref,
+    /// 받은 파일 마무리 (v0.5.3). 기본 끝에서 한꺼번에.
+    pub finish: FinishPref,
+    /// 출처 표시 시점 (v0.5.3). 기본 만들 때.
+    pub motw: MotwPref,
 }
 
 impl Default for Xfer {
     fn default() -> Self {
-        Self { cc: Cc::Cubic, window: Win::Default, limit_mbps: 0, quic_log: true, compress: true, codec: CodecPref::Auto }
+        Self {
+            cc: Cc::Cubic,
+            window: Win::Default,
+            limit_mbps: 0,
+            quic_log: true,
+            compress: true,
+            codec: CodecPref::Auto,
+            finish: FinishPref::End,
+            motw: MotwPref::Create,
+        }
     }
 }
 
 impl Xfer {
-    /// 기록·로그에 남길 한 줄. 예: "BBR3 · 창 크게 · 상한 50 Mbps · 압축 자동"
+    /// 기록·로그에 남길 한 줄. 예: "BBR3 · 창 크게 · 상한 50 Mbps · 압축 자동 · 마무리 끝에서 한꺼번에 · 출처 표시 만들 때"
     pub fn label(&self) -> String {
         let limit = if self.limit_mbps == 0 { "상한 없음".to_string() } else { format!("상한 {} Mbps", self.limit_mbps) };
-        format!("{} · {} · {limit} · {}", self.cc.label(), self.window.label(), self.compress_mode().label())
+        format!(
+            "{} · {} · {limit} · {} · 마무리 {} · 출처 표시 {}",
+            self.cc.label(),
+            self.window.label(),
+            self.compress_mode().label(),
+            self.finish.mode().label(),
+            self.motw.when().label()
+        )
     }
 
     pub fn compress_mode(&self) -> CompressMode {
@@ -215,10 +276,12 @@ pub fn server_config(app: &AppHandle, ep: &Endpoint) -> Arc<ServerConfig> {
     Arc::new(ep.create_server_config_builder(alpns()).set_transport_config(xfer(app).transport()).build())
 }
 
-/// 전송 방식이 바뀌었을 때 코어에 알린다 (속도 상한, 압축). 압축은 다음 전송부터 적용된다.
+/// 전송 방식이 바뀌었을 때 코어에 알린다 (속도 상한, 압축, 받은 파일 마무리). 압축·마무리는 다음 전송부터 적용된다.
 pub fn apply_xfer(x: &Xfer) {
     p2ps_core::transfer::set_rate_limit(x.limit_bytes_per_sec());
     p2ps_core::compress::set_mode(x.compress_mode());
+    p2ps_core::transfer::set_finish_mode(x.finish.mode());
+    p2ps_core::transfer::set_motw_when(x.motw.when());
 }
 
 /// 화면에서 받은 값을 정리한다 (잘못된 값은 기본값으로).
@@ -256,16 +319,25 @@ mod tests {
         let q: Prefs = serde_json::from_str(r#"{"xfer":{"compress":false,"codec":"zstd9"}}"#).unwrap();
         assert_eq!(q.xfer.compress_mode(), CompressMode::Off);
         assert_eq!(Xfer { compress: true, ..q.xfer }.compress_mode(), CompressMode::Fixed(Codec::Zstd(9)));
+        // v0.5.2 설정 파일(마무리 칸 없음) → 끝에서 한꺼번에 · 만들 때
+        assert_eq!((q.xfer.finish, q.xfer.motw), (FinishPref::End, MotwPref::Create));
+        let r: Prefs = serde_json::from_str(r#"{"xfer":{"finish":"early","motw":"done"}}"#).unwrap();
+        assert_eq!((r.xfer.finish.mode(), r.xfer.motw.when()), (FinishMode::Early, MotwWhen::Done));
     }
 
     #[test]
     fn labels_and_limits() {
         let x = Xfer { cc: Cc::Bbr3, window: Win::Large, limit_mbps: 50, ..Default::default() };
-        assert_eq!(x.label(), "BBR3 · 창 크게 · 상한 50 Mbps · 압축 자동");
+        let tail = " · 마무리 끝에서 한꺼번에 · 출처 표시 만들 때";
+        assert_eq!(x.label(), format!("BBR3 · 창 크게 · 상한 50 Mbps · 압축 자동{tail}"));
         assert_eq!(x.limit_bytes_per_sec(), 6_250_000);
-        assert_eq!(Xfer::default().label(), "CUBIC · 창 기본 · 상한 없음 · 압축 자동");
-        assert_eq!(Xfer { compress: false, ..Default::default() }.label(), "CUBIC · 창 기본 · 상한 없음 · 압축 끔");
-        assert_eq!(Xfer { codec: CodecPref::Lz4, ..Default::default() }.label(), "CUBIC · 창 기본 · 상한 없음 · 압축 lz4 고정");
+        assert_eq!(Xfer::default().label(), format!("CUBIC · 창 기본 · 상한 없음 · 압축 자동{tail}"));
+        assert_eq!(Xfer { compress: false, ..Default::default() }.label(), format!("CUBIC · 창 기본 · 상한 없음 · 압축 끔{tail}"));
+        assert_eq!(Xfer { codec: CodecPref::Lz4, ..Default::default() }.label(), format!("CUBIC · 창 기본 · 상한 없음 · 압축 lz4 고정{tail}"));
+        assert_eq!(
+            Xfer { finish: FinishPref::Early, motw: MotwPref::Done, ..Default::default() }.label(),
+            "CUBIC · 창 기본 · 상한 없음 · 압축 자동 · 마무리 받는 즉시 · 출처 표시 다 받았을 때"
+        );
         let _ = x.transport();
         let p = sanitize(Prefs { trust_days: 3, ..Default::default() });
         assert_eq!(p.trust_days, 7);

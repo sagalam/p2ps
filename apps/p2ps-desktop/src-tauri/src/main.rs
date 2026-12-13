@@ -268,7 +268,16 @@ fn cancel(app: AppHandle, id: u64) -> bool {
 
 #[tauri::command]
 fn open_path(path: String, select: bool) -> Result<(), String> {
-    sys::open_in_explorer(std::path::Path::new(&path), select).map_err(|e| format!("탐색기를 열지 못했어요: {e}"))
+    let p = std::path::Path::new(&path);
+    // v0.5.3: 받은 파일이 없으면(백신이 격리했거나 사용자가 옮김) 탐색기 대신 이유를 알린다.
+    if !p.exists() {
+        return Err(if select {
+            "그 파일이 지금은 없어요. 지워졌거나 옮겨졌을 수 있어요. 받은 파일이라면 백신이 격리했는지 Windows 보안 → 보호 기록에서 확인해 보세요.".into()
+        } else {
+            "그 폴더가 지금은 없어요.".into()
+        });
+    }
+    sys::open_in_explorer(p, select).map_err(|e| format!("탐색기를 열지 못했어요: {e}"))
 }
 
 #[tauri::command]

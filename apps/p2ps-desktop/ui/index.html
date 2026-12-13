@@ -328,12 +328,13 @@
         </div>
         <div class="stats4" id="done-stats">
           <div><span class="muted small" id="done-bytes-label">받은 양</span><strong id="done-bytes">-</strong></div>
-          <div><span class="muted small">걸린 시간</span><strong id="done-time">-</strong></div>
+          <div><span class="muted small">걸린 시간</span><strong id="done-time">-</strong><span class="muted small" id="done-split" hidden></span></div>
           <div><span class="muted small">평균 속도</span><strong id="done-speed">-</strong><span class="muted small" id="done-mbps"></span><span class="muted small" id="done-wire" hidden></span></div>
           <div><span class="muted small">경로</span><strong id="done-path">-</strong><span class="muted small" id="done-path-sub"></span></div>
         </div>
         <ul class="file-list" id="done-files"></ul>
         <p class="muted small" id="done-motw" hidden>받은 파일에는 '인터넷에서 받은 파일' 표시가 붙어요. 실행 파일을 열면 Windows가 한 번 더 확인할 수 있어요.</p>
+        <p class="muted small" id="done-scan" hidden>Windows 백신 검사는 '완료' 뒤에 이어서 돌아요(보통 몇 초 안). 받은 파일을 바로 열면 그 파일 검사가 끝날 때까지 잠깐 기다릴 수 있어요.</p>
         <div class="row-end">
           <button type="button" class="btn ghost" id="done-detail" hidden>기록 자세히</button>
           <button type="button" class="btn ghost" id="done-home">처음으로</button>
@@ -461,7 +462,7 @@
         </section>
 
         <section class="settings-panel" data-panel="xfer" hidden>
-          <div class="warn-box small">실험 기능이에요. 부스·평소에는 기본값(압축 자동 · CUBIC · 창 기본 · 상한 없음)을 그대로 두세요. 바꾸면 <b>다음 연결부터</b> 적용되고, 전송 기록에 어떤 방식이었는지 남아요.</div>
+          <div class="warn-box small">실험 기능이에요. 부스·평소에는 기본값(압축 자동 · CUBIC · 창 기본 · 상한 없음 · 마무리 끝에서 한꺼번에 · 출처 표시 만들 때)을 그대로 두세요. 바꾸면 <b>다음 연결부터</b> 적용되고, 전송 기록에 어떤 방식이었는지 남아요.</div>
           <div class="set-row">
             <div class="set-label"><strong>압축</strong><span class="muted small">문서·코드처럼 잘 줄어드는 파일을 줄여서 보내요. 자동이면 회선 속도와 이 PC의 CPU를 재서 lz4·zstd 중 가장 빠른 쪽을 골라요. 사진·영상·ZIP처럼 안 줄어드는 파일은 원본 그대로 보내요. 끄면 <b>보내지도 받지도 않아요</b>. 상대가 v0.4.0 이하이거나 압축을 껐으면 원본으로 보내요</span></div>
             <div class="set-value"><label class="switch"><input type="checkbox" id="pf-compress"><span></span></label></div>
@@ -510,6 +511,24 @@
                 <option value="20">20 Mbps</option>
                 <option value="10">10 Mbps</option>
                 <option value="5">5 Mbps</option>
+              </select>
+            </div>
+          </div>
+          <div class="set-row">
+            <div class="set-label"><strong>받은 파일 마무리</strong><span class="muted small">이 PC가 <b>받을 때</b> 쓰여요. Windows 백신은 받은 파일을 <b>닫을 때</b> 내용을 검사해요. <b>끝에서 한꺼번에</b>는 받는 동안 파일을 닫지 않고 끝에서 이름을 바꾼 뒤 닫아서, 검사가 "완료" 뒤에 이어서 돌아요(받은 파일을 바로 열면 잠깐 기다릴 수 있어요). <b>받는 즉시</b>는 v0.5.2 방식(다 받은 파일을 바로 닫아 검사가 받는 동안 돎)</span></div>
+            <div class="set-value">
+              <select id="pf-finish" aria-label="받은 파일 마무리">
+                <option value="end">끝에서 한꺼번에 (기본)</option>
+                <option value="early">받는 즉시 (v0.5.2)</option>
+              </select>
+            </div>
+          </div>
+          <div class="set-row">
+            <div class="set-label"><strong>출처 표시 시점</strong><span class="muted small">받은 파일에 붙이는 '인터넷에서 받은 파일' 표시(Mark-of-the-Web)를 언제 붙일지. <b>만들 때</b>는 임시 파일을 만들자마자 붙여서 처음부터 표시돼 있어요. 어느 쪽이든 표시는 꼭 붙어요</span></div>
+            <div class="set-value">
+              <select id="pf-motw" aria-label="출처 표시 시점">
+                <option value="create">임시 파일을 만들 때 (기본)</option>
+                <option value="done">다 받았을 때 (v0.5.2)</option>
               </select>
             </div>
           </div>

@@ -84,7 +84,7 @@ pub struct Record {
     pub finished: String,
     /// 목록에 보이는 짧은 시각 (`12월 11일 10:48`).
     pub at: String,
-    /// 데이터 시간(초). 보낸 쪽은 받는 쪽 확인까지.
+    /// 걸린 시간(초). 보낸 쪽은 받는 쪽 확인까지, 받은 쪽은 v0.5.3부터 저장까지(v0.5.2까지는 데이터만).
     #[serde(default)]
     pub secs: Option<f64>,
     /// 평균 속도(Mbps). 작은 파일이면 없음.
@@ -115,6 +115,9 @@ pub struct Record {
     /// 압축 요약 (v0.5.0~). 보낸 쪽: 압축이 켜져 있었으면 항상, 받은 쪽: 압축된 청크를 받았을 때만.
     #[serde(default)]
     pub compress: Option<p2ps_core::compress::Stats>,
+    /// 걸린 시간을 둘로 나눈 것 (v0.5.3, 초): 받은 쪽 [데이터 받기, 저장], 보낸 쪽 [데이터 보내기, 받는 쪽 저장 확인].
+    #[serde(default)]
+    pub split: Option<[f64; 2]>,
 }
 
 /// QUIC 상태 요약: RTT·혼잡 창·잃은 패킷.
@@ -212,6 +215,7 @@ impl LegacyItem {
             method: None,
             quic: None,
             compress: None,
+            split: None,
         }
     }
 }

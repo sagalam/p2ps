@@ -83,18 +83,105 @@ pub struct Report {
     pub finish_elapsed: Option<Duration>,
     /// RP: 임시 파일 준비·마무리의 단계별 시간 (v0.5.2).
     pub steps: Option<RecvSteps>,
+    /// SP: ACCEPT를 받은 때부터 마지막 청크를 QUIC에 넘길 때까지 (v0.5.3). 나머지는 받는 쪽 저장을 기다린 시간.
+    pub send_phase: Option<Duration>,
+    /// SP: 보내는 쪽 단계별 시간 (v0.5.3).
+    pub send_steps: Option<SendSteps>,
 }
 
-/// 받는 쪽 단계별 시간 (v0.5.2). "합계"는 여러 파일을 겹쳐서 처리한 시간을 더한 값이라 벽시계 시간보다 클 수 있다.
+/// 받은 파일 마무리 방식 (v0.5.3). 앱 "전송 방식" 탭·CLI `--finish`에서 고른다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FinishMode {
+    /// 끝에서 한꺼번에 (v0.5.3 기본): 받는 동안 임시 파일을 닫지 않고(Windows 백신 내용 검사는 닫을 때 걸린다),
+    /// DONE·루트 해시 확인 뒤 **열어 둔 핸들로 이름을 바꾼 다음** 닫는다. 내용 검사는 "완료" 뒤 백그라운드에서 돈다.
+    #[default]
+    End,
+    /// 받는 즉시 (v0.5.2): 파일을 다 받으면 바로 닫고(내용 검사가 받는 동안 돎), 끝에서 이름만 바꾼다.
+    Early,
+}
+
+impl FinishMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            FinishMode::End => "끝에서 한꺼번에",
+            FinishMode::Early => "받는 즉시",
+        }
+    }
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "end" => Some(FinishMode::End),
+            "early" => Some(FinishMode::Early),
+            _ => None,
+        }
+    }
+}
+
+/// 출처 표시(Mark-of-the-Web)를 언제 붙일지 (v0.5.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MotwWhen {
+    /// 임시 파일을 만들 때 (v0.5.3 기본): 파일이 처음부터 표시를 달고 있다. 데이터와 겹쳐 작업자 2개가 붙인다.
+    #[default]
+    Create,
+    /// 파일을 다 받았을 때 (v0.5.2).
+    Done,
+}
+
+impl MotwWhen {
+    pub fn label(self) -> &'static str {
+        match self {
+            MotwWhen::Create => "만들 때",
+            MotwWhen::Done => "다 받았을 때",
+        }
+    }
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "create" => Some(MotwWhen::Create),
+            "done" => Some(MotwWhen::Done),
+            _ => None,
+        }
+    }
+}
+
+static FINISH_MODE: AtomicU8 = AtomicU8::new(0);
+static MOTW_WHEN: AtomicU8 = AtomicU8::new(0);
+
+/// 받은 파일 마무리 방식을 정한다 (다음 받기부터).
+pub fn set_finish_mode(m: FinishMode) {
+    FINISH_MODE.store(if m == FinishMode::Early { 1 } else { 0 }, Ordering::Relaxed);
+}
+
+pub fn finish_mode() -> FinishMode {
+    if FINISH_MODE.load(Ordering::Relaxed) == 1 { FinishMode::Early } else { FinishMode::End }
+}
+
+/// 출처 표시 시점을 정한다 (다음 받기부터).
+pub fn set_motw_when(m: MotwWhen) {
+    MOTW_WHEN.store(if m == MotwWhen::Done { 1 } else { 0 }, Ordering::Relaxed);
+}
+
+pub fn motw_when() -> MotwWhen {
+    if MOTW_WHEN.load(Ordering::Relaxed) == 1 { MotwWhen::Done } else { MotwWhen::Create }
+}
+
+/// 받는 쪽 단계별 시간 (v0.5.2~). "합계"는 여러 파일을 겹쳐서 처리한 시간을 더한 값이라 벽시계 시간보다 클 수 있다.
 #[derive(Debug, Clone, Default)]
 pub struct RecvSteps {
     pub files: usize,
+    /// 이번 받기의 마무리 방식·출처 표시 시점 (v0.5.3).
+    pub finish: FinishMode,
+    pub motw_when: MotwWhen,
     /// 임시 파일 준비 전체 (ACCEPT 뒤 백그라운드, 데이터 받기와 겹침).
     pub prep_wall: Duration,
     /// 임시 파일 만들기 합계 / 크기 정하기(`set_len`) 합계.
     pub prep_create: Duration,
     pub prep_size: Duration,
+    /// 이름 바꾸기용 핸들 열기 합계 (v0.5.3, Windows "받는 즉시" 방식만).
+    pub prep_renamer: Duration,
+    /// 만들 때 출처 표시를 붙인 파일 수와 합계 (v0.5.3).
+    pub create_motw_files: usize,
+    pub create_motw: Duration,
     /// 받는 중에 미리 마무리한 파일 수와 단계별 합계: 저장 확정(fsync)·출처 표시(MOTW)·닫기.
+    /// "끝에서 한꺼번에"는 닫지 않으므로 닫기가 0이다.
     pub early_files: usize,
     pub early_sync: Duration,
     pub early_motw: Duration,
@@ -103,46 +190,117 @@ pub struct RecvSteps {
     pub fin_wait: Duration,
     /// 이름 바꾸기 합계.
     pub fin_rename: Duration,
+    /// 끝에서 닫은 파일 수와 합계 (v0.5.3 "끝에서 한꺼번에"는 모든 파일, 이름을 바꾼 뒤 닫는다).
+    pub fin_close_files: usize,
+    pub fin_close: Duration,
     /// 미리 못 해서 끝에서 한 파일 수와 단계별 합계.
     pub late_files: usize,
     pub late_sync: Duration,
-    pub late_close: Duration,
     pub late_motw: Duration,
 }
 
 impl RecvSteps {
-    /// `단계별 시간: 임시 파일 준비 289개 0.24초(…) · 받는 중 미리 마무리 289개: … · 끝에서 기다림 0.30초 · 이름 바꾸기 0.05초(합계)`
+    /// `단계별 시간(끝에서 한꺼번에 · 출처 표시 만들 때): 임시 파일 준비 289개 0.24초(…) · 출처 표시 289개 … · 받는 중 저장 확정 289개 … · 끝에서 기다림 … · 이름 바꾸기 …(합계) · 닫기 …`
     pub fn text(&self) -> String {
         let s = |d: Duration| format!("{:.2}", d.as_secs_f64());
+        let per_ms = |d: Duration, n: usize| if n == 0 { 0.0 } else { d.as_secs_f64() * 1000.0 / n as f64 };
+        let renamer = if self.prep_renamer.is_zero() { String::new() } else { format!(" · 이름 바꾸기용 핸들 {}", s(self.prep_renamer)) };
         let mut parts = vec![format!(
-            "임시 파일 준비 {}개 {}초(만들기 {} · 크기 정하기 {}, 받으면서)",
+            "임시 파일 준비 {}개 {}초(만들기 {} · 크기 정하기 {}{renamer}, 받으면서)",
             self.files,
             s(self.prep_wall),
             s(self.prep_create),
             s(self.prep_size)
         )];
+        if self.create_motw_files > 0 {
+            parts.push(format!("출처 표시 {}개 {}초(합계, 만들 때)", self.create_motw_files, s(self.create_motw)));
+        }
         if self.early_files > 0 {
-            parts.push(format!(
-                "받는 중 미리 마무리 {}개: 저장 확정 {} · 출처 표시 {} · 닫기 {}초(합계, 닫기 파일당 {:.1} ms)",
-                self.early_files,
-                s(self.early_sync),
-                s(self.early_motw),
-                s(self.early_close),
-                self.early_close.as_secs_f64() * 1000.0 / self.early_files as f64
-            ));
+            match self.finish {
+                FinishMode::Early => parts.push(format!(
+                    "받는 중 미리 마무리 {}개: 저장 확정 {} · 출처 표시 {} · 닫기 {}초(합계, 닫기 파일당 {:.1} ms)",
+                    self.early_files,
+                    s(self.early_sync),
+                    s(self.early_motw),
+                    s(self.early_close),
+                    per_ms(self.early_close, self.early_files)
+                )),
+                FinishMode::End => {
+                    let motw = if self.early_motw.is_zero() { String::new() } else { format!(" · 출처 표시 {}", s(self.early_motw)) };
+                    parts.push(format!("받는 중 저장 확정 {}개 {}초{motw}(합계)", self.early_files, s(self.early_sync)));
+                }
+            }
         }
         parts.push(format!("끝에서 기다림 {}초", s(self.fin_wait)));
-        parts.push(format!("이름 바꾸기 {}초(합계)", s(self.fin_rename)));
         if self.late_files > 0 || !self.late_motw.is_zero() {
             parts.push(format!(
-                "끝에서 마무리 {}개: 저장 확정 {} · 닫기 {} · 출처 표시 {}초(합계)",
+                "끝에서 마무리 {}개: 저장 확정 {} · 출처 표시 {}초(합계)",
                 self.late_files,
                 s(self.late_sync),
-                s(self.late_close),
                 s(self.late_motw)
             ));
         }
-        format!("단계별 시간: {}", parts.join(" · "))
+        parts.push(format!("이름 바꾸기 {}초(합계)", s(self.fin_rename)));
+        if self.fin_close_files > 0 {
+            parts.push(format!(
+                "닫기 {}개 {}초(합계, 이름 바꾼 뒤, 파일당 {:.1} ms)",
+                self.fin_close_files,
+                s(self.fin_close),
+                per_ms(self.fin_close, self.fin_close_files)
+            ));
+        }
+        format!("단계별 시간({} · 출처 표시 {}): {}", self.finish.label(), self.motw_when.label(), parts.join(" · "))
+    }
+}
+
+/// 보내는 쪽 단계별 시간 (v0.5.3). 작업자(데이터 스트림)들이 겹쳐서 쓴 시간의 합계.
+#[derive(Debug, Clone, Default)]
+pub struct SendSteps {
+    pub workers: u32,
+    pub chunks: u64,
+    /// 파일 열기·읽기 합계.
+    pub read: Duration,
+    pub hash: Duration,
+    pub compress: Duration,
+    /// QUIC에 넘기며 기다린 시간 합계 (속도 상한 대기 포함).
+    pub wait: Duration,
+}
+
+impl SendSteps {
+    /// `보내는 쪽 단계별 시간: 파일 읽기 0.80초 · 해시 0.05 · 압축 1.20 · 보내기 대기 3.10초(합계, 작업자 4개 · 청크 289개)`
+    pub fn text(&self) -> String {
+        let s = |d: Duration| format!("{:.2}", d.as_secs_f64());
+        format!(
+            "보내는 쪽 단계별 시간: 파일 읽기 {}초 · 해시 {} · 압축 {} · 보내기 대기 {}초(합계, 작업자 {}개 · 청크 {}개)",
+            s(self.read),
+            s(self.hash),
+            s(self.compress),
+            s(self.wait),
+            self.workers,
+            self.chunks
+        )
+    }
+}
+
+#[derive(Default)]
+struct SendClock {
+    read: AtomicU64,
+    hash: AtomicU64,
+    compress: AtomicU64,
+    wait: AtomicU64,
+    chunks: AtomicU64,
+}
+
+impl SendClock {
+    fn steps(&self, workers: u32) -> SendSteps {
+        SendSteps {
+            workers,
+            chunks: self.chunks.load(Ordering::Relaxed),
+            read: StepClock::get(&self.read),
+            hash: StepClock::get(&self.hash),
+            compress: StepClock::get(&self.compress),
+            wait: StepClock::get(&self.wait),
+        }
     }
 }
 
@@ -153,22 +311,52 @@ impl Report {
         Some(format!("마무리(저장 확정·이름 바꾸기): 파일 {}개 · {:.2}초", self.files.len(), t.as_secs_f64()))
     }
 
-    /// 받는 쪽 단계별 시간 한 줄 (v0.5.2).
+    /// 단계별 시간 한 줄: 받는 쪽(v0.5.2) 또는 보내는 쪽(v0.5.3).
     pub fn steps_text(&self) -> Option<String> {
-        self.steps.as_ref().map(RecvSteps::text)
+        self.steps.as_ref().map(RecvSteps::text).or_else(|| self.send_steps.as_ref().map(SendSteps::text))
     }
 
     pub fn all_ok(&self) -> bool {
         !self.declined && self.files.iter().all(|f| f.ok)
     }
-    /// MB/s (10^6 바이트 기준).
+
+    /// 화면·기록·로그에 보여 줄 걸린 시간 (v0.5.3): 두 PC 모두 **파일이 저장되고 확인될 때까지**.
+    /// - SP: ACCEPT를 받은 때부터 받는 쪽 VERIFIED를 모두 받을 때까지 (= `data_elapsed`).
+    /// - RP: ACCEPT를 보낸 때부터 마무리(저장 확정·이름 바꾸기·VERIFIED)까지 (= 데이터 + 마무리).
+    ///   v0.5.2까지 받는 쪽 화면은 데이터만 쟀다(완료 화면은 마무리 뒤에 떴는데 숫자에는 빠짐).
+    ///
+    /// Windows 백신의 내용 검사는 "끝에서 한꺼번에"면 이 시간 뒤에 돈다(파일은 이미 저장돼 있고, 열면 그 파일 검사만 기다린다).
+    pub fn elapsed(&self) -> Duration {
+        self.data_elapsed + self.finish_elapsed.unwrap_or_default()
+    }
+
+    /// 걸린 시간을 둘로 나눈 것 (v0.5.3): 받는 쪽 (데이터 받기, 저장), 보내는 쪽 (데이터 보내기, 받는 쪽 저장 확인).
+    pub fn breakdown(&self) -> Option<(Duration, Duration)> {
+        if let Some(f) = self.finish_elapsed {
+            return Some((self.data_elapsed, f));
+        }
+        let s = self.send_phase?;
+        Some((s.min(self.data_elapsed), self.data_elapsed.saturating_sub(s)))
+    }
+
+    /// `데이터 받기 1.10초 · 저장 0.12초` / `데이터 보내기 1.05초 · 받는 쪽 저장 확인 0.20초`
+    pub fn breakdown_text(&self) -> Option<String> {
+        let (a, b) = self.breakdown()?;
+        Some(if self.finish_elapsed.is_some() {
+            format!("데이터 받기 {:.2}초 · 저장 {:.2}초", a.as_secs_f64(), b.as_secs_f64())
+        } else {
+            format!("데이터 보내기 {:.2}초 · 받는 쪽 저장 확인 {:.2}초", a.as_secs_f64(), b.as_secs_f64())
+        })
+    }
+
+    /// MB/s (10^6 바이트 기준), 걸린 시간(`elapsed`) 기준.
     pub fn mb_per_s(&self) -> f64 {
-        let s = self.data_elapsed.as_secs_f64();
+        let s = self.elapsed().as_secs_f64();
         if s <= 0.0 { 0.0 } else { self.bytes as f64 / s / 1e6 }
     }
     /// 속도 숫자를 보여 줄 만한 크기·시간인지.
     pub fn speed_meaningful(&self) -> bool {
-        crate::progress::speed_is_meaningful(self.bytes, self.data_elapsed)
+        crate::progress::speed_is_meaningful(self.bytes, self.elapsed())
     }
 }
 
@@ -435,6 +623,7 @@ async fn send_inner(conn: &Connection, files: Arc<Vec<LocalFile>>, progress: Arc
     }
     // 파일마다: 압축해도 연달아 안 줄면(사진·영상·ZIP) 그 파일은 원본으로 보낸다.
     let skip: Arc<Vec<AtomicU8>> = Arc::new((0..files.len()).map(|_| AtomicU8::new(0)).collect());
+    let sclock = Arc::new(SendClock::default());
     let mut workers = JoinSet::new();
     for _ in 0..offer.data_streams {
         let ctrl = ctrl.clone();
@@ -445,6 +634,7 @@ async fn send_inner(conn: &Connection, files: Arc<Vec<LocalFile>>, progress: Arc
         let files = files.clone();
         let hashes = hashes.clone();
         let progress = progress.clone();
+        let sclock = sclock.clone();
         workers.spawn(async move {
             let mut stream = conn.open_uni().await.map_err(|e| anyhow::anyhow!(explain_close(&e)))?;
             loop {
@@ -457,26 +647,34 @@ async fn send_inner(conn: &Connection, files: Arc<Vec<LocalFile>>, progress: Arc
                 let path = lf.path.clone();
                 let tried = if skip[fi].load(Ordering::Relaxed) >= 2 { Codec::Raw } else { ctrl.lock().expect("ctrl").pick() };
                 let job = tokio::task::spawn_blocking(move || -> Result<Prepared> {
+                    let t = Instant::now();
                     let mut f = File::open(&path).with_context(|| format!("파일을 열 수 없어요: {}", path.display()))?;
                     f.seek(SeekFrom::Start(offset))?;
                     let mut buf = vec![0u8; len as usize];
                     f.read_exact(&mut buf).context("파일을 읽는 중에 끝에 닿았어요(보내는 중에 파일이 바뀌었을 수 있어요)")?;
+                    let read_secs = t.elapsed().as_secs_f64();
                     // 해시는 원본으로 (루트 해시·검증은 압축과 무관).
+                    let t = Instant::now();
                     let hash = chunk_hash(&buf);
+                    let hash_secs = t.elapsed().as_secs_f64();
                     if tried == Codec::Raw {
-                        return Ok(Prepared { data: buf, hash, sent: Codec::Raw, compressed: 0, comp_secs: 0.0 });
+                        return Ok(Prepared { data: buf, hash, sent: Codec::Raw, compressed: 0, comp_secs: 0.0, read_secs, hash_secs });
                     }
                     let t = Instant::now();
                     let z = tried.compress(&buf);
                     let comp_secs = t.elapsed().as_secs_f64();
                     let compressed = z.len();
                     Ok(if compress::worth_it(buf.len(), compressed) {
-                        Prepared { data: z, hash, sent: tried, compressed, comp_secs }
+                        Prepared { data: z, hash, sent: tried, compressed, comp_secs, read_secs, hash_secs }
                     } else {
-                        Prepared { data: buf, hash, sent: Codec::Raw, compressed, comp_secs }
+                        Prepared { data: buf, hash, sent: Codec::Raw, compressed, comp_secs, read_secs, hash_secs }
                     })
                 })
                 .await??;
+                StepClock::add(&sclock.read, Duration::from_secs_f64(job.read_secs));
+                StepClock::add(&sclock.hash, Duration::from_secs_f64(job.hash_secs));
+                StepClock::add(&sclock.compress, Duration::from_secs_f64(job.comp_secs));
+                sclock.chunks.fetch_add(1, Ordering::Relaxed);
                 if tried != Codec::Raw {
                     if job.sent == Codec::Raw {
                         let _ = skip[fi].fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| Some(v.saturating_add(1)));
@@ -501,13 +699,17 @@ async fn send_inner(conn: &Connection, files: Arc<Vec<LocalFile>>, progress: Arc
                 }
                 let wire = job.data.len();
                 // 속도 상한은 실제로 회선에 나가는 바이트 기준.
+                let tp = Instant::now();
                 pacer.wait(wire as u64).await;
                 let t = Instant::now();
                 proto::write_chunk(&mut stream, &header, &job.data).await?;
                 let wait = t.elapsed().as_secs_f64();
+                StepClock::add(&sclock.wait, tp.elapsed());
                 {
                     let mut c = ctrl.lock().expect("ctrl");
-                    c.observe(tried, job.sent, len as usize, job.compressed, wire, job.comp_secs, wait, || crate::net::net_sample(&conn));
+                    c.observe(tried, job.sent, len as usize, job.compressed, wire, job.comp_secs, job.read_secs, wait, || {
+                        crate::net::net_sample(&conn)
+                    });
                     if c.enabled() {
                         *progress.live.lock().expect("live") = c.live();
                     }
@@ -523,6 +725,8 @@ async fn send_inner(conn: &Connection, files: Arc<Vec<LocalFile>>, progress: Arc
         r.context("보내기 작업이 중단됐어요")??;
     }
     // 여기까지는 QUIC에 넘긴 것뿐이다. 받는 쪽이 다 받았는지는 VERIFIED로 안다.
+    report.send_phase = Some(start.elapsed());
+    report.send_steps = Some(sclock.steps(offer.data_streams));
     progress.set_phase(Phase::Finishing);
 
     // 원본 변경 감지 (§9.9) + DONE
@@ -587,6 +791,9 @@ struct Prepared {
     sent: Codec,
     compressed: usize,
     comp_secs: f64,
+    /// 파일 열기·읽기 / 해시에 걸린 시간 (v0.5.3, 단계별 시간·병목 판단용).
+    read_secs: f64,
+    hash_secs: f64,
 }
 
 /// 최근에 잰 코덱 속도 (파일 목록 → 결과). 같은 파일을 여러 기기에 보낼 때도 다시 재지 않는다.
@@ -776,10 +983,16 @@ struct RecvFile {
     part: PathBuf,
     hashes: Mutex<Vec<Option<[u8; 32]>>>,
     bad: Mutex<Vec<u64>>,
-    /// 받는 동안 열어 두는 임시 파일 (v0.5.1: 청크마다 다시 열지 않는다 — Windows에서 열고 닫을 때마다
-    /// 백신 검사가 끼어든다). v0.5.2: ACCEPT 뒤 백그라운드에서 만들어 넣고, 파일을 다 받으면 미리 마무리가 꺼내 닫는다.
+    /// 받는 동안 열어 두는 임시 파일 (v0.5.1: 청크마다 다시 열지 않는다). v0.5.2: ACCEPT 뒤 백그라운드에서 만들어 넣는다.
+    /// v0.5.3: Windows에서는 `DELETE` 권한도 같이 받아 연다 — "끝에서 한꺼번에"는 이 핸들로 이름을 바꾼 뒤 닫는다.
+    /// "받는 즉시"는 파일을 다 받으면 미리 마무리가 꺼내 닫는다.
     file: Mutex<Option<Arc<File>>>,
-    /// 아직 안 온 청크 수. 0이 되면 미리 마무리(저장 확정·출처 표시·닫기)를 바로 백그라운드로 시작한다.
+    /// 이름 바꾸기 전용 핸들 (v0.5.3, Windows "받는 즉시"만, `DELETE` 권한만): 쓰기 핸들을 일찍 닫아도
+    /// 끝에서 파일을 경로로 다시 열지 않고 이름을 바꾼다.
+    renamer: Mutex<Option<File>>,
+    /// 임시 파일에 출처 표시를 붙였는지 (v0.5.3: 만들 때 / 다 받았을 때 / 끝에서).
+    marked: AtomicBool,
+    /// 아직 안 온 청크 수. 0이 되면 미리 마무리(저장 확정 등)를 바로 백그라운드로 시작한다.
     left: AtomicU64,
     /// 미리 마무리 작업 (v0.5.2, v0.5.1은 저장 확정만).
     early: Mutex<Option<tokio::task::JoinHandle<Early>>>,
@@ -789,7 +1002,6 @@ struct RecvFile {
 #[derive(Debug, Clone, Copy, Default)]
 struct Early {
     synced: bool,
-    marked: bool,
     closed: bool,
 }
 
@@ -806,14 +1018,18 @@ struct StepClock {
     prep_wall: AtomicU64,
     prep_create: AtomicU64,
     prep_size: AtomicU64,
+    prep_renamer: AtomicU64,
+    create_motw: AtomicU64,
+    create_motw_files: AtomicUsize,
     early_sync: AtomicU64,
     early_motw: AtomicU64,
     early_close: AtomicU64,
     early_files: AtomicUsize,
     fin_wait: AtomicU64,
     fin_rename: AtomicU64,
+    fin_close: AtomicU64,
+    fin_close_files: AtomicUsize,
     late_sync: AtomicU64,
-    late_close: AtomicU64,
     late_motw: AtomicU64,
     late_files: AtomicUsize,
 }
@@ -828,21 +1044,27 @@ impl StepClock {
     fn get(c: &AtomicU64) -> Duration {
         Duration::from_nanos(c.load(Ordering::Relaxed))
     }
-    fn steps(&self, files: usize) -> RecvSteps {
+    fn steps(&self, files: usize, finish: FinishMode, motw_when: MotwWhen) -> RecvSteps {
         RecvSteps {
             files,
+            finish,
+            motw_when,
             prep_wall: Self::get(&self.prep_wall),
             prep_create: Self::get(&self.prep_create),
             prep_size: Self::get(&self.prep_size),
+            prep_renamer: Self::get(&self.prep_renamer),
+            create_motw_files: self.create_motw_files.load(Ordering::Relaxed),
+            create_motw: Self::get(&self.create_motw),
             early_files: self.early_files.load(Ordering::Relaxed),
             early_sync: Self::get(&self.early_sync),
             early_motw: Self::get(&self.early_motw),
             early_close: Self::get(&self.early_close),
             fin_wait: Self::get(&self.fin_wait),
             fin_rename: Self::get(&self.fin_rename),
+            fin_close_files: self.fin_close_files.load(Ordering::Relaxed),
+            fin_close: Self::get(&self.fin_close),
             late_files: self.late_files.load(Ordering::Relaxed),
             late_sync: Self::get(&self.late_sync),
-            late_close: Self::get(&self.late_close),
             late_motw: Self::get(&self.late_motw),
         }
     }
@@ -852,36 +1074,93 @@ impl StepClock {
 const FINISH_PARALLEL: usize = 8;
 /// 다 받은 파일의 미리 마무리를 받는 중에 동시에 몇 개까지 할지 (v0.5.1: 저장 확정만, v0.5.2: + 출처 표시·닫기).
 const SYNC_PARALLEL: usize = 4;
+/// 만들 때 출처 표시를 붙이는 작업자 수 (v0.5.3). 임시 파일 준비(한 줄)를 늦추지 않게 따로 돈다.
+const MOTW_PARALLEL: usize = 2;
+
+/// 임시 파일(쓰기 핸들)을 만든다. Windows는 `DELETE` 권한도 같이 받아 둔다 — 나중에 경로로 다시 열지 않고
+/// 이 핸들로 이름을 바꾸려고 (v0.5.3). 공유 모드는 Rust 기본(읽기·쓰기·삭제 모두 허용).
+fn create_part(path: &Path) -> std::io::Result<File> {
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create(true).truncate(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_GENERIC_WRITE};
+        o.access_mode(FILE_GENERIC_WRITE | DELETE);
+    }
+    o.open(path)
+}
+
+/// 이름 바꾸기 전용 핸들 (`DELETE` 권한만, Windows). 다른 OS는 필요 없다(경로로 바꾼다).
+#[cfg(windows)]
+fn open_renamer(path: &Path) -> std::io::Result<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::DELETE;
+    std::fs::OpenOptions::new().access_mode(DELETE).open(path)
+}
+
+/// 임시 파일 준비 옵션 (v0.5.3).
+struct PrepOpts {
+    /// 이름 바꾸기 전용 핸들도 연다 (Windows "받는 즉시").
+    renamer: bool,
+    /// 만든 파일을 출처 표시 작업자에게 넘긴다 ("만들 때").
+    motw: Option<std::sync::mpsc::Sender<Arc<RecvFile>>>,
+}
 
 /// 임시 파일을 OFFER 순서대로 만든다 (v0.5.2, ACCEPT 뒤 백그라운드). 하나 만들 때마다 `tx`로 알린다.
 /// 취소되면(`cancelled`) 멈추고, 방금 만든 파일은 지운다.
-fn prepare_parts(order: Vec<Arc<RecvFile>>, tx: watch::Sender<PrepState>, cancelled: Arc<AtomicBool>, clock: Arc<StepClock>) -> Result<()> {
+fn prepare_parts(
+    order: Vec<Arc<RecvFile>>,
+    tx: watch::Sender<PrepState>,
+    cancelled: Arc<AtomicBool>,
+    clock: Arc<StepClock>,
+    opts: PrepOpts,
+) -> Result<()> {
     let t0 = Instant::now();
     for (i, rf) in order.iter().enumerate() {
         if cancelled.load(Ordering::SeqCst) {
             break;
         }
-        let made = (|| -> Result<File> {
+        let made = (|| -> Result<(File, Option<File>)> {
             if let Some(parent) = rf.target.parent() {
                 std::fs::create_dir_all(parent).with_context(|| format!("폴더를 만들 수 없어요: {}", parent.display()))?;
             }
             let t = Instant::now();
-            let file = File::create(&rf.part).with_context(|| format!("임시 파일을 만들 수 없어요: {}", rf.part.display()))?;
+            let file = create_part(&rf.part).with_context(|| format!("임시 파일을 만들 수 없어요: {}", rf.part.display()))?;
             StepClock::add(&clock.prep_create, t.elapsed());
             let t = Instant::now();
             file.set_len(rf.entry.size).context("저장 공간이 부족하거나 파일 크기를 정할 수 없어요")?;
             StepClock::add(&clock.prep_size, t.elapsed());
-            Ok(file)
+            #[cfg(windows)]
+            let renamer = if opts.renamer {
+                let t = Instant::now();
+                let r = open_renamer(&rf.part).ok();
+                StepClock::add(&clock.prep_renamer, t.elapsed());
+                r
+            } else {
+                None
+            };
+            #[cfg(not(windows))]
+            let renamer = {
+                let _ = opts.renamer;
+                None
+            };
+            Ok((file, renamer))
         })();
         match made {
-            Ok(file) => {
+            Ok((file, renamer)) => {
                 if cancelled.load(Ordering::SeqCst) {
                     drop(file);
+                    drop(renamer);
                     let _ = std::fs::remove_file(&rf.part);
                     break;
                 }
                 *rf.file.lock().expect("lock") = Some(Arc::new(file));
+                *rf.renamer.lock().expect("lock") = renamer;
                 tx.send_modify(|st| st.created = i + 1);
+                if let Some(m) = &opts.motw {
+                    let _ = m.send(rf.clone());
+                }
             }
             Err(e) => {
                 let msg = format!("{e:#}");
@@ -893,6 +1172,22 @@ fn prepare_parts(order: Vec<Arc<RecvFile>>, tx: watch::Sender<PrepState>, cancel
     }
     StepClock::add(&clock.prep_wall, t0.elapsed());
     Ok(())
+}
+
+/// 만들 때 출처 표시 (v0.5.3): 쓰기 핸들이 아직 열려 있을 때만 붙인다(핸들을 쥔 채로 — 취소로 지워지는 중이면
+/// Windows가 스트림 열기를 거절하므로 빈 파일이 다시 생기지 않는다). 이미 닫혔으면 끝에서 붙인다.
+fn mark_part(rf: &RecvFile, cancelled: &AtomicBool, clock: &StepClock) {
+    if cancelled.load(Ordering::SeqCst) || rf.marked.load(Ordering::SeqCst) {
+        return;
+    }
+    let Some(hold) = rf.file.lock().expect("lock").clone() else { return };
+    let t = Instant::now();
+    if sanitize::mark_of_the_web(&rf.part) {
+        rf.marked.store(true, Ordering::SeqCst);
+        clock.create_motw_files.fetch_add(1, Ordering::Relaxed);
+    }
+    StepClock::add(&clock.create_motw, t.elapsed());
+    drop(hold);
 }
 
 /// `idx`번째 임시 파일이 만들어질 때까지 기다린다 (보통 이미 있음).
@@ -916,44 +1211,115 @@ async fn wait_part(rx: &mut watch::Receiver<PrepState>, idx: usize) -> Result<()
     }
 }
 
-/// 파일을 다 받았을 때 백그라운드에서: 저장 확정(fsync) → 출처 표시(MOTW, 임시 파일에) → 닫기 (v0.5.2).
-/// Windows 백신은 파일을 닫을 때 검사하는데 한 줄로 서서 처리한다(실측: 파일당 약 5 ms, 동시 8개여도 같음).
-/// 끝에서 한꺼번에 닫으면 그 시간이 고스란히 늘어나므로, 받는 동안 하나씩 닫아 검사를 데이터 받기와 겹치게 한다.
-fn early_finish(file: Arc<File>, part: &Path, cancelled: &AtomicBool, clock: &StepClock) -> Early {
+/// 파일을 다 받았을 때 백그라운드에서: 저장 확정(fsync) → (다 받았을 때 방식이면) 출처 표시 → (받는 즉시 방식이면) 닫기.
+/// Windows 백신은 쓴 파일을 **닫을 때** 내용을 검사한다(v0.5.2 실측: Defender 성능 분석기에서 받은 파일 검사가 전부
+/// OnClose, 파일당 약 30 ms, 여러 파일을 동시에 검사). 닫기 자체는 검사를 기다리지 않고 바로 돌아온다(파일당 0.2 ms).
+/// - "받는 즉시"(v0.5.2): 여기서 닫아 검사를 데이터 받기와 겹친다 → 받는 PC CPU를 나눠 써서 데이터 구간이 늘었다.
+/// - "끝에서 한꺼번에"(v0.5.3): 닫지 않는다. 끝에서 이 핸들로 이름을 바꾼 뒤 닫는다 → 검사는 "완료" 뒤에 돈다.
+fn early_finish(rf: &RecvFile, close: bool, mark: bool, cancelled: &AtomicBool, clock: &StepClock) -> Early {
     let mut out = Early::default();
+    let file = if close { rf.file.lock().expect("lock").take() } else { rf.file.lock().expect("lock").clone() };
+    let Some(file) = file else { return out };
     let t = Instant::now();
     out.synced = file.sync_all().is_ok();
     StepClock::add(&clock.early_sync, t.elapsed());
-    // 다른 스트림이 잠깐 들고 있던 핸들 복제본이 놓일 때까지 (보통 바로). 2초가 지나면 그냥 놓는다.
-    let deadline = Instant::now() + Duration::from_secs(2);
-    let mut file = file;
-    let owned = loop {
-        match Arc::try_unwrap(file) {
-            Ok(f) => break Some(f),
-            Err(a) if Instant::now() < deadline => {
-                file = a;
-                std::thread::sleep(Duration::from_millis(1));
-            }
-            Err(_) => break None,
-        }
-    };
-    let t = Instant::now();
-    // 지워진 뒤에 대체 데이터 스트림을 쓰면 빈 파일이 새로 생기므로 확인하고 쓴다.
-    if !cancelled.load(Ordering::SeqCst) && part.exists() {
-        out.marked = sanitize::mark_of_the_web(part);
-    }
-    StepClock::add(&clock.early_motw, t.elapsed());
-    if let Some(f) = owned {
+    if mark && !rf.marked.load(Ordering::SeqCst) {
         let t = Instant::now();
-        drop(f);
-        StepClock::add(&clock.early_close, t.elapsed());
-        out.closed = true;
+        // 지워진 뒤에 대체 데이터 스트림을 쓰면 빈 파일이 새로 생기므로 확인하고 쓴다 (핸들을 쥔 채로).
+        if !cancelled.load(Ordering::SeqCst) && rf.part.exists() && sanitize::mark_of_the_web(&rf.part) {
+            rf.marked.store(true, Ordering::SeqCst);
+        }
+        StepClock::add(&clock.early_motw, t.elapsed());
+    }
+    if close {
+        // 다른 스트림·출처 표시 작업자가 잠깐 들고 있던 핸들 복제본이 놓일 때까지 (보통 바로). 2초가 지나면 그냥 놓는다.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut file = file;
+        let owned = loop {
+            match Arc::try_unwrap(file) {
+                Ok(f) => break Some(f),
+                Err(a) if Instant::now() < deadline => {
+                    file = a;
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(_) => break None,
+            }
+        };
+        if let Some(f) = owned {
+            let t = Instant::now();
+            drop(f);
+            StepClock::add(&clock.early_close, t.elapsed());
+            out.closed = true;
+        }
     }
     clock.early_files.fetch_add(1, Ordering::Relaxed);
-    if cancelled.load(Ordering::SeqCst) {
-        let _ = std::fs::remove_file(part);
+    if cancelled.load(Ordering::SeqCst) && close {
+        let _ = std::fs::remove_file(&rf.part);
     }
     out
+}
+
+/// 이름 바꾸기 한 번. Windows는 열어 둔 핸들(`DELETE` 권한)로 바꾼다 — 경로로 파일을 다시 열지 않으므로
+/// 막 시작된 백신 검사를 기다리지 않는다. 같은 이름이 있으면 덮어쓰지 않고 `AlreadyExists`.
+/// 핸들로 못 바꾸면(오래된 파일 시스템·긴 경로 등) 경로로 바꾼다(먼저 같은 이름이 있는지 본다 — 아주 짧은 틈은 남음).
+fn rename_once(handle: Option<&File>, part: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        if let Some(f) = handle {
+            match rename_by_handle(f, to) {
+                Ok(()) => return Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Err(e),
+                Err(_) => {}
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = handle;
+    if to.exists() {
+        return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists));
+    }
+    std::fs::rename(part, to)
+}
+
+/// `SetFileInformationByHandle(FileRenameInfo)`로 이름을 바꾼다 (`ReplaceIfExists = FALSE`: 덮어쓰지 않음).
+/// 구조체 크기 계산은 Rust 표준 라이브러리 `fs::rename`의 대안 경로와 같다.
+#[cfg(windows)]
+fn rename_by_handle(f: &File, to: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_RENAME_INFO, FileRenameInfo, SetFileInformationByHandle};
+    // 전체 경로로 넘긴다 (CLI `-o .`처럼 상대 경로일 수 있음).
+    let to = std::path::absolute(to)?;
+    let name: Vec<u16> = to.as_os_str().encode_wide().collect();
+    let name_bytes = name.len() * 2;
+    let offset = std::mem::offset_of!(FILE_RENAME_INFO, FileName);
+    let size = offset + name_bytes + 2;
+    // u64 단위로 잡아 정렬을 맞춘다 (HANDLE 정렬 8).
+    let mut buf = vec![0u64; size.div_ceil(8)];
+    let info = buf.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+    // SAFETY: buf는 size 바이트 이상이고 8바이트 정렬이다. 이름은 FileName 자리부터 name_bytes만큼 복사한다(끝 0은 이미 0).
+    unsafe {
+        (*info).Anonymous.Flags = 0;
+        (*info).RootDirectory = std::ptr::null_mut();
+        (*info).FileNameLength = name_bytes as u32;
+        std::ptr::copy_nonoverlapping(name.as_ptr(), (&raw mut (*info).FileName).cast::<u16>(), name.len());
+    }
+    // SAFETY: 핸들은 살아 있는 File의 것이고, 버퍼 크기를 정확히 넘긴다.
+    let ok = unsafe { SetFileInformationByHandle(f.as_raw_handle(), FileRenameInfo, info.cast(), size as u32) };
+    if ok == 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }
+}
+
+/// 임시 파일을 최종 이름으로 바꾼다 (v0.5.3). 같은 이름 파일이 이미 있거나 그사이 생기면 덮어쓰지 않고 `이름 (n)`으로.
+fn rename_part(handle: Option<&File>, part: &Path, target: &Path) -> Result<PathBuf> {
+    let mut want = if target.exists() { sanitize::unique_path(target, &[]) } else { target.to_path_buf() };
+    for _ in 0..8 {
+        match rename_once(handle, part, &want) {
+            Ok(()) => return Ok(want),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => want = sanitize::unique_path(target, &[]),
+            Err(e) => return Err(e).with_context(|| format!("파일 이름을 바꾸지 못했어요: {}", want.display())),
+        }
+    }
+    bail!("같은 이름 파일이 계속 생겨서 이름을 바꾸지 못했어요: {}", target.display())
 }
 
 /// 파일의 `off` 위치에 `buf`를 끝까지 쓴다. 파일 위치(커서)를 쓰지 않아 여러 스트림이 같은 핸들로 써도 된다.
@@ -1049,6 +1415,9 @@ where
     let cancelled = Arc::new(AtomicBool::new(false));
     let cleanup = PartCleanup { parts: parts.clone(), cancelled: cancelled.clone() };
     let clock = Arc::new(StepClock::default());
+    // 이번 받기의 마무리 방식 (v0.5.3). 도중에 설정을 바꿔도 이 전송에는 그대로.
+    let fmode = finish_mode();
+    let mwhen = motw_when();
     let mut state: HashMap<u32, Arc<RecvFile>> = HashMap::new();
     for (idx, ((f, target), part)) in offer.files.iter().zip(&targets).zip(parts).enumerate() {
         let n = chunk_count(f.size, f.chunk_size);
@@ -1062,6 +1431,8 @@ where
                 hashes: Mutex::new(vec![None; n as usize]),
                 bad: Mutex::new(vec![]),
                 file: Mutex::new(None),
+                renamer: Mutex::new(None),
+                marked: AtomicBool::new(false),
                 left: AtomicU64::new(n),
                 early: Mutex::new(None),
             }),
@@ -1069,11 +1440,34 @@ where
         ensure!(prev.is_none(), "같은 파일 번호가 두 번 왔어요: {}", f.file_id);
     }
     let state = Arc::new(state);
+    // 만들 때 출처 표시 (v0.5.3): 준비 작업이 만든 파일을 작업자 2개가 받아 붙인다 (준비는 한 줄이라 늦추지 않게).
+    let (motw_tx, motw_jobs) = if mwhen == MotwWhen::Create {
+        let (tx, rx) = std::sync::mpsc::channel::<Arc<RecvFile>>();
+        let rx = Arc::new(Mutex::new(rx));
+        let jobs: Vec<_> = (0..MOTW_PARALLEL)
+            .map(|_| {
+                let (rx, cancelled, clock) = (rx.clone(), cancelled.clone(), clock.clone());
+                tokio::task::spawn_blocking(move || {
+                    loop {
+                        let next = rx.lock().expect("motw rx").recv();
+                        match next {
+                            Ok(rf) => mark_part(&rf, &cancelled, &clock),
+                            Err(_) => break,
+                        }
+                    }
+                })
+            })
+            .collect();
+        (Some(tx), jobs)
+    } else {
+        (None, Vec::new())
+    };
     let (prep_tx, prep_rx) = watch::channel(PrepState::default());
     let prep_job = {
         let order: Vec<Arc<RecvFile>> = offer.files.iter().map(|f| state[&f.file_id].clone()).collect();
         let (cancelled, clock) = (cancelled.clone(), clock.clone());
-        tokio::task::spawn_blocking(move || prepare_parts(order, prep_tx, cancelled, clock))
+        let opts = PrepOpts { renamer: fmode == FinishMode::Early, motw: motw_tx };
+        tokio::task::spawn_blocking(move || prepare_parts(order, prep_tx, cancelled, clock, opts))
     };
     let total: u64 = offer.files.iter().map(|f| f.size).sum();
     progress.total.store(total, Ordering::Relaxed);
@@ -1140,16 +1534,18 @@ where
                 })
                 .await??;
                 if complete {
-                    // 파일의 마지막 청크까지 썼다 → 미리 마무리 시작: 저장 확정·출처 표시·닫기 (받기는 계속, 동시에 최대 4개).
-                    // 끝에는 루트 해시 확인과 이름 바꾸기만 남는다 (v0.5.2).
+                    // 파일의 마지막 청크까지 썼다 → 미리 마무리 (받기는 계속, 동시에 최대 4개):
+                    // 저장 확정 · (다 받았을 때 방식이면) 출처 표시 · (받는 즉시 방식이면) 닫기.
                     let rf3 = rf.clone();
                     let sem = sync_sem.clone();
                     let (cancelled, clock) = (cancelled.clone(), clock.clone());
                     let job = tokio::spawn(async move {
                         let Ok(_permit) = sem.acquire_owned().await else { return Early::default() };
-                        let Some(file) = rf3.file.lock().expect("lock").take() else { return Early::default() };
-                        let part = rf3.part.clone();
-                        tokio::task::spawn_blocking(move || early_finish(file, &part, &cancelled, &clock)).await.unwrap_or_default()
+                        tokio::task::spawn_blocking(move || {
+                            early_finish(&rf3, fmode == FinishMode::Early, mwhen == MotwWhen::Done, &cancelled, &clock)
+                        })
+                        .await
+                        .unwrap_or_default()
                     });
                     *rf.early.lock().expect("lock") = Some(job);
                 }
@@ -1172,15 +1568,21 @@ where
     }
     progress.set_phase(Phase::Finishing);
 
-    // DONE → 루트 해시 검사 → (미리 마무리 기다림) → 이름 바꾸기 → VERIFIED
+    // DONE → 루트 해시 검사 → (미리 마무리 기다림) → 이름 바꾸기 → (닫기) → VERIFIED
     // v0.5.1: 파일 하나씩 순서대로 하던 마무리를 동시에 최대 8개씩 한다 (실측: 작은 파일 289개에 1.5~2초).
     // v0.5.2: 저장 확정·출처 표시·닫기는 받는 중에 미리 했으므로(early_finish) 여기서는 이름만 바꾼다.
-    //         청크가 하나라도 틀렸거나 0바이트라 미리 마무리를 못 한 파일만 여기서 전부 한다.
+    // v0.5.3 "끝에서 한꺼번에": 받는 동안 닫지 않은 핸들로 **이름을 먼저 바꾸고 닫는다** — 경로로 다시 열지 않으니
+    //         막 시작된 백신 검사를 기다리지 않는다(v0.5.1은 닫은 뒤 다시 열어 기다렸다). 내용 검사는 닫은 뒤 백그라운드.
+    // 청크가 하나라도 틀렸거나 0바이트라 미리 마무리를 못 한 파일은 여기서 저장 확정·출처 표시까지 한다.
     // VERIFIED는 실제로 저장한 뒤에 보낸다. 순서는 상관없다 — 보내는 쪽은 file_id로 찾는다.
     // 보내는 쪽은 DONE을 모두 보낸 다음에 VERIFIED를 기다리므로, DONE을 먼저 다 읽어도 막히지 않는다.
     let fin_start = Instant::now();
     // 청크가 없는 0바이트 파일은 데이터 구간에서 준비를 안 기다리므로 여기서 확인한다 (보통 이미 끝남).
     prep_job.await.context("임시 파일 준비가 중단됐어요")??;
+    // 만들 때 출처 표시 작업자도 끝까지 (준비가 끝나면 통로가 닫혀 스스로 끝난다, 보통 이미 끝남).
+    for j in motw_jobs {
+        let _ = j.await;
+    }
     let mut dones: Vec<Done> = Vec::with_capacity(accepted_ids.len());
     for _ in &accepted_ids {
         dones.push(proto::expect(&mut ctl_rx, FrameType::Done).await?);
@@ -1204,37 +1606,54 @@ where
             let _permit = sem.acquire_owned().await.ok();
             let job = rf.early.lock().expect("lock").take();
             let early = match job {
-                Some(job) => job.await.unwrap_or_default(),
-                None => Early::default(),
+                Some(job) => Some(job.await.unwrap_or_default()),
+                None => None,
             };
             StepClock::max(&clock.fin_wait, fin_start.elapsed());
             let file = rf.file.lock().expect("lock").take();
+            let renamer = rf.renamer.lock().expect("lock").take();
             let rf2 = rf.clone();
             let saved = tokio::task::spawn_blocking(move || -> Result<Option<PathBuf>> {
                 if !ok {
                     drop(file);
+                    drop(renamer);
                     let _ = std::fs::remove_file(&rf2.part);
                     return Ok(None);
                 }
-                if !early.closed {
-                    // 미리 마무리를 못 한 파일: 여기서 저장 확정·닫기 (이름을 바꾸기 전에 닫는다)
-                    if let Some(f) = file {
-                        if !early.synced {
-                            let t = Instant::now();
-                            let _ = f.sync_all();
-                            StepClock::add(&clock.late_sync, t.elapsed());
-                        }
-                        let t = Instant::now();
-                        drop(f);
-                        StepClock::add(&clock.late_close, t.elapsed());
-                    }
+                if early.is_none() {
                     clock.late_files.fetch_add(1, Ordering::Relaxed);
                 }
-                let final_path = if rf2.target.exists() { sanitize::unique_path(&rf2.target, &[]) } else { rf2.target.clone() };
+                // 저장 확정 (미리 못 한 파일)
+                if !early.is_some_and(|e| e.synced)
+                    && let Some(f) = &file
+                {
+                    let t = Instant::now();
+                    let _ = f.sync_all();
+                    StepClock::add(&clock.late_sync, t.elapsed());
+                }
+                // 출처 표시 (아직이면) — 이름을 바꾸기 전에 임시 파일에. 진짜 이름이 표시 없이 드러나는 순간이 없게.
+                if !rf2.marked.load(Ordering::SeqCst) {
+                    let t = Instant::now();
+                    if sanitize::mark_of_the_web(&rf2.part) {
+                        rf2.marked.store(true, Ordering::SeqCst);
+                    }
+                    StepClock::add(&clock.late_motw, t.elapsed());
+                }
+                // 이름 바꾸기: 전용 핸들(받는 즉시) → 쓰기 핸들(끝에서 한꺼번에) → 경로
                 let t = Instant::now();
-                std::fs::rename(&rf2.part, &final_path).with_context(|| format!("파일 이름을 바꾸지 못했어요: {}", final_path.display()))?;
+                let handle = renamer.as_ref().or(file.as_deref());
+                let final_path = rename_part(handle, &rf2.part, &rf2.target)?;
                 StepClock::add(&clock.fin_rename, t.elapsed());
-                if !early.marked {
+                // 닫기 (끝에서 한꺼번에: 백신 내용 검사는 여기서 시작, 닫기는 기다리지 않음)
+                if file.is_some() || renamer.is_some() {
+                    let t = Instant::now();
+                    drop(file);
+                    drop(renamer);
+                    StepClock::add(&clock.fin_close, t.elapsed());
+                    clock.fin_close_files.fetch_add(1, Ordering::Relaxed);
+                }
+                // FAT32 등 임시 파일에 못 붙였으면 최종 경로에 한 번 더 (보통 똑같이 실패하고 조용히 넘어감)
+                if !rf2.marked.load(Ordering::SeqCst) {
                     let t = Instant::now();
                     sanitize::mark_of_the_web(&final_path);
                     StepClock::add(&clock.late_motw, t.elapsed());
@@ -1270,7 +1689,7 @@ where
     }
     report.files = results.into_iter().flatten().collect();
     report.finish_elapsed = Some(fin_start.elapsed());
-    report.steps = Some(clock.steps(accepted_ids.len()));
+    report.steps = Some(clock.steps(accepted_ids.len(), fmode, mwhen));
     if let Some(e) = first_err {
         return Err(e);
     }
@@ -1359,9 +1778,15 @@ mod write_tests {
             hashes: Mutex::new(vec![None; n as usize]),
             bad: Mutex::new(vec![]),
             file: Mutex::new(None),
+            renamer: Mutex::new(None),
+            marked: AtomicBool::new(false),
             left: AtomicU64::new(n),
             early: Mutex::new(None),
         })
+    }
+
+    fn no_opts() -> PrepOpts {
+        PrepOpts { renamer: false, motw: None }
     }
 
     /// v0.5.2: 임시 파일을 백그라운드에서 순서대로 만들고, 기다리던 쪽은 자기 차례가 되면 풀린다.
@@ -1374,7 +1799,7 @@ mod write_tests {
         let cancelled = Arc::new(AtomicBool::new(false));
         let job = {
             let (order, cancelled, clock) = (order.clone(), cancelled.clone(), clock.clone());
-            tokio::task::spawn_blocking(move || prepare_parts(order, tx, cancelled, clock))
+            tokio::task::spawn_blocking(move || prepare_parts(order, tx, cancelled, clock, no_opts()))
         };
         wait_part(&mut rx, 4).await.unwrap();
         job.await.unwrap().unwrap();
@@ -1383,9 +1808,9 @@ mod write_tests {
             assert_eq!(std::fs::metadata(&rf.part).unwrap().len(), rf.entry.size);
         }
         assert_eq!(rx.borrow().created, 5);
-        let st = clock.steps(5);
+        let st = clock.steps(5, FinishMode::End, MotwWhen::Create);
         assert!(st.prep_wall >= st.prep_create);
-        assert!(st.text().starts_with("단계별 시간: 임시 파일 준비 5개"));
+        assert!(st.text().starts_with("단계별 시간(끝에서 한꺼번에 · 출처 표시 만들 때): 임시 파일 준비 5개"), "{}", st.text());
     }
 
     /// 만들 수 없으면(폴더 자리에 파일) 기다리던 쪽이 그 이유로 실패한다.
@@ -1396,7 +1821,7 @@ mod write_tests {
         let order = vec![recv_file(dir.path(), 0, "a.txt", 10)];
         let (tx, mut rx) = watch::channel(PrepState::default());
         let job = tokio::task::spawn_blocking(move || {
-            prepare_parts(order, tx, Arc::new(AtomicBool::new(false)), Arc::new(StepClock::default()))
+            prepare_parts(order, tx, Arc::new(AtomicBool::new(false)), Arc::new(StepClock::default()), no_opts())
         });
         let err = wait_part(&mut rx, 0).await.unwrap_err();
         assert!(format!("{err:#}").contains("폴더를 만들 수 없어요"), "{err:#}");
@@ -1410,34 +1835,143 @@ mod write_tests {
         let order: Vec<Arc<RecvFile>> = (0..3).map(|i| recv_file(dir.path(), i, &format!("c{i}.txt"), 10)).collect();
         let (tx, _rx) = watch::channel(PrepState::default());
         let cancelled = Arc::new(AtomicBool::new(true));
-        prepare_parts(order.clone(), tx, cancelled, Arc::new(StepClock::default())).unwrap();
+        prepare_parts(order.clone(), tx, cancelled, Arc::new(StepClock::default()), no_opts()).unwrap();
         assert!(order.iter().all(|rf| !rf.part.exists()));
     }
 
-    /// v0.5.2: 다 받은 파일은 받는 중에 저장 확정·출처 표시·닫기까지 하고, 끝에는 이름만 바꾼다.
+    /// v0.5.2 "받는 즉시": 다 받은 파일은 받는 중에 저장 확정·출처 표시·닫기까지 하고, 끝에는 이름만 바꾼다.
     #[test]
     fn early_finish_closes_the_part_file() {
         let dir = tempfile::tempdir().unwrap();
-        let part = dir.path().join("y.txt.p2ps-part");
-        let f = Arc::new(File::create(&part).unwrap());
+        let rf = recv_file(dir.path(), 0, "y.txt", 5);
+        std::fs::create_dir_all(rf.part.parent().unwrap()).unwrap();
+        let f = Arc::new(create_part(&rf.part).unwrap());
         write_all_at(&f, b"hello", 0).unwrap();
-        let other = f.clone();
+        *rf.file.lock().unwrap() = Some(f.clone());
+        let other = f;
         let t = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(20));
             drop(other); // 다른 스트림이 잠깐 들고 있던 복제본
         });
         let clock = StepClock::default();
-        let e = early_finish(f, &part, &AtomicBool::new(false), &clock);
+        let e = early_finish(&rf, true, true, &AtomicBool::new(false), &clock);
         t.join().unwrap();
-        assert!(e.synced && e.marked && e.closed, "{e:?}");
+        assert!(e.synced && e.closed && rf.marked.load(Ordering::SeqCst), "{e:?}");
+        assert!(rf.file.lock().unwrap().is_none());
         assert_eq!(clock.early_files.load(Ordering::Relaxed), 1);
-        std::fs::rename(&part, dir.path().join("y.txt")).unwrap();
-        assert_eq!(std::fs::read(dir.path().join("y.txt")).unwrap(), b"hello");
+        let saved = rename_part(None, &rf.part, &rf.target).unwrap();
+        assert_eq!(std::fs::read(saved).unwrap(), b"hello");
         // 취소된 뒤면 임시 파일을 지운다
-        let part2 = dir.path().join("z.txt.p2ps-part");
-        let f2 = Arc::new(File::create(&part2).unwrap());
-        let e2 = early_finish(f2, &part2, &AtomicBool::new(true), &clock);
-        assert!(!e2.marked && !part2.exists());
+        let rf2 = recv_file(dir.path(), 1, "z.txt", 1);
+        let f2 = Arc::new(create_part(&rf2.part).unwrap());
+        *rf2.file.lock().unwrap() = Some(f2);
+        let e2 = early_finish(&rf2, true, true, &AtomicBool::new(true), &clock);
+        assert!(!rf2.marked.load(Ordering::SeqCst) && !rf2.part.exists(), "{e2:?}");
+    }
+
+    /// v0.5.3 "끝에서 한꺼번에": 받는 중에는 저장 확정만 하고 **닫지 않는다**. 끝에서 열어 둔 핸들로
+    /// 이름을 바꾼 뒤 닫는다. 같은 이름 파일이 그사이 생겼으면 덮어쓰지 않고 "이름 (1)"로 (v0.5.2는 덮어썼다).
+    #[test]
+    fn end_mode_renames_with_the_open_handle_and_never_overwrites() {
+        let dir = tempfile::tempdir().unwrap();
+        let rf = recv_file(dir.path(), 0, "doc.txt", 5);
+        std::fs::create_dir_all(rf.part.parent().unwrap()).unwrap();
+        let f = Arc::new(create_part(&rf.part).unwrap());
+        write_all_at(&f, b"fresh", 0).unwrap();
+        *rf.file.lock().unwrap() = Some(f);
+        let clock = StepClock::default();
+        let e = early_finish(&rf, false, false, &AtomicBool::new(false), &clock);
+        assert!(e.synced && !e.closed, "{e:?}");
+        assert!(rf.file.lock().unwrap().is_some(), "끝에서 한꺼번에: 핸들을 닫지 않는다");
+        // 출처 표시는 이름을 바꾸기 전에 임시 파일에 (핸들이 열려 있어도 된다)
+        assert!(sanitize::mark_of_the_web(&rf.part));
+        // 그사이 사용자가 같은 이름 파일을 만들었다
+        std::fs::write(&rf.target, b"mine").unwrap();
+        let file = rf.file.lock().unwrap().take().unwrap();
+        let saved = rename_part(Some(&file), &rf.part, &rf.target).unwrap();
+        drop(file);
+        assert_eq!(saved, rf.target.with_file_name("doc (1).txt"));
+        assert_eq!(std::fs::read(&rf.target).unwrap(), b"mine", "원래 파일은 그대로");
+        assert_eq!(std::fs::read(&saved).unwrap(), b"fresh");
+        assert!(!rf.part.exists());
+        #[cfg(windows)]
+        {
+            // 열어 둔 핸들로 이름을 바꿔도 출처 표시(대체 데이터 스트림)는 따라간다
+            let mut ads = saved.as_os_str().to_os_string();
+            ads.push(":Zone.Identifier");
+            let z = std::fs::read_to_string(std::path::PathBuf::from(ads)).unwrap();
+            assert!(z.contains("ZoneId=3"), "{z}");
+        }
+    }
+
+    /// v0.5.3 "받는 즉시" + Windows: 쓰기 핸들은 일찍 닫고, 준비 때 열어 둔 전용 핸들로 이름을 바꾼다.
+    #[test]
+    fn early_mode_renamer_handle_works_after_close() {
+        let dir = tempfile::tempdir().unwrap();
+        let order = vec![recv_file(dir.path(), 0, "r.bin", 3)];
+        let (tx, _rx) = watch::channel(PrepState::default());
+        let clock = Arc::new(StepClock::default());
+        prepare_parts(order.clone(), tx, Arc::new(AtomicBool::new(false)), clock.clone(), PrepOpts { renamer: true, motw: None })
+            .unwrap();
+        let rf = &order[0];
+        #[cfg(windows)]
+        assert!(rf.renamer.lock().unwrap().is_some(), "Windows는 전용 핸들을 연다");
+        write_all_at(rf.file.lock().unwrap().as_ref().unwrap(), b"abc", 0).unwrap();
+        let e = early_finish(rf, true, false, &AtomicBool::new(false), &clock);
+        assert!(e.closed);
+        let r = rf.renamer.lock().unwrap().take();
+        let saved = rename_part(r.as_ref(), &rf.part, &rf.target).unwrap();
+        drop(r);
+        assert_eq!(std::fs::read(saved).unwrap(), b"abc");
+    }
+
+    /// v0.5.3 "출처 표시 만들 때": 준비가 만든 파일을 작업자가 받아 표시를 붙인다. 쓰기 핸들이 이미 닫혔으면 건너뛴다.
+    #[test]
+    fn motw_workers_mark_parts_while_the_handle_is_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let order: Vec<Arc<RecvFile>> = (0..4).map(|i| recv_file(dir.path(), i, &format!("m{i}.txt"), 10)).collect();
+        let (tx, _rx) = watch::channel(PrepState::default());
+        let clock = Arc::new(StepClock::default());
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let (mtx, mrx) = std::sync::mpsc::channel::<Arc<RecvFile>>();
+        prepare_parts(order.clone(), tx, cancelled.clone(), clock.clone(), PrepOpts { renamer: false, motw: Some(mtx) }).unwrap();
+        // 하나는 이미 닫힌 상태로 (받는 즉시 방식에서 출처 표시 작업자가 늦은 경우)
+        order[3].file.lock().unwrap().take();
+        while let Ok(rf) = mrx.recv() {
+            mark_part(&rf, &cancelled, &clock);
+        }
+        assert!(order[..3].iter().all(|rf| rf.marked.load(Ordering::SeqCst)));
+        assert!(!order[3].marked.load(Ordering::SeqCst), "닫힌 파일은 끝에서 붙인다");
+        assert_eq!(clock.create_motw_files.load(Ordering::Relaxed), 3);
+        let st = clock.steps(4, FinishMode::End, MotwWhen::Create);
+        assert!(st.text().contains("출처 표시 3개"), "{}", st.text());
+    }
+
+    /// v0.5.3: 두 PC 모두 "저장되고 확인될 때까지"로 시간을 보여 준다.
+    #[test]
+    fn shown_time_includes_saving_on_both_sides() {
+        let recv = Report {
+            bytes: 100_000_000,
+            data_elapsed: Duration::from_millis(1100),
+            finish_elapsed: Some(Duration::from_millis(150)),
+            ..Default::default()
+        };
+        assert_eq!(recv.elapsed(), Duration::from_millis(1250));
+        assert_eq!(recv.breakdown_text().unwrap(), "데이터 받기 1.10초 · 저장 0.15초");
+        assert!((recv.mb_per_s() - 80.0).abs() < 1e-9);
+        let send = Report {
+            bytes: 100_000_000,
+            data_elapsed: Duration::from_millis(1300),
+            send_phase: Some(Duration::from_millis(1050)),
+            ..Default::default()
+        };
+        assert_eq!(send.elapsed(), Duration::from_millis(1300));
+        assert_eq!(send.breakdown_text().unwrap(), "데이터 보내기 1.05초 · 받는 쪽 저장 확인 0.25초");
+        let st = SendSteps { workers: 4, chunks: 289, read: Duration::from_millis(800), ..Default::default() };
+        assert!(st.text().starts_with("보내는 쪽 단계별 시간: 파일 읽기 0.80초"));
+        assert_eq!(FinishMode::parse("early"), Some(FinishMode::Early));
+        assert_eq!(MotwWhen::parse("DONE"), Some(MotwWhen::Done));
+        assert_eq!(FinishMode::parse("x"), None);
     }
 
     /// v0.5.2: 잘 줄어드는 8 MiB 이상 파일만 청크를 키운다.

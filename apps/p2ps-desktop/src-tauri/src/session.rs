@@ -207,6 +207,10 @@ struct DoneEv {
     compress_ratio: Option<f64>,
     /// 압축 요약 한 줄 (로그와 같은 글).
     compress_text: Option<String>,
+    /// 걸린 시간을 둘로 나눈 것 (v0.5.3, 초): 받는 쪽 [데이터 받기, 저장], 보내는 쪽 [데이터 보내기, 받는 쪽 저장 확인].
+    split: Option<[f64; 2]>,
+    /// 받는 쪽: Windows 백신 내용 검사가 "완료" 뒤에 이어서 도는 방식이었는지 (v0.5.3 "끝에서 한꺼번에").
+    scan_after: bool,
 }
 
 #[derive(Clone, Serialize)]
@@ -242,6 +246,10 @@ pub fn spawn_session(
         match outcome {
             None => {
                 log.line("그만둠 (이 PC에서 취소)");
+                // 받는 중이었으면 받기가 버려지면서 임시 파일을 지웠다 (v0.5.3: 보내는 쪽이 그만둘 때와 같은 안내).
+                if role == Role::Receive && st.with(id, |s| s.busy).unwrap_or(false) {
+                    log.line("받다 만 임시 파일(.p2ps-part)은 지웠어요.");
+                }
                 if let Some(c) = conn {
                     c.close(net::CLOSE_CANCELED, b"canceled");
                 }
@@ -438,7 +446,12 @@ fn finish_report(app: &AppHandle, id: u64, role: Role, report: &Report, tracker:
         })
         .collect();
     let mb_per_s = report.speed_meaningful().then(|| report.mb_per_s());
-    let secs = report.data_elapsed.as_secs_f64();
+    // v0.5.3: 두 PC 모두 "파일이 저장되고 확인될 때까지" (받는 쪽은 v0.5.2까지 데이터만 쟀다).
+    let secs = report.elapsed().as_secs_f64();
+    let split = report.breakdown().map(|(a, b)| [a.as_secs_f64(), b.as_secs_f64()]);
+    let scan_after = cfg!(windows)
+        && role == Role::Receive
+        && report.steps.as_ref().is_some_and(|s| s.finish == p2ps_core::transfer::FinishMode::End);
 
     if report.declined {
         log.line(if role == Role::Send { "받는 쪽에서 받지 않기로 함" } else { "받지 않음" });
@@ -457,9 +470,12 @@ fn finish_report(app: &AppHandle, id: u64, role: Role, report: &Report, tracker:
         log.line(&format!(
             "전송량 {} · {secs:.2}초{} · {}",
             progress::human_bytes(report.bytes),
-            if role == Role::Send { "(받는 쪽 확인까지)" } else { "" },
+            if role == Role::Send { "(받는 쪽 확인까지)" } else { "(저장까지)" },
             mb_per_s.map(|m| format!("{m:.1} MB/s ({:.0} Mbps)", m * 8.0)).unwrap_or_else(|| "작은 파일이라 속도 생략".into())
         ));
+        if let Some(t) = report.breakdown_text() {
+            log.line(&format!("나눠 보면: {t}"));
+        }
         if let Some(t) = report.finish_text() {
             log.line(&t);
         }
@@ -525,6 +541,8 @@ fn finish_report(app: &AppHandle, id: u64, role: Role, report: &Report, tracker:
             peer_handle,
             compress_ratio,
             compress_text,
+            split,
+            scan_after,
         },
     );
 }
@@ -599,6 +617,7 @@ fn record_success(app: &AppHandle, id: u64, role: Role, report: &Report, mb_per_
         method: draft.method.clone(),
         quic: draft.quic.summary(),
         compress: report.compress.clone().filter(|_| !report.declined),
+        split: report.breakdown().filter(|_| !report.declined).map(|(a, b)| [a.as_secs_f64(), b.as_secs_f64()]),
     };
     let rid = st.push_record(r);
     if ok && let Some(old) = draft.resend_of {
@@ -648,6 +667,7 @@ fn record_failure(app: &AppHandle, id: u64, role: Role, reason: &str, detail: Op
         method: draft.method,
         quic: draft.quic.summary(),
         compress: None,
+        split: None,
     };
     st.push_record(r);
 }

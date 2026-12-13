@@ -9,6 +9,10 @@
 //! 압축(v0.5.0~): 기본 `--compress auto`(회선·CPU를 재서 lz4·zstd 중 자동). `off`면 보내지도 받지도 않는다.
 //! 상대가 옛 버전이거나 압축을 껐으면 자동으로 원본을 보낸다.
 //!
+//! 받은 파일 마무리(v0.5.3~, 받을 때만): 기본 `--finish end`(받는 동안 임시 파일을 닫지 않고, 끝에서 열어 둔 핸들로
+//! 이름을 바꾼 뒤 닫음 — Windows 백신 검사는 "완료" 뒤에) · `early`(v0.5.2: 다 받은 파일을 바로 닫음).
+//! 출처 표시 시점: 기본 `--motw create`(임시 파일을 만들 때) · `done`(v0.5.2: 다 받았을 때).
+//!
 //! 종료 코드: 0 성공 · 1 오류 · 2 일부 실패·거절·받지 않음 · 130 Ctrl+C
 
 mod log;
@@ -26,7 +30,7 @@ use iroh::{Endpoint, EndpointAddr, SecretKey};
 use p2ps_core::net::{self, NetMode, PathChange, PathKind};
 use p2ps_core::progress::{self, Phase, Progress, SpeedMeter, human_bytes, human_duration};
 use p2ps_core::relays::{self, RelayChoice};
-use p2ps_core::transfer::{self, LocalFile, OfferView, Report};
+use p2ps_core::transfer::{self, FinishMode, LocalFile, MotwWhen, OfferView, Report};
 use p2ps_core::compress::{self, Mode as CompressMode};
 use p2ps_core::{ALPN, chunk, confirm, device_key};
 use tokio::sync::mpsc;
@@ -98,10 +102,24 @@ struct Common {
     /// 압축: auto(기본 — 회선·CPU를 재서 lz4·zstd 중 자동) · off(보내지도 받지도 않음) · lz4 · zstd:1~19 (시험용 고정)
     #[arg(long, default_value = "auto", value_parser = parse_compress, value_name = "auto|off|lz4|zstd:N")]
     compress: CompressMode,
+    /// 받은 파일 마무리 (받을 때만): end(기본 — 끝에서 한꺼번에, 백신 검사는 완료 뒤) · early(받는 즉시, v0.5.2)
+    #[arg(long, default_value = "end", value_parser = parse_finish, value_name = "end|early")]
+    finish: FinishMode,
+    /// 출처 표시(Mark-of-the-Web) 시점 (받을 때만): create(기본 — 임시 파일을 만들 때) · done(다 받았을 때, v0.5.2)
+    #[arg(long, default_value = "create", value_parser = parse_motw, value_name = "create|done")]
+    motw: MotwWhen,
 }
 
 fn parse_compress(s: &str) -> Result<CompressMode, String> {
     CompressMode::parse(s).ok_or_else(|| format!("'{s}'은(는) 모르는 압축 설정이에요. auto · off · lz4 · zstd:1~19 중 하나"))
+}
+
+fn parse_finish(s: &str) -> Result<FinishMode, String> {
+    FinishMode::parse(s).ok_or_else(|| format!("'{s}'은(는) 모르는 마무리 방식이에요. end · early 중 하나"))
+}
+
+fn parse_motw(s: &str) -> Result<MotwWhen, String> {
+    MotwWhen::parse(s).ok_or_else(|| format!("'{s}'은(는) 모르는 출처 표시 시점이에요. create · done 중 하나"))
 }
 
 impl Common {
@@ -224,8 +242,13 @@ async fn setup(role: &str, c: &Common, listen: bool) -> Result<(Endpoint, Log)> 
     let mode = c.mode();
     let relays = choose_relays(c).await;
     compress::set_mode(c.compress);
+    transfer::set_finish_mode(c.finish);
+    transfer::set_motw_when(c.motw);
     log.say(&format!("연결 방식: {}", mode_label(mode)));
     log.header(&format!("압축 설정: {}", c.compress.label()));
+    if role == "receive" {
+        log.header(&format!("받은 파일 마무리: {} · 출처 표시: {}", c.finish.label(), c.motw.label()));
+    }
     log.header(&format!("릴레이 목록: {}", relays.describe()));
     let ep = net::bind(key, mode, &relays, listen).await?;
     Ok((ep, log))
@@ -382,10 +405,10 @@ fn summarize(log: &Log, report: &Report, tracker: &PathTracker, sending: bool) -
             log.say(&format!("       해시가 맞지 않은 청크: {:?}", f.failed_chunks));
         }
     }
-    let secs = report.data_elapsed.as_secs_f64();
+    // v0.5.3: 두 PC 모두 "저장되고 확인될 때까지" (보내는 쪽은 v0.1.2부터 받는 쪽 VERIFIED까지, 받는 쪽은 이제 저장까지).
+    let secs = report.elapsed().as_secs_f64();
+    let note = if sending { "(받는 쪽 확인까지)" } else { "(저장까지)" };
     if report.speed_meaningful() {
-        // SP 시간은 v0.1.2부터 받는 쪽 확인(VERIFIED)까지 잰다.
-        let note = if sending { "(받는 쪽 확인까지)" } else { "" };
         log.say(&format!(
             "전송량 {} · {:.2}초{note} · {:.1} MB/s ({:.0} Mbps)",
             human_bytes(report.bytes),
@@ -394,7 +417,10 @@ fn summarize(log: &Log, report: &Report, tracker: &PathTracker, sending: bool) -
             report.mb_per_s() * 8.0
         ));
     } else {
-        log.say(&format!("전송량 {} · {:.2}초 (작은 파일이라 속도는 생략)", human_bytes(report.bytes), secs));
+        log.say(&format!("전송량 {} · {:.2}초{note} (작은 파일이라 속도는 생략)", human_bytes(report.bytes), secs));
+    }
+    if let Some(t) = report.breakdown_text() {
+        log.say(&format!("나눠 보면: {t}"));
     }
     if let Some(t) = report.finish_text() {
         log.say(&t);

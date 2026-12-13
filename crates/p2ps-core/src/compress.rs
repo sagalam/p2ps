@@ -298,6 +298,10 @@ pub enum Limit {
     Compute,
     /// 애매한 구간 (기다린 비율 5~20%). 그대로 둔다.
     Mid,
+    /// (v0.5.3) 거의 안 기다렸는데 압축보다 **파일 읽기**에 시간이 더 걸림 → 보내는 PC 디스크·백신이 병목.
+    /// 코덱을 바꿔도 빨라지지 않으므로 회선 추정을 그대로 둔다 (v0.5.2는 이걸 "압축 계산"으로 보고 lz4로 내려갔다:
+    /// 12/13 그날 첫 전송, 파일이 디스크 캐시에 없을 때).
+    Read,
 }
 
 impl Limit {
@@ -306,6 +310,7 @@ impl Limit {
             Limit::Link => Some("회선"),
             Limit::Peer => Some("받는 쪽"),
             Limit::Compute => Some("압축 계산"),
+            Limit::Read => Some("파일 읽기"),
             Limit::Mid => None,
         }
     }
@@ -373,6 +378,8 @@ pub struct Stats {
     pub win_link: u32,
     pub win_peer: u32,
     pub win_compute: u32,
+    /// (v0.5.3) 파일 읽기가 병목이었던 구간 수 (보내는 쪽만).
+    pub win_read: u32,
     /// 처음 회선 추정 (Mbps, 보내는 쪽만, v0.5.2). `link_remembered`면 같은 기기와의 지난 전송에서 기억한 값.
     pub link_start_mbps: Option<f64>,
     pub link_remembered: bool,
@@ -414,8 +421,9 @@ impl Stats {
         if let Some(l) = self.link_mbps {
             parts.push(format!("마지막 회선 추정 {l:.0} Mbps"));
         }
-        if self.win_link + self.win_peer + self.win_compute > 0 {
-            parts.push(format!("병목 판단 회선 {} · 받는 쪽 {} · 압축 계산 {}", self.win_link, self.win_peer, self.win_compute));
+        if self.win_link + self.win_peer + self.win_compute + self.win_read > 0 {
+            let read = if self.win_read > 0 { format!(" · 파일 읽기 {}", self.win_read) } else { String::new() };
+            parts.push(format!("병목 판단 회선 {} · 받는 쪽 {} · 압축 계산 {}{read}", self.win_link, self.win_peer, self.win_compute));
         }
         if self.link_remembered
             && let Some(l) = self.link_start_mbps
@@ -453,6 +461,9 @@ pub struct Ctrl {
     win_chunks: u32,
     win_wire: u64,
     win_wait: f64,
+    /// (v0.5.3) 이번 구간의 파일 읽기·압축 시간 합계 (작업자들 합).
+    win_read: f64,
+    win_comp: f64,
     stats: Stats,
     /// 지금까지 본 가장 낮은 RTT (초). 회선에 쌓인 대기 시간 = RTT − 이 값.
     min_rtt: f64,
@@ -462,9 +473,14 @@ pub struct Ctrl {
     last_limit: Option<Limit>,
     /// 지난 구간 끝의 QUIC 상태 (손실률 계산용).
     last_net: Option<NetSample>,
-    /// 회선·받는 쪽 판단 구간에서 잰 마지막 회선 추정 (압축 계산 구간의 \"2배 시험\"은 뺌, v0.5.2 기억용).
-    trusted_link: Option<f64>,
+    /// 회선·받는 쪽 판단 구간에서 잰 회선 추정들 (압축 계산 구간의 "2배 시험"은 뺌). 다음 전송의 처음 추정으로
+    /// 기억할 값은 이들의 **중간값** (v0.5.3 — v0.5.2는 마지막 값이라 흐름이 줄어드는 끝부분의 낮은 값이 들어갔다:
+    /// 12/13 실측 세트 3 처음 추정 54 Mbps, 실제 회선 약 93 Mbps).
+    trusted: Vec<f64>,
 }
+
+/// 회선 추정 기억용으로 모아 두는 구간 수 상한 (아주 긴 전송).
+const TRUSTED_KEEP: usize = 512;
 
 impl Ctrl {
     /// `link_guess`: 회선을 모를 때 가정 (바이트/초).
@@ -486,11 +502,13 @@ impl Ctrl {
             win_chunks: 0,
             win_wire: 0,
             win_wait: 0.0,
+            win_read: 0.0,
+            win_comp: 0.0,
             min_rtt: f64::INFINITY,
             raw_streak: 0,
             last_limit: None,
             last_net: None,
-            trusted_link: None,
+            trusted: Vec::new(),
         }
     }
 
@@ -500,9 +518,23 @@ impl Ctrl {
         self.stats.link_remembered = remembered;
     }
 
-    /// 다음 전송의 처음 추정으로 기억해도 될 회선 추정 (바이트/초). 회선·받는 쪽 판단이 2번 이상 있었을 때만.
+    /// 다음 전송의 처음 추정으로 기억해도 될 회선 추정 (바이트/초): 회선·받는 쪽 판단 구간들의 중간값.
+    /// 그런 구간이 2번 이상 있었을 때만.
     pub fn trusted_link(&self) -> Option<f64> {
-        (self.stats.win_link + self.stats.win_peer >= 2).then_some(self.trusted_link).flatten()
+        if self.stats.win_link + self.stats.win_peer < 2 || self.trusted.is_empty() {
+            return None;
+        }
+        let mut v = self.trusted.clone();
+        v.sort_by(|a, b| a.total_cmp(b));
+        let n = v.len();
+        Some(if n % 2 == 1 { v[n / 2] } else { (v[n / 2 - 1] + v[n / 2]) / 2.0 })
+    }
+
+    fn note_trusted(&mut self) {
+        if self.trusted.len() >= TRUSTED_KEEP {
+            self.trusted.remove(0);
+        }
+        self.trusted.push(self.link);
     }
 
     /// 데이터를 보내기 전(연결이 한가할 때)의 RTT (초). 회선에 쌓인 대기 시간을 재는 기준.
@@ -560,7 +592,8 @@ impl Ctrl {
     /// 청크 하나를 보낸 뒤 부른다.
     /// - `tried`: 압축을 시도한 코덱 (`Raw`면 시도 안 함), `sent`: 실제로 보낸 형식(95% 규칙으로 원본일 수 있음)
     /// - `orig`: 원본 길이, `compressed`: 압축 결과 길이(시도했을 때), `wire`: 실제로 보낸 길이
-    /// - `comp_secs`: 압축에 걸린 시간, `write_wait`: QUIC에 넘기며 기다린 시간
+    /// - `comp_secs`: 압축에 걸린 시간, `read_secs`: 파일을 열고 읽는 데 걸린 시간 (v0.5.3),
+    ///   `write_wait`: QUIC에 넘기며 기다린 시간
     /// - `net`: 판단 구간이 끝날 때만 부른다 — QUIC 상태 (못 읽으면 `None`)
     #[allow(clippy::too_many_arguments)]
     pub fn observe(
@@ -571,6 +604,7 @@ impl Ctrl {
         compressed: usize,
         wire: usize,
         comp_secs: f64,
+        read_secs: f64,
         write_wait: f64,
         net: impl FnOnce() -> Option<NetSample>,
     ) {
@@ -592,6 +626,8 @@ impl Ctrl {
         self.win_chunks += 1;
         self.win_wire += wire as u64;
         self.win_wait += write_wait;
+        self.win_read += read_secs;
+        self.win_comp += comp_secs;
         let wall = self.win_start.elapsed().as_secs_f64();
         if self.win_chunks >= EVERY && wall >= MIN_WINDOW_SECS {
             let measured = self.win_wire as f64 / wall;
@@ -608,23 +644,31 @@ impl Ctrl {
                 }
                 self.last_net = Some(n);
             }
-            let limit = classify(busy, measured, net, self.min_rtt, loss);
+            let mut limit = classify(busy, measured, net, self.min_rtt, loss);
+            if limit == Limit::Compute && self.win_read > self.win_comp {
+                // 안 기다렸는데 압축보다 읽기가 더 걸렸다 → 병목은 보내는 PC의 파일 읽기 (v0.5.3)
+                limit = Limit::Read;
+            }
             let bw = net.and_then(|n| n.bw_est).filter(|b| *b > 0.0);
             match limit {
                 Limit::Link => {
                     self.link = bw.unwrap_or(measured).max(1.0);
-                    self.trusted_link = Some(self.link);
+                    self.note_trusted();
                     self.stats.win_link += 1;
                 }
                 Limit::Peer => {
                     // 받는 쪽이 느려서 기다린 것 → 회선 추정을 낮추지 않는다 (v0.5.0은 여기서 15 Mbps로 착각).
                     self.link = bw.unwrap_or(self.link.max(measured)).max(1.0);
-                    self.trusted_link = Some(self.link);
+                    self.note_trusted();
                     self.stats.win_peer += 1;
                 }
                 Limit::Compute => {
                     self.link = (self.link.max(measured) * 2.0).min(LINK_CAP);
                     self.stats.win_compute += 1;
+                }
+                Limit::Read => {
+                    // 코덱을 바꿔도 안 빨라진다 → 회선 추정·코덱을 그대로 둔다.
+                    self.stats.win_read += 1;
                 }
                 Limit::Mid => {}
             }
@@ -637,6 +681,8 @@ impl Ctrl {
             self.win_chunks = 0;
             self.win_wire = 0;
             self.win_wait = 0.0;
+            self.win_read = 0.0;
+            self.win_comp = 0.0;
         }
     }
 
@@ -786,7 +832,7 @@ mod tests {
     fn feed(c: &mut Ctrl, n: usize, orig: usize, wire: usize, comp_secs: f64, wait: f64) {
         for _ in 0..n {
             let k = c.pick();
-            c.observe(k, k, orig, wire, wire, comp_secs, wait, || None);
+            c.observe(k, k, orig, wire, wire, comp_secs, 0.0, wait, || None);
         }
     }
 
@@ -816,7 +862,7 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(60));
         for _ in 0..8 {
             let k = c2.pick();
-            c2.observe(k, k, 131_072, 25_000, 25_000, 0.0003, 0.05, || None); // 4개 작업자 × 60ms 중 대부분 기다림
+            c2.observe(k, k, 131_072, 25_000, 25_000, 0.0003, 0.0, 0.05, || None); // 4개 작업자 × 60ms 중 대부분 기다림
         }
         let mbps = c2.link() * 8.0 / 1e6;
         assert!(mbps < 100.0, "아주 느린 회선으로 잼: {mbps:.1} Mbps");
@@ -837,7 +883,7 @@ mod tests {
             let k = c.pick();
             let j = c.ladder.iter().position(|x| *x == k).unwrap();
             let secs = 131_072.0 / (fake_probe().sp_c[j] / 10.0);
-            c.observe(k, k, 131_072, 25_000, 25_000, secs, 0.0, || None);
+            c.observe(k, k, 131_072, 25_000, 25_000, secs, 0.0, 0.0, || None);
         }
         c.link = 1e9 / 8.0;
         c.lv = c.best(c.link);
@@ -856,6 +902,56 @@ mod tests {
         let st = c.stats();
         assert!(st.link_remembered && (st.link_start_mbps.unwrap() - 1000.0).abs() < 1e-6);
         assert!(st.describe(None, true).contains("처음 회선 추정 1000 Mbps(지난 전송에서 기억)"));
+    }
+
+    #[test]
+    fn slow_file_reads_are_not_compute() {
+        // v0.5.3: 12/13 그날 첫 전송 — 쓰기 대기는 거의 없고, 압축(lz4·zstd 3)보다 파일 읽기(디스크·백신)가 오래 걸림.
+        // v0.5.2는 "압축 계산"으로 보고 회선 추정을 2배씩 올려 lz4로 내려갔다(3.16배). 이제는 "파일 읽기"로 보고 그대로 둔다.
+        let both = vec![CAP_LZ4.to_string(), CAP_ZSTD.to_string()];
+        let mut c = Ctrl::new(Mode::Auto, ladder_for(Mode::Auto, &both), 4, 100e6 / 8.0);
+        c.par = 4.0;
+        c.set_probe(fake_probe());
+        let before = (c.pick(), c.link());
+        for _ in 0..3 {
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            for _ in 0..8 {
+                let k = c.pick();
+                // 읽기 8 ms, 압축 0.3 ms, 쓰기 대기 0
+                c.observe(k, k, 131_072, 25_000, 25_000, 0.0003, 0.008, 0.0, || None);
+            }
+        }
+        let st = c.stats();
+        assert_eq!((st.win_read, st.win_compute), (3, 0), "{st:?}");
+        assert_eq!((c.pick(), c.link()), before, "읽기가 병목이면 코덱·회선 추정을 바꾸지 않는다");
+        assert_eq!(c.live().bottleneck.as_deref(), Some("파일 읽기"));
+        assert!(st.describe(None, true).contains("파일 읽기 3"), "{}", st.describe(None, true));
+        // 압축이 읽기보다 오래 걸리면 여전히 "압축 계산"
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        for _ in 0..8 {
+            let k = c.pick();
+            c.observe(k, k, 131_072, 25_000, 25_000, 0.004, 0.0002, 0.0, || None);
+        }
+        assert_eq!(c.stats().win_compute, 1);
+    }
+
+    #[test]
+    fn remembered_link_is_the_median_of_real_windows() {
+        // v0.5.3: v0.5.2는 마지막 회선 구간 값을 기억해서, 흐름이 줄어드는 끝부분(54 Mbps)이 들어갔다(12/13 세트 3).
+        let both = vec![CAP_LZ4.to_string(), CAP_ZSTD.to_string()];
+        let mut c = Ctrl::new(Mode::Auto, ladder_for(Mode::Auto, &both), 4, 100e6 / 8.0);
+        c.set_base_rtt(0.002);
+        for mbps in [90.0, 92.0, 91.0, 54.0] {
+            c.link = mbps * 1e6 / 8.0;
+            c.note_trusted();
+            c.stats.win_link += 1;
+        }
+        let got = c.trusted_link().unwrap() * 8.0 / 1e6;
+        assert!((got - 90.5).abs() < 1e-6, "{got}");
+        // 홀수 개면 가운데 값
+        c.link = 93e6 / 8.0;
+        c.note_trusted();
+        assert!((c.trusted_link().unwrap() * 8.0 / 1e6 - 91.0).abs() < 1e-6);
     }
 
     #[test]
@@ -907,7 +1003,7 @@ mod tests {
             for _ in 0..8 {
                 let k = c.pick();
                 // 4개 작업자 × 60 ms 동안 거의 기다림, 8청크 × 20 KB만 흘림 (≈ 21 Mbps)
-                c.observe(k, k, 131_072, 20_000, 20_000, 0.0003, 0.05, || Some(net));
+                c.observe(k, k, 131_072, 20_000, 20_000, 0.0003, 0.0, 0.05, || Some(net));
             }
         };
         // 받는 쪽이 느림: RTT 11 ms, 혼잡 창 넉넉 → 회선 추정 그대로, 무거운 코덱으로 가지 않음
@@ -928,10 +1024,10 @@ mod tests {
         let both = vec![CAP_LZ4.to_string(), CAP_ZSTD.to_string()];
         let mut c = Ctrl::new(Mode::Auto, ladder_for(Mode::Auto, &both), 4, 1e9 / 8.0);
         for _ in 0..RAW_STREAK {
-            c.observe(Codec::Raw, Codec::Raw, 131_072, 0, 131_072, 0.0, 0.0, || None);
+            c.observe(Codec::Raw, Codec::Raw, 131_072, 0, 131_072, 0.0, 0.0, 0.0, || None);
         }
         assert_eq!(c.live().codec, "원본(안 줄어듦)");
-        c.observe(Codec::Zstd(3), Codec::Zstd(3), 131_072, 20_000, 20_000, 0.001, 0.0, || None);
+        c.observe(Codec::Zstd(3), Codec::Zstd(3), 131_072, 20_000, 20_000, 0.001, 0.0, 0.0, || None);
         assert_eq!(c.live().codec, "zstd 3");
     }
 
