@@ -20,3 +20,14 @@ anyhow.workspace = true
 clap.workspace = true
 tracing-subscriber.workspace = true
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
+# `p2ps bench`(v0.5.6) 전용: 전송에는 아직 쓰지 않는 2단계 후보 코덱의 속도를 잰다.
+# zstd는 코어와 같은 버전(스트림 문맥 시험용 raw API), brotli는 순수 Rust, xz는 C liblzma를 정적으로(bindgen 없이).
+zstd = { version = "0.14", default-features = false }
+brotli = "9.1"
+liblzma = { version = "0.4.9", default-features = false, features = ["static"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Registry", "Win32_System_Power"] }
+
+[dev-dependencies]
+tempfile = "3"

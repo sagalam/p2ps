@@ -122,6 +122,28 @@ impl Log {
         }
     }
 
+    /// 화면에만 상태 한 줄 (같은 줄에 덮어쓴다, 로그 파일에는 안 남김). `bench`용.
+    pub fn status(&self, line: &str) {
+        let mut g = self.inner.lock().expect("lock");
+        let pad = g.last_progress.chars().count().saturating_sub(line.chars().count());
+        print!("\r{line}{}", " ".repeat(pad));
+        let _ = std::io::stdout().flush();
+        g.progress_shown = true;
+        g.last_progress = line.to_string();
+    }
+
+    /// 상태 줄을 지우고 그 자리에 한 줄 쓴다(화면·로그 파일). 상태 줄은 다시 띄우지 않는다. `bench`용.
+    pub fn say_over(&self, line: &str) {
+        let mut g = self.inner.lock().expect("lock");
+        if g.progress_shown {
+            print!("\r{}\r", " ".repeat(g.last_progress.chars().count() + 4));
+            g.progress_shown = false;
+        }
+        g.last_progress.clear();
+        println!("{line}");
+        Self::write_file(&mut g, line);
+    }
+
     /// 진행률 한 줄 (같은 줄에 덮어쓴다). 로그 파일에는 2초마다 남는다.
     pub fn progress(&self, line: &str) {
         let mut g = self.inner.lock().expect("lock");

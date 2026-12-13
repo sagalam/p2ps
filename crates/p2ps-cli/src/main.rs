@@ -4,6 +4,7 @@
 //! p2ps send 파일.zip            보내는 PC(SP): 티켓을 출력하고 승인을 기다린다
 //! p2ps receive <티켓>           받는 PC(RP): 확인 코드를 보여 주고 파일을 받는다
 //! p2ps id                       이 PC의 기기 ID
+//! p2ps bench <폴더>             이 PC의 압축·풀기 속도 재기 (v0.5.6, 네트워크 안 씀)
 //! ```
 //!
 //! 압축(v0.5.0~): 기본 `--compress auto`(회선·CPU를 재서 lz4·zstd 중 자동). `off`면 보내지도 받지도 않는다.
@@ -16,6 +17,7 @@
 //!
 //! 종료 코드: 0 성공 · 1 오류 · 2 일부 실패·거절·받지 않음 · 130 Ctrl+C
 
+mod bench;
 mod log;
 mod ui;
 
@@ -75,6 +77,24 @@ enum Cmd {
         yes: bool,
         #[command(flatten)]
         common: Common,
+    },
+    /// 이 PC가 압축하고 푸는 속도를 잰다 (네트워크를 쓰지 않음). 시험 세트 폴더를 주면 하위 폴더마다 잰다.
+    Bench {
+        /// 잴 폴더나 파일 (예: 시험 세트 폴더 p2ps_test)
+        #[arg(required = true)]
+        paths: Vec<PathBuf>,
+        /// 작업자 수 (기본: min(4, 논리 코어 수) — 전송과 같음)
+        #[arg(long)]
+        threads: Option<usize>,
+        /// 빠르게: 파일 4개 중 1개만
+        #[arg(long)]
+        quick: bool,
+        /// 결과 파일을 저장할 폴더 (기본: 지금 폴더)
+        #[arg(long, default_value = ".")]
+        log_dir: PathBuf,
+        /// 결과 파일을 만들지 않기
+        #[arg(long)]
+        no_log: bool,
     },
     /// 이 PC의 기기 ID와 키 파일 위치를 보여 준다.
     Id {
@@ -151,6 +171,17 @@ fn main() {
         std::process::exit(2);
     }
     let cli = Cli::parse();
+    // bench는 네트워크·tokio 없이 바로 돈다.
+    if let Cmd::Bench { paths, threads, quick, log_dir, no_log } = cli.cmd {
+        let code = match bench::run(bench::Opts { paths, threads, quick, log_dir, no_log }) {
+            Ok(code) => code,
+            Err(e) => {
+                eprintln!("\n오류: {e:#}");
+                1
+            }
+        };
+        std::process::exit(code);
+    }
     let filter = std::env::var("P2PS_LOG").unwrap_or_else(|_| "error".into());
     let _ = tracing_subscriber::fmt().with_env_filter(filter).with_writer(std::io::stderr).try_init();
 
@@ -171,6 +202,7 @@ async fn run(cli: Cli) -> Result<i32> {
     match cli.cmd {
         Cmd::Send { files, common } => cmd_send(files, common).await,
         Cmd::Receive { ticket, out, yes, common } => cmd_receive(ticket, out, yes, common).await,
+        Cmd::Bench { .. } => unreachable!("main에서 먼저 처리"),
         Cmd::Id { common } => {
             let (key, path) = load_key(&common)?;
             println!("기기 ID : {}", key.public());

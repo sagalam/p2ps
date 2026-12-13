@@ -72,7 +72,7 @@ fn quote_if_needed(a: &str) -> String {
 /// - `p2ps.exe p2ps receive endpoint…` — 화면의 `p2ps receive …`를 붙이면서 `p2ps`가 두 번 들어감
 pub fn command_fix_hint(args: &[String]) -> Option<(&'static str, String)> {
     let first = args.get(1)?;
-    if matches!(first.as_str(), "send" | "receive" | "id" | "help") || first.starts_with('-') {
+    if matches!(first.as_str(), "send" | "receive" | "id" | "bench" | "help") || first.starts_with('-') {
         return None;
     }
     let ticket_pos = args.iter().skip(1).position(|a| net::looks_like_ticket(a))? + 1;
@@ -104,6 +104,7 @@ pub fn print_double_click_help() {
     println!("이 프로그램은 PowerShell이나 명령 프롬프트에서 실행해요.\n");
     println!("  보내기:  {exe} send 파일이름");
     println!("  받기  :  보내는 PC 화면에 나온 \"{exe} receive …\" 한 줄을 통째로 붙여 넣기");
+    println!("  압축 속도 재기:  {exe} bench 시험세트폴더");
     println!("  도움말:  {exe} --help\n");
     println!("이 폴더에서 PowerShell을 열려면: 탐색기 주소창에 powershell 입력 후 엔터\n");
     print!("엔터를 누르면 닫혀요...");

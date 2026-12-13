@@ -2972,6 +2972,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "liblzma"
+version = "0.4.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aa980ea6744074a5b5e0ac6b164aca94fc970121869b3e78ae12a2b0097dbea7"
+dependencies = [
+ "liblzma-sys",
+]
+
+[[package]]
+name = "liblzma-sys"
+version = "0.4.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ea5e526acedfc1ec9b7172b6705bc9d6434e1f1b51e9708e6cd6f3370f344342"
+dependencies = [
+ "cc",
+ "libc",
+ "pkg-config",
+]
+
+[[package]]
 name = "libm"
 version = "0.2.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3779,20 +3799,25 @@ dependencies = [
 
 [[package]]
 name = "p2ps-cli"
-version = "0.5.5"
+version = "0.5.6"
 dependencies = [
  "anyhow",
+ "brotli",
  "chrono",
  "clap",
  "iroh",
+ "liblzma",
  "p2ps-core",
+ "tempfile",
  "tokio",
  "tracing-subscriber",
+ "windows-sys 0.61.2",
+ "zstd",
 ]
 
 [[package]]
 name = "p2ps-core"
-version = "0.5.5"
+version = "0.5.6"
 dependencies = [
  "anyhow",
  "blake3",
@@ -3814,7 +3839,7 @@ dependencies = [
 
 [[package]]
 name = "p2ps-desktop"
-version = "0.5.5"
+version = "0.5.6"
 dependencies = [
  "anyhow",
  "chrono",
