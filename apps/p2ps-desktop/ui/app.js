@@ -1058,8 +1058,10 @@ on('confirm-close', () => {
 });
 
 // 파일 끌어다 놓기 (창 전체)
+// v0.5.5: 보내기·받기 완료 화면(과 오류 화면)에서도 바로 끌어다 놓아 보낼 수 있다.
+const DROP_START = ['home', 'done', 'error'];
 on('drag', (p) => {
-  const canTake = S.screen === 'home' || (S.screen === 'send' && !S.approved);
+  const canTake = (DROP_START.includes(S.screen) && S.sid === null) || (S.screen === 'send' && !S.approved);
   if (p.kind === 'enter') {
     $('drop-overlay').hidden = !canTake;
     $('dropzone').classList.toggle('over', canTake && S.screen === 'home');
@@ -1070,13 +1072,30 @@ on('drag', (p) => {
     $('drop-overlay').hidden = true;
     $('dropzone').classList.remove('over');
     if (!p.paths.length) return;
-    if (S.screen === 'home') startSend(p.paths);
+    if (DROP_START.includes(S.screen) && S.sid === null) startSend(p.paths);
     else if (S.screen === 'send' && !S.approved) addFiles(p.paths);
     else toast('지금은 파일을 더할 수 없어요.');
   }
 });
 
 // ───────────── 버튼 ─────────────
+
+/** 왼쪽 위 로고·이름 → 처음 화면 (v0.5.5).
+ *  - 주고받는 중(전송 화면)에는 그만두지 않고 알려만 준다.
+ *  - 보내기·받기 준비 화면(아직 데이터가 안 오갈 때)은 그 세션을 그만두고 처음 화면으로 (그만두기 버튼과 같음).
+ *  - 설정·완료·오류 화면은 바로 처음 화면으로. 설정은 바꿀 때마다 이미 저장돼 있다. */
+function logoHome() {
+  if (S.screen === 'firstrun') return;
+  if (!$('modal-record').hidden) closeRecord();
+  if (!$('modal-trust-add').hidden) closeTrustAdd();
+  if (S.sid !== null) {
+    if (S.screen === 'transfer') { toast('주고받는 중이에요. 그만두려면 [그만두기]를 눌러 주세요.'); return; }
+    invoke('cancel', { id: S.sid }); // 'canceled' 이벤트가 처음 화면으로 보낸다
+    return;
+  }
+  if (S.screen === 'home') { $('main').scrollTop = 0; return; }
+  show('home');
+}
 
 function wire() {
   $('firstrun-ok').addEventListener('click', () => { show('home'); startNetwork(true); });
@@ -1123,6 +1142,13 @@ function wire() {
   });
 
   $('done-home').addEventListener('click', () => show('home'));
+  $('brand-home').addEventListener('click', logoHome);
+  for (const b of document.querySelectorAll('[data-pv]')) b.addEventListener('click', () => { S.pvMode = b.dataset.pv; renderPreview(); });
+  WING_MQ.addEventListener('change', () => { applyLayout(); renderPreview(); });
+  if (window.ResizeObserver) {
+    let lastW = 0;
+    new ResizeObserver(() => { const w = $('pv-frame').clientWidth; if (w && w !== lastW) { lastW = w; renderPreview(); } }).observe($('pv-frame'));
+  }
   $('error-home').addEventListener('click', () => show('home'));
 
   $('close-no').addEventListener('click', () => { $('modal-close').hidden = true; invoke('keep_open'); });
@@ -1222,8 +1248,12 @@ function showTab(name) {
     if (on) $('settings-title').textContent = t.textContent.trim();
   }
   for (const p of document.querySelectorAll('.settings-panel')) p.hidden = p.dataset.panel !== name;
-  document.querySelector('.settings-content').scrollTop = 0;
+  const content = document.querySelector('.settings-content');
+  content.scrollTop = 0;
+  // v0.5.5: 메인 화면 탭은 오른쪽에 미리보기를 두므로 더 넓게
+  content.classList.toggle('wide', name === 'home');
   if (name === 'xfer') renderBenchTargets();
+  if (name === 'home') requestAnimationFrame(renderPreview);
 }
 
 function openSettings() {
@@ -1244,6 +1274,7 @@ function openSettings() {
   renderLayoutEditor();
   renderBench();
   show('settings');
+  requestAnimationFrame(renderPreview);
   return true;
 }
 
@@ -1648,18 +1679,25 @@ function wirePrefs() {
 // ───────────── 메인 화면 칸 (프리셋 + 사용자 지정) ─────────────
 
 const WIDGETS = { send: '파일 보내기', recv: '파일 받기', recent: '최근 전송', nearby: '주변 기기', trusted: '신뢰하는 기기', thispc: '이 PC' };
+// 칸 자리 (v0.5.5): 가운데(반/전체) 또는 양옆 날개. 날개는 창이 넓을 때만 보이고, 좁으면 가운데 맨 아래로 들어간다.
+// 프리셋 w: [칸, 자리] — 자리 0 = 가운데 반, 1 = 가운데 전체, 'L' = 왼쪽 날개, 'R' = 오른쪽 날개
 const PRESETS = [
   { id: 'basic', name: '기본', desc: '보내기·받기 + 최근 전송', w: [['send', 0], ['recv', 0], ['recent', 1]] },
   { id: 'quick', name: '빠른 보내기', desc: '주변·신뢰하는 기기에서 바로', w: [['nearby', 0], ['trusted', 0], ['send', 0], ['recv', 0], ['recent', 1]] },
   { id: 'receiver', name: '받는 PC', desc: '부스 받는 쪽: 받기·이 PC·기록', w: [['recv', 0], ['thispc', 0], ['recent', 1]] },
   { id: 'simple', name: '간단', desc: '보내기·받기만', w: [['send', 0], ['recv', 0]] },
   { id: 'all', name: '전부', desc: '모든 칸', w: [['send', 0], ['recv', 0], ['nearby', 0], ['trusted', 0], ['thispc', 0], ['recent', 1]] },
+  { id: 'wide', name: '넓은 화면', desc: '양옆에 기기 목록·이 PC (최대화용)', w: [['send', 0], ['recv', 0], ['recent', 1], ['trusted', 'L'], ['nearby', 'L'], ['thispc', 'R']] },
+  { id: 'wide-log', name: '넓은 화면 · 기록 옆', desc: '오른쪽에 최근 전송 (최대화용)', w: [['send', 0], ['recv', 0], ['trusted', 0], ['nearby', 0], ['thispc', 'L'], ['recent', 'R']] },
 ];
+const PLACES = { main: 'main', left: 'left', right: 'right' };
+// 날개를 보일 창 너비 (CSS와 같은 값). 가운데 1016px + 양옆 날개(최소 240px)·간격
+const WING_MQ = window.matchMedia('(min-width: 1560px)');
 
 function presetLayout(id) {
   const p = PRESETS.find((x) => x.id === id) || PRESETS[0];
-  const widgets = p.w.map(([wid, wide]) => ({ id: wid, on: true, wide: !!wide }));
-  for (const wid of Object.keys(WIDGETS)) if (!widgets.some((w) => w.id === wid)) widgets.push({ id: wid, on: false, wide: false });
+  const widgets = p.w.map(([wid, at]) => ({ id: wid, on: true, wide: at === 1, place: at === 'L' ? 'left' : at === 'R' ? 'right' : 'main' }));
+  for (const wid of Object.keys(WIDGETS)) if (!widgets.some((w) => w.id === wid)) widgets.push({ id: wid, on: false, wide: false, place: 'main' });
   return { preset: p.id, widgets };
 }
 
@@ -1671,44 +1709,61 @@ function currentLayout() {
   for (const w of l.widgets) {
     if (!WIDGETS[w.id] || seen.has(w.id)) continue;
     seen.add(w.id);
-    widgets.push({ id: w.id, on: !!w.on, wide: !!w.wide });
+    widgets.push({ id: w.id, on: !!w.on, wide: !!w.wide, place: PLACES[w.place] || 'main' });
   }
-  for (const wid of Object.keys(WIDGETS)) if (!seen.has(wid)) widgets.push({ id: wid, on: false, wide: false });
+  for (const wid of Object.keys(WIDGETS)) if (!seen.has(wid)) widgets.push({ id: wid, on: false, wide: false, place: 'main' });
   return { preset: l.preset || 'custom', widgets };
 }
 
 /** 칸 배치가 어느 프리셋과 똑같으면 그 이름, 아니면 custom. */
 function matchPreset(widgets) {
-  const key = (ws) => ws.filter((w) => w.on).map((w) => `${w.id}:${w.wide ? 1 : 0}`).join(',');
+  const key = (ws) => ws.filter((w) => w.on).map((w) => `${w.id}:${w.place === 'main' ? (w.wide ? 1 : 0) : w.place}`).join(',');
   const k = key(widgets);
   const hit = PRESETS.find((p) => key(presetLayout(p.id).widgets) === k);
   return hit ? hit.id : 'custom';
 }
 
-function applyLayout() {
-  const l = currentLayout();
-  const dash = $('dash');
-  const visible = l.widgets.filter((w) => w.on);
+/** 레이아웃을 자리별로 나눈다. wings = 날개를 보일지(창이 넓고 날개 칸이 있을 때). 좁으면 날개 칸은 가운데 맨 아래(반 너비). */
+function arrange(l, wide) {
+  const on = l.widgets.filter((w) => w.on);
+  const wingsOn = wide && on.some((w) => w.place !== 'main');
+  const center = on.filter((w) => w.place === 'main' || !wingsOn).map((w) => ({ ...w, wide: w.place === 'main' ? w.wide : false }));
+  // 날개 칸이 가운데로 들어오면 맨 아래로 (왼쪽 → 오른쪽 순)
+  if (!wingsOn) center.sort((a, b) => (a.place === 'main' ? 0 : a.place === 'left' ? 1 : 2) - (b.place === 'main' ? 0 : b.place === 'left' ? 1 : 2));
   // 반 너비 칸이 줄에 혼자 남으면 그 줄을 다 쓴다.
   let col = 0;
   const lonely = new Set();
-  visible.forEach((w, i) => {
+  center.forEach((w, i) => {
     if (w.wide) { col = 0; return; }
     if (col === 0) {
-      const next = visible[i + 1];
+      const next = center[i + 1];
       if (!next || next.wide) lonely.add(w.id);
       col = 1;
     } else col = 0;
   });
-  for (const w of l.widgets) {
-    const node = dash.querySelector(`[data-widget="${w.id}"]`);
-    if (!node) continue;
-    node.hidden = !w.on;
-    node.classList.toggle('wide', w.wide || lonely.has(w.id));
-    dash.append(node);
+  return {
+    wingsOn,
+    center: center.map((w) => ({ id: w.id, wide: w.wide || lonely.has(w.id) })),
+    left: wingsOn ? on.filter((w) => w.place === 'left').map((w) => w.id) : [],
+    right: wingsOn ? on.filter((w) => w.place === 'right').map((w) => w.id) : [],
+  };
+}
+
+function applyLayout() {
+  const l = currentLayout();
+  const dash = $('dash');
+  const a = arrange(l, WING_MQ.matches);
+  $('screen-home').classList.toggle('has-wings', a.wingsOn);
+  const node = (id) => document.querySelector(`[data-widget="${id}"]`);
+  for (const w of l.widgets) { const n = node(w.id); if (n) n.hidden = !w.on; }
+  for (const c of a.center) { const n = node(c.id); if (!n) continue; n.classList.toggle('wide', c.wide); dash.append(n); }
+  for (const [side, ids] of [['wing-left', a.left], ['wing-right', a.right]]) {
+    for (const id of ids) { const n = node(id); if (n) { n.classList.remove('wide'); $(side).append(n); } }
   }
+  // 꺼진 칸은 가운데로 돌려놓는다 (날개에 남지 않게)
+  for (const w of l.widgets) if (!w.on) { const n = node(w.id); if (n && n.parentElement !== dash) dash.append(n); }
   let empty = dash.querySelector('.dash-empty');
-  if (!visible.length) {
+  if (!a.center.length && !a.left.length && !a.right.length) {
     if (!empty) {
       empty = el('div', { class: 'dash-empty' }, '보이는 칸이 없어요. ', el('button', { type: 'button', class: 'btn ghost sm', text: '메인 화면 꾸미기', onclick: () => { if (openSettings()) showTab('home'); } }));
       dash.append(empty);
@@ -1725,6 +1780,17 @@ async function setLayout(widgets, preset) {
   await savePrefs({ layout });
 }
 
+/** 프리셋 카드의 작은 그림. 날개가 있으면 양옆 세로줄. */
+function miniOf(widgets) {
+  const on = widgets.filter((w) => w.on);
+  const glyph = (w) => el('i', { class: `${w.id}${w.place === 'main' && w.wide ? ' w' : ''}` });
+  if (!on.some((w) => w.place !== 'main')) return el('div', { class: 'mini', 'aria-hidden': 'true' }, ...on.map(glyph));
+  return el('div', { class: 'mini has-w', 'aria-hidden': 'true' },
+    el('div', { class: 'mini-col' }, ...on.filter((w) => w.place === 'left').map(glyph)),
+    el('div', { class: 'mini-mid' }, ...on.filter((w) => w.place === 'main').map(glyph)),
+    el('div', { class: 'mini-col' }, ...on.filter((w) => w.place === 'right').map(glyph)));
+}
+
 function renderLayoutEditor() {
   const l = currentLayout();
   const grid = $('preset-grid');
@@ -1732,9 +1798,8 @@ function renderLayoutEditor() {
   const cards = [...PRESETS, { id: 'custom', name: '사용자 지정', desc: '아래에서 직접 고른 배치' }];
   for (const p of cards) {
     const ws = p.id === 'custom' ? l.widgets : presetLayout(p.id).widgets;
-    const mini = el('div', { class: 'mini', 'aria-hidden': 'true' }, ...ws.filter((w) => w.on).map((w) => el('i', { class: `${w.id}${w.wide ? ' w' : ''}` })));
     const card = el('button', { type: 'button', class: 'preset', role: 'radio', 'aria-checked': String(l.preset === p.id), 'data-preset': p.id },
-      mini, el('span', { class: 'preset-name', text: p.name }), el('span', { class: 'preset-desc', text: p.desc }));
+      miniOf(ws), el('span', { class: 'preset-name', text: p.name }), el('span', { class: 'preset-desc', text: p.desc }));
     if (p.id === 'custom') card.addEventListener('click', () => setLayout(l.widgets, 'custom'));
     else card.addEventListener('click', () => setLayout(presetLayout(p.id).widgets, p.id));
     grid.append(card);
@@ -1745,18 +1810,66 @@ function renderLayoutEditor() {
     const on = el('input', { type: 'checkbox', 'aria-label': `${WIDGETS[w.id]} 보이기` });
     on.checked = w.on;
     on.addEventListener('change', () => { const ws = currentLayout().widgets; ws[i].on = on.checked; setLayout(ws); });
-    const width = el('select', { 'aria-label': `${WIDGETS[w.id]} 너비` }, el('option', { value: 'half', text: '반' }), el('option', { value: 'wide', text: '전체' }));
-    width.value = w.wide ? 'wide' : 'half';
-    width.disabled = !w.on;
-    width.addEventListener('change', () => { const ws = currentLayout().widgets; ws[i].wide = width.value === 'wide'; setLayout(ws); });
+    const place = el('select', { class: 'place', 'aria-label': `${WIDGETS[w.id]} 자리` },
+      el('option', { value: 'half', text: '가운데 · 반' }), el('option', { value: 'wide', text: '가운데 · 전체' }),
+      el('option', { value: 'left', text: '왼쪽 날개' }), el('option', { value: 'right', text: '오른쪽 날개' }));
+    place.value = w.place === 'main' ? (w.wide ? 'wide' : 'half') : w.place;
+    place.disabled = !w.on;
+    place.addEventListener('change', () => {
+      const ws = currentLayout().widgets;
+      const v = place.value;
+      ws[i].place = v === 'left' || v === 'right' ? v : 'main';
+      ws[i].wide = v === 'wide';
+      setLayout(ws);
+    });
     const move = (d) => () => { const ws = currentLayout().widgets; const j = i + d; [ws[i], ws[j]] = [ws[j], ws[i]]; setLayout(ws); };
     ul.append(el('li', { class: `widget-item${w.on ? '' : ' off'}` },
       el('label', { class: 'check', style: 'padding:0' }, on),
       el('span', { class: 'widget-name', text: WIDGETS[w.id] }),
-      width,
+      place,
       el('button', { type: 'button', class: 'mv', text: '↑', title: '위로', 'aria-label': `${WIDGETS[w.id]} 위로`, disabled: i === 0, onclick: move(-1) }),
       el('button', { type: 'button', class: 'mv', text: '↓', title: '아래로', 'aria-label': `${WIDGETS[w.id]} 아래로`, disabled: i === l.widgets.length - 1, onclick: move(1) })));
   });
+  renderPreview();
+}
+
+// ───────────── 메인 화면 미리보기 (v0.5.5) ─────────────
+// 실제 칸을 복제해(아이디는 지움, 누를 수 없게) 가상 창 너비에 놓고 줄여서 보여 준다.
+
+const PV_WIDTH = { wide: 1840, narrow: 1100 };
+
+function renderPreview() {
+  const stage = $('pv-stage');
+  const frame = $('pv-frame');
+  if (!stage || !frame || S.screen !== 'settings') return;
+  const mode = S.pvMode || (WING_MQ.matches ? 'wide' : 'narrow');
+  for (const b of document.querySelectorAll('[data-pv]')) b.setAttribute('aria-selected', String(b.dataset.pv === mode));
+  const vw = PV_WIDTH[mode];
+  const a = arrange(currentLayout(), mode === 'wide');
+  const clone = (id, wide) => {
+    const src = document.querySelector(`#screen-home [data-widget="${id}"]`);
+    if (!src) return null;
+    const c = src.cloneNode(true);
+    for (const n of [c, ...c.querySelectorAll('[id],[for]')]) { n.removeAttribute('id'); n.removeAttribute('for'); }
+    c.hidden = false;
+    c.classList.toggle('wide', !!wide);
+    return c;
+  };
+  const dash = el('div', { class: 'dash' }, ...a.center.map((c) => clone(c.id, c.wide)).filter(Boolean));
+  if (!a.center.length && !a.left.length && !a.right.length) dash.append(el('div', { class: 'dash-empty', text: '보이는 칸이 없어요.' }));
+  const scr = el('div', { class: `screen home-shell${a.wingsOn ? ' has-wings' : ''}` },
+    el('div', { class: 'home-grid' },
+      el('aside', { class: 'wing wing-left' }, ...a.left.map((id) => clone(id)).filter(Boolean)),
+      el('div', { class: 'home-center' }, el('div', { class: 'dash-head', style: 'height:26px' }), dash),
+      el('aside', { class: 'wing wing-right' }, ...a.right.map((id) => clone(id)).filter(Boolean))));
+  stage.style.width = `${vw}px`;
+  stage.replaceChildren(scr);
+  const scale = frame.clientWidth / vw;
+  stage.style.transform = `scale(${scale})`;
+  frame.style.height = `${Math.min(Math.max(stage.scrollHeight * scale, 120), 560)}px`;
+  $('pv-note').textContent = mode === 'wide'
+    ? (a.wingsOn ? '최대화한 넓은 창이에요. 날개 칸은 이렇게 양옆에 보여요.' : '최대화한 넓은 창이에요. 날개에 놓은 칸이 없어요.')
+    : '보통 크기 창이에요. 날개에 놓은 칸은 가운데 맨 아래로 들어가요.';
 }
 
 /** 주변 기기·신뢰하는 기기·이 PC 칸. */

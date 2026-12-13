@@ -445,6 +445,14 @@ fn summarize(log: &Log, report: &Report, tracker: &PathTracker, sending: bool) -
     }
     let ok = report.all_ok();
     log.say(if ok { "모든 파일이 해시까지 일치해요." } else { "일부 파일이 실패했어요." });
+    // v0.5.5: 받는 쪽 "끝에서 한꺼번에"는 결과를 보여 준 다음에 파일 핸들을 한꺼번에 닫는다(백신 검사는 그때부터).
+    // CLI는 끝나기 전에 닫기를 기다려 그 시간을 남긴다.
+    if report.closing.files() > 0 {
+        match report.closing.wait(Duration::from_secs(120)) {
+            Some(t) => log.say(&t),
+            None => log.say("완료 뒤 한꺼번에 닫기가 2분 안에 안 끝났어요 (프로그램이 끝나면 닫혀요)."),
+        }
+    }
     ok
 }
 

@@ -87,6 +87,9 @@ pub struct Report {
     pub send_phase: Option<Duration>,
     /// SP: 보내는 쪽 단계별 시간 (v0.5.3).
     pub send_steps: Option<SendSteps>,
+    /// RP: "완료" 뒤로 미룬 2단계 닫기 (v0.5.5, "끝에서 한꺼번에"만). 결과를 보여 준 다음 `start()`로 시작하고,
+    /// `wait()`가 끝났을 때 로그 한 줄을 돌려준다. 아무도 시작하지 않고 버려지면 그 자리에서 닫는다.
+    pub closing: Closing,
 }
 
 /// 받은 파일 마무리 방식 (v0.5.3). 앱 "전송 방식" 탭·CLI `--finish`에서 고른다.
@@ -194,7 +197,7 @@ pub struct RecvSteps {
     /// 끝에서 기다림 (v0.5.4에서 둘로 나눔 — v0.5.3의 "끝에서 기다림"은 둘이 섞여 마무리 전체와 거의 같은 값이었다):
     /// - `fin_early_last`: 데이터가 끝난 뒤 받는 중 작업(저장 확정 등)이 마지막 파일까지 끝난 시각 (벽시계).
     /// - `fin_early_wait`: 파일마다 자리를 얻은 뒤 받는 중 작업을 기다린 시간 합계.
-    /// - `fin_seat`: 동시 마무리 자리(8개)를 기다린 시간 합계.
+    /// - `fin_seat`: 동시 마무리 자리(8개)를 기다린 시간 — v0.5.5부터 **가장 오래 기다린 파일**의 값(합계는 289개를 다 더해 39초처럼 커 보였다).
     pub fin_early_last: Duration,
     pub fin_early_wait: Duration,
     pub fin_seat: Duration,
@@ -207,6 +210,9 @@ pub struct RecvSteps {
     pub fin_close: Duration,
     /// 한꺼번에 닫기 단계 전체 (벽시계, v0.5.4 "끝에서 한꺼번에"만).
     pub fin_close_wall: Duration,
+    /// 2단계 닫기를 "완료" 뒤로 미뤘는지 (v0.5.5). 그러면 이 결과에는 닫기 시간이 없고,
+    /// 닫기가 끝난 뒤 `Closing::wait`가 따로 한 줄을 돌려준다.
+    pub close_deferred: usize,
     /// 미리 못 해서 끝에서 한 파일 수와 단계별 합계.
     pub late_files: usize,
     pub late_sync: Duration,
@@ -246,7 +252,7 @@ impl RecvSteps {
             }
         }
         parts.push(format!(
-            "끝에서 기다림: 받는 중 작업 {}초(마지막 파일까지) · 자리 {}초(합계)",
+            "끝에서 기다림: 받는 중 작업 {}초(마지막 파일까지) · 자리 최대 {}초",
             s(self.fin_early_last),
             s(self.fin_seat)
         ));
@@ -262,7 +268,9 @@ impl RecvSteps {
             // v0.5.4 두 단계: ① 이름 바꾸기(아무것도 안 닫음) → ② 한꺼번에 닫기
             FinishMode::End => {
                 parts.push(format!("1단계 이름 바꾸기 {}초(이름 바꾸기 합계 {}초)", s(self.fin_rename_wall), s(self.fin_rename)));
-                if self.fin_close_files > 0 {
+                if self.close_deferred > 0 {
+                    parts.push(format!("2단계 한꺼번에 닫기 {}개: \"완료\" 뒤에", self.close_deferred));
+                } else if self.fin_close_files > 0 {
                     parts.push(format!(
                         "2단계 한꺼번에 닫기 {}개 {}초(합계 {}초, 파일당 {:.1} ms)",
                         self.fin_close_files,
@@ -1117,6 +1125,7 @@ impl StepClock {
             fin_close_files: self.fin_close_files.load(Ordering::Relaxed),
             fin_close: Self::get(&self.fin_close),
             fin_close_wall: Self::get(&self.fin_close_wall),
+            close_deferred: 0,
             late_files: self.late_files.load(Ordering::Relaxed),
             late_sync: Self::get(&self.late_sync),
             late_motw: Self::get(&self.late_motw),
@@ -1477,6 +1486,126 @@ fn finish_file(
     Ok((Some(final_path), held.filter(|h| !h.is_empty())))
 }
 
+/// "완료" 뒤로 미룬 닫기 (v0.5.5).
+///
+/// v0.5.4 실측(12/13 16:09, Defender CSV): 2단계에서 닫자마자 내용 검사 약 230개가 한꺼번에 시작해 CPU를 차지했고,
+/// 남은 닫기(파일당 3.9~18.6 ms)와 결과 로그 쓰기가 밀려 받는 쪽 완료 화면만 0.2~0.9초 늦었다(보내는 쪽은 이미 완료).
+/// 이제 받는 쪽도 1단계(이름 바꾸기·VERIFIED)까지를 "완료"로 보고, 닫기는 결과를 보여 준 뒤 시작한다.
+/// 바뀌지 않는 것: 파일 내용·저장 확정·이름·출처 표시(만들 때 이미 붙음)·검사 횟수와 대상.
+/// 닫기가 끝나기 전에 앱이 그 파일을 열려고 하면 `wait_background_closes`로 먼저 기다린다(검사가 시작된 뒤에 열리게).
+#[derive(Clone, Default)]
+pub struct Closing(Option<Arc<ClosingInner>>);
+
+struct ClosingInner {
+    files: usize,
+    held: Mutex<Option<Vec<Held>>>,
+    clock: Arc<StepClock>,
+    result: Mutex<Option<String>>,
+    cv: std::sync::Condvar,
+}
+
+/// 아직 안 끝난 "완료 뒤 닫기" 수 (앱의 [열기]·[보기]·폴더 열기가 기다린다).
+static PENDING_CLOSES: Mutex<usize> = Mutex::new(0);
+static PENDING_CV: std::sync::Condvar = std::sync::Condvar::new();
+
+impl std::fmt::Debug for Closing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.0 {
+            None => f.write_str("Closing(None)"),
+            Some(c) => write!(f, "Closing({} files, done={})", c.files, c.result.lock().map(|r| r.is_some()).unwrap_or(false)),
+        }
+    }
+}
+
+impl Closing {
+    fn new(held: Vec<Held>, clock: Arc<StepClock>) -> Self {
+        if held.is_empty() {
+            return Self(None);
+        }
+        *PENDING_CLOSES.lock().expect("pending") += 1;
+        Self(Some(Arc::new(ClosingInner {
+            files: held.len(),
+            held: Mutex::new(Some(held)),
+            clock,
+            result: Mutex::new(None),
+            cv: std::sync::Condvar::new(),
+        })))
+    }
+
+    /// 닫을 파일 수 (없으면 0).
+    pub fn files(&self) -> usize {
+        self.0.as_ref().map_or(0, |c| c.files)
+    }
+
+    /// 뒤에서 닫기 시작 (여러 번 불러도 한 번만).
+    pub fn start(&self) {
+        let Some(c) = &self.0 else { return };
+        let Some(held) = c.held.lock().expect("held").take() else { return };
+        let c = c.clone();
+        let spawned = std::thread::Builder::new().name("p2ps-close".into()).spawn({
+            let c = c.clone();
+            move || c.finish(held)
+        });
+        if let Err(e) = spawned {
+            // 스레드를 못 만들면 여기서 닫는다 (핸들은 위 클로저와 함께 이미 놓였다).
+            tracing::warn!("닫기 스레드를 못 만들었어요: {e}");
+            c.done("완료 뒤 한꺼번에 닫기: 스레드를 못 만들어 바로 닫음".into());
+        }
+    }
+
+    /// 닫기가 끝날 때까지 기다린다(필요하면 시작). 끝나면 로그 한 줄, 시간 안에 안 끝나면 None.
+    pub fn wait(&self, timeout: Duration) -> Option<String> {
+        let c = self.0.as_ref()?;
+        self.start();
+        let g = c.result.lock().expect("result");
+        let (g, _) = c.cv.wait_timeout_while(g, timeout, |r| r.is_none()).expect("cv");
+        g.clone()
+    }
+}
+
+impl ClosingInner {
+    fn finish(&self, held: Vec<Held>) {
+        let n = held.len();
+        close_all(held, &self.clock);
+        let per = Duration::from_nanos(self.clock.fin_close.load(Ordering::Relaxed)).as_secs_f64() * 1000.0 / n.max(1) as f64;
+        self.done(format!(
+            "완료 뒤 한꺼번에 닫기 {n}개 {:.2}초(합계 {:.2}초, 파일당 {per:.1} ms) — 백신 내용 검사는 이때부터",
+            Duration::from_nanos(self.clock.fin_close_wall.load(Ordering::Relaxed)).as_secs_f64(),
+            Duration::from_nanos(self.clock.fin_close.load(Ordering::Relaxed)).as_secs_f64(),
+        ));
+    }
+
+    fn done(&self, text: String) {
+        let mut r = self.result.lock().expect("result");
+        if r.is_some() {
+            return;
+        }
+        *r = Some(text);
+        self.cv.notify_all();
+        drop(r);
+        let mut p = PENDING_CLOSES.lock().expect("pending");
+        *p = p.saturating_sub(1);
+        PENDING_CV.notify_all();
+    }
+}
+
+impl Drop for ClosingInner {
+    fn drop(&mut self) {
+        // 아무도 시작하지 않고 버려졌으면(오류 경로 등) 여기서 닫고 셈을 맞춘다.
+        if let Some(held) = self.held.lock().ok().and_then(|mut h| h.take()) {
+            self.finish(held);
+        }
+    }
+}
+
+/// 아직 안 끝난 "완료 뒤 닫기"가 모두 끝날 때까지 기다린다 (v0.5.5). 다 끝났으면 true.
+/// 앱에서 방금 받은 파일을 열기 전에 부른다 — 닫기(= 백신 내용 검사 시작)보다 먼저 열리지 않게.
+pub fn wait_background_closes(timeout: Duration) -> bool {
+    let g = PENDING_CLOSES.lock().expect("pending");
+    let (g, _) = PENDING_CV.wait_timeout_while(g, timeout, |n| *n > 0).expect("cv");
+    *g == 0
+}
+
 /// 두 단계 마무리의 2단계 (v0.5.4): 잡아 둔 핸들을 한꺼번에 닫는다(스레드 `CLOSE_PARALLEL`개).
 fn close_all(mut held: Vec<Held>, clock: &StepClock) {
     if held.is_empty() {
@@ -1789,7 +1918,7 @@ where
             // 자리 기다림 (동시 8개)
             let t = Instant::now();
             let _permit = sem.acquire_owned().await.ok();
-            StepClock::add(&clock.fin_seat, t.elapsed());
+            StepClock::max(&clock.fin_seat, t.elapsed());
             // 받는 중 작업(저장 확정 등) 기다림
             let job = rf.early.lock().expect("lock").take();
             let early = match job {
@@ -1841,16 +1970,15 @@ where
         });
     }
     StepClock::add(&clock.fin_rename_wall, fin_start.elapsed());
-    // 2단계: 한꺼번에 닫기 ("끝에서 한꺼번에"만). 백신 내용 검사는 여기서부터 "완료" 뒤 백그라운드로 돈다.
-    if !held.is_empty() {
-        let clock2 = clock.clone();
-        let _ = tokio::task::spawn_blocking(move || close_all(held, &clock2)).await;
-    }
+    // 2단계: 한꺼번에 닫기 ("끝에서 한꺼번에"만). v0.5.5부터 "완료" 뒤로 미룬다 — 결과를 받은 쪽(앱·CLI)이
+    // 완료 화면을 띄운 다음 `report.closing.start()`. 백신 내용 검사는 여기서부터 돈다.
     report.files = results.into_iter().flatten().collect();
     report.finish_elapsed = Some(fin_start.elapsed());
     let mut steps = clock.steps(accepted_ids.len(), fmode, mwhen);
     steps.auto_early = auto_early;
+    steps.close_deferred = held.len();
     report.steps = Some(steps);
+    report.closing = Closing::new(held, clock.clone());
     if let Some(e) = first_err {
         return Err(e);
     }
@@ -2183,6 +2311,65 @@ mod write_tests {
         assert!(text.contains("1단계 이름 바꾸기 0.05초"), "{text}");
         assert!(text.contains(&format!("2단계 한꺼번에 닫기 {n}개")), "{text}");
         assert!(text.contains("끝에서 기다림: 받는 중 작업"), "{text}");
+    }
+
+    /// v0.5.5: 2단계 닫기를 "완료" 뒤로 미룬다. `start()` 전에는 아무것도 안 닫히고(Windows: 아직 열려 있음),
+    /// `wait()`가 끝나면 다 닫혀 있다. `wait_background_closes`는 남은 닫기가 없을 때 true.
+    /// 시작하지 않고 버려지면 그 자리에서 닫는다(셈도 맞춘다). 이 시험만 전역 셈(PENDING_CLOSES)을 쓴다.
+    #[test]
+    fn deferred_close_runs_after_start_and_counts_pending() {
+        let dir = tempfile::tempdir().unwrap();
+        let make = |tag: &str, n: usize, clock: &Arc<StepClock>| -> (Vec<Held>, Vec<PathBuf>) {
+            let order: Vec<Arc<RecvFile>> = (0..n).map(|i| recv_file(dir.path(), i, &format!("{tag}{i}.txt"), 3)).collect();
+            let (tx, _rx) = watch::channel(PrepState::default());
+            prepare_parts(order.clone(), tx, Arc::new(AtomicBool::new(false)), clock.clone(), no_opts()).unwrap();
+            let mut held = Vec::new();
+            let mut saved = Vec::new();
+            for rf in &order {
+                let f = rf.file.lock().unwrap().take();
+                let (p, h) = finish_file(rf, true, None, f, None, true, clock).unwrap();
+                saved.push(p.unwrap());
+                held.push(h.unwrap());
+            }
+            (held, saved)
+        };
+        // 1) 시작 → 기다림
+        let clock = Arc::new(StepClock::default());
+        let (held, saved) = make("a", 6, &clock);
+        let c = Closing::new(held, clock.clone());
+        assert_eq!(c.files(), 6);
+        assert!(!wait_background_closes(Duration::from_millis(10)), "아직 남은 닫기가 있다");
+        assert_eq!(clock.fin_close_files.load(Ordering::Relaxed), 0, "start 전에는 안 닫힘");
+        if let Some(open) = opened_elsewhere(&saved[0]) {
+            assert!(open, "Windows: start 전에는 아직 열려 있다");
+        }
+        c.start();
+        c.start(); // 두 번 불러도 한 번만
+        let text = c.wait(Duration::from_secs(10)).expect("닫기 끝남");
+        assert!(text.starts_with("완료 뒤 한꺼번에 닫기 6개 "), "{text}");
+        assert_eq!(clock.fin_close_files.load(Ordering::Relaxed), 6);
+        assert!(wait_background_closes(Duration::from_secs(5)));
+        if let Some(open) = opened_elsewhere(&saved[0]) {
+            assert!(!open, "Windows: 닫은 뒤에는 아무도 안 열고 있다");
+        }
+        // 2) 시작하지 않고 버림 → 그 자리에서 닫고 셈을 맞춘다
+        let clock2 = Arc::new(StepClock::default());
+        let (held2, _) = make("b", 3, &clock2);
+        let c2 = Closing::new(held2, clock2.clone());
+        let c2b = c2.clone();
+        drop(c2);
+        assert_eq!(clock2.fin_close_files.load(Ordering::Relaxed), 0, "복제본이 남아 있으면 아직");
+        drop(c2b);
+        assert_eq!(clock2.fin_close_files.load(Ordering::Relaxed), 3);
+        assert!(wait_background_closes(Duration::from_secs(5)));
+        // 3) 닫을 게 없으면 None
+        let none = Closing::new(Vec::new(), Arc::new(StepClock::default()));
+        assert_eq!(none.files(), 0);
+        assert!(none.wait(Duration::from_millis(1)).is_none());
+        // 단계별 시간 글: 미뤘으면 시간 대신 "완료 뒤에", 자리는 최댓값
+        let st = RecvSteps { files: 6, finish: FinishMode::End, close_deferred: 6, ..Default::default() };
+        let t = st.text();
+        assert!(t.contains("2단계 한꺼번에 닫기 6개: \"완료\" 뒤에") && t.contains("자리 최대"), "{t}");
     }
 
     /// v0.5.4: 해시가 틀린 파일은 핸들을 잡아 두지 않고 바로 닫고 지운다. "받는 즉시"는 이름을 바꾸고 바로 닫는다.

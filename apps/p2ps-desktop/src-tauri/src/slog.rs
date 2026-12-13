@@ -35,12 +35,22 @@ impl SessionLog {
     }
 
     pub fn line(&self, s: &str) {
+        self.lines(&[s]);
+    }
+
+    /// 여러 줄을 한 번에 쓴다 (v0.5.5). 전에는 줄마다 쓰기·flush라, 결과 289줄을 쓰는 동안 백신 검사와 CPU를 다투면
+    /// 0.2~0.5초가 걸렸다(12/13 실측). 이제 모아서 한 번에 쓴다.
+    pub fn lines<S: AsRef<str>>(&self, ls: &[S]) {
         let mut g = self.inner.lock().expect("log lock");
         if let Some(f) = g.as_mut() {
             let t = chrono::Local::now().format("%H:%M:%S%.3f");
-            for l in s.lines() {
-                let _ = writeln!(f, "[{t}] {l}");
+            let mut buf = String::new();
+            for s in ls {
+                for l in s.as_ref().lines() {
+                    buf.push_str(&format!("[{t}] {l}\n"));
+                }
             }
+            let _ = f.write_all(buf.as_bytes());
             let _ = f.flush();
         }
     }

@@ -267,7 +267,10 @@ fn cancel(app: AppHandle, id: u64) -> bool {
 }
 
 #[tauri::command]
-fn open_path(path: String, select: bool) -> Result<(), String> {
+async fn open_path(path: String, select: bool) -> Result<(), String> {
+    // v0.5.5: 받는 쪽은 완료 화면을 먼저 띄우고 파일 핸들을 뒤에서 닫는다. 닫기(= 백신 내용 검사 시작)가 끝나기 전에
+    // 방금 받은 파일을 열지 않게 잠깐 기다린다(보통 1초 안쪽, 최대 10초).
+    let _ = tokio::task::spawn_blocking(|| p2ps_core::transfer::wait_background_closes(std::time::Duration::from_secs(10))).await;
     let p = std::path::Path::new(&path);
     // v0.5.3: 받은 파일이 없으면(백신이 격리했거나 사용자가 옮김) 탐색기 대신 이유를 알린다.
     if !p.exists() {

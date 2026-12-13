@@ -453,12 +453,14 @@ fn finish_report(app: &AppHandle, id: u64, role: Role, report: &Report, tracker:
         && role == Role::Receive
         && report.steps.as_ref().is_some_and(|s| s.finish == p2ps_core::transfer::FinishMode::End);
 
+    // v0.5.5: 결과 로그는 모아 두었다가 완료 화면을 띄운 뒤에 한 번에 쓴다 (전에는 289줄을 다 쓴 다음에 완료 화면).
+    let mut lines: Vec<String> = Vec::new();
     if report.declined {
-        log.line(if role == Role::Send { "받는 쪽에서 받지 않기로 함" } else { "받지 않음" });
+        lines.push((if role == Role::Send { "받는 쪽에서 받지 않기로 함" } else { "받지 않음" }).to_string());
     } else {
-        log.line("── 결과 ──");
+        lines.push("── 결과 ──".to_string());
         for f in &report.files {
-            log.line(&format!(
+            lines.push(format!(
                 "[{}] {} ({}) 루트 해시 {}{}",
                 if f.ok { "성공" } else { "실패" },
                 f.rel_path,
@@ -467,60 +469,45 @@ fn finish_report(app: &AppHandle, id: u64, role: Role, report: &Report, tracker:
                 f.saved_as.as_ref().map(|p| format!(" → {}", p.display())).unwrap_or_default()
             ));
         }
-        log.line(&format!(
+        lines.push(format!(
             "전송량 {} · {secs:.2}초{} · {}",
             progress::human_bytes(report.bytes),
             if role == Role::Send { "(받는 쪽 확인까지)" } else { "(저장까지)" },
             mb_per_s.map(|m| format!("{m:.1} MB/s ({:.0} Mbps)", m * 8.0)).unwrap_or_else(|| "작은 파일이라 속도 생략".into())
         ));
         if let Some(t) = report.breakdown_text() {
-            log.line(&format!("나눠 보면: {t}"));
+            lines.push(format!("나눠 보면: {t}"));
         }
         if let Some(t) = report.finish_text() {
-            log.line(&t);
+            lines.push(t);
         }
         if let Some(t) = report.steps_text() {
-            log.line(&t);
+            lines.push(t);
         }
         let labels: Vec<&str> = {
             let mut v: Vec<&str> = hist.iter().map(|h| h.kind.label()).collect();
             v.dedup();
             v
         };
-        log.line(&format!("경로: {}", labels.join(" → ")));
+        lines.push(format!("경로: {}", labels.join(" → ")));
         if !report.peer_app.is_empty() {
-            log.line(&format!("상대 앱: {}", report.peer_app));
+            lines.push(format!("상대 앱: {}", report.peer_app));
         }
         if !report.peer_name.is_empty() {
-            log.line(&format!("상대 별명: {}", report.peer_name));
+            lines.push(format!("상대 별명: {}", report.peer_name));
         }
     }
     let compress_text = report.compress.as_ref().filter(|_| !report.declined).map(|c| c.describe(mb_per_s.map(|m| m * 8.0), role == Role::Send));
     if let Some(t) = &compress_text {
-        log.line(t);
+        lines.push(t.clone());
     }
     let compress_ratio = report.compress.as_ref().filter(|c| c.negotiated && c.wire_bytes > 0).map(|c| c.ratio());
 
     let record_id = record_success(app, id, role, report, mb_per_s, secs);
     let peer_handle = app.state::<App>().with(id, |s| s.draft.peer.clone()).flatten().map(|p| state::handle(&p.name, &p.id));
-
-    // 시스템 알림 (창이 뒤에 있거나 트레이에 있을 때)
-    {
-        use crate::shell::{Kind, notify};
-        let names: Vec<String> = report.files.iter().map(|f| f.rel_path.clone()).collect();
-        let what = format!("{} ({})", records::title_of(&names), progress::human_bytes(report.bytes));
-        let who = peer_handle.clone().unwrap_or_default();
-        if report.declined {
-            if role == Role::Send {
-                notify(app, Kind::Failed, "받는 쪽에서 받지 않았어요", &who);
-            }
-        } else if report.all_ok() {
-            let title = if role == Role::Send { "다 보냈어요" } else { "다 받았어요" };
-            notify(app, Kind::Done, title, &format!("{what} · {who}"));
-        } else {
-            notify(app, Kind::Failed, "일부 파일의 해시가 맞지 않았어요", &format!("{what} · {who}"));
-        }
-    }
+    let names: Vec<String> = report.files.iter().map(|f| f.rel_path.clone()).collect();
+    let what = format!("{} ({})", records::title_of(&names), progress::human_bytes(report.bytes));
+    let who = peer_handle.clone().unwrap_or_default();
 
     emit(
         app,
@@ -545,6 +532,35 @@ fn finish_report(app: &AppHandle, id: u64, role: Role, report: &Report, tracker:
             scan_after,
         },
     );
+
+    // v0.5.5: 완료 화면을 띄운 다음에 2단계 닫기를 시작한다(받는 쪽 "끝에서 한꺼번에"). 백신 내용 검사는 이때부터 돈다.
+    report.closing.start();
+
+    // 시스템 알림 (창이 뒤에 있거나 트레이에 있을 때)
+    {
+        use crate::shell::{Kind, notify};
+        if report.declined {
+            if role == Role::Send {
+                notify(app, Kind::Failed, "받는 쪽에서 받지 않았어요", &who);
+            }
+        } else if report.all_ok() {
+            let title = if role == Role::Send { "다 보냈어요" } else { "다 받았어요" };
+            notify(app, Kind::Done, title, &format!("{what} · {who}"));
+        } else {
+            notify(app, Kind::Failed, "일부 파일의 해시가 맞지 않았어요", &format!("{what} · {who}"));
+        }
+    }
+
+    log.lines(&lines);
+    // 닫기가 끝나면 그 시간을 로그에 한 줄 더 남긴다.
+    if report.closing.files() > 0 {
+        let closing = report.closing.clone();
+        let log = log.clone();
+        std::thread::spawn(move || match closing.wait(Duration::from_secs(120)) {
+            Some(t) => log.line(&t),
+            None => log.line("완료 뒤 한꺼번에 닫기가 2분 안에 안 끝났어요."),
+        });
+    }
 }
 
 /// 끝난 전송(정상 종료)의 기록. 모두 해시가 맞으면 성공, 일부 실패·보낸 쪽에서 본 "안 받음"은 실패.
