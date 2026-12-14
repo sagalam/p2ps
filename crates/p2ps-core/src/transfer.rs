@@ -475,7 +475,27 @@ fn hello() -> Hello {
     // rx-progress(v0.6.0)는 압축 설정과 상관없이 늘 넣는다 — 옛 버전은 모르는 caps를 무시한다.
     let mut caps = compress::local_caps();
     caps.push(proto::CAP_RX_PROGRESS.to_string());
-    Hello { minor: crate::PROTOCOL_MINOR, caps, app: format!("{app} {}", crate::VERSION), name }
+    Hello { minor: crate::PROTOCOL_MINOR, caps, app: format!("{app} {}", crate::VERSION), name, ..Default::default() }
+}
+
+/// (v0.6.1, C10) 받는 쪽 HELLO: 압축을 받을 수 있으면 풀기 속도·코어 수를 같이 알린다 (보통 미리 재 둠 — [`prewarm_receive`]).
+async fn hello_rx() -> Hello {
+    let mut h = hello();
+    if !h.caps.iter().any(|c| c == compress::CAP_XZ_STREAM) {
+        return h;
+    }
+    if let Ok(dec) = tokio::task::spawn_blocking(compress::dec_speeds).await {
+        h.dec = dec;
+        h.cores = compress::dec_cores();
+    }
+    h
+}
+
+/// 받기를 기다리기 시작할 때 부른다: 풀기 속도(C10)를 뒤에서 미리 잰다.
+pub fn prewarm_receive() {
+    if compress::mode() != Mode::Off {
+        compress::prewarm_dec();
+    }
 }
 
 /// 상대 앱 종류: `"desktop"` / `"cli"` / `"unknown"`.
@@ -594,7 +614,8 @@ async fn send_inner(conn: &Connection, files: Arc<Vec<LocalFile>>, progress: Arc
     proto::write_msg(&mut ctl_tx, FrameType::Hello, &hello()).await?;
     let peer: Hello = proto::expect(&mut ctl_rx, FrameType::Hello).await?;
     // 상대가 HELLO caps로 알린 코덱만 쓴다 (옛 버전·압축을 끈 PC에는 원본으로).
-    let ladder = compress::ladder_for(mode, &peer.caps);
+    // (v0.6.1) 받는 쪽이 풀기 속도(C10)를 알려 왔으면 xz 스트림 칸도 후보에 넣는다.
+    let ladder = compress::ladder_with_xz(mode, &peer.caps, &peer.dec);
 
     // 압축할 수 있을 때만 잘 줄어드는 큰 파일의 청크를 키운다 (받는 쪽은 옛 버전도 받음).
     let mut files = files;
@@ -699,6 +720,8 @@ async fn send_inner(conn: &Connection, files: Arc<Vec<LocalFile>>, progress: Arc
         let mut c = ctrl.lock().expect("ctrl");
         c.note_link_start(link0.remembered);
         c.note_path_start(link0.kind.map(path_short).unwrap_or("모름"));
+        c.set_relay(link0.kind == Some(crate::net::PathKind::Relay));
+        c.set_peer_dec(peer.dec.clone(), peer.cores);
     }
     if let Some(n) = crate::net::net_sample(conn) {
         // 데이터를 보내기 전 RTT = 회선에 아무것도 쌓이지 않았을 때 (병목 판단 기준, v0.5.1)
@@ -708,7 +731,7 @@ async fn send_inner(conn: &Connection, files: Arc<Vec<LocalFile>>, progress: Arc
     if let Some(p) = cached
         && !ladder.is_empty()
     {
-        ctrl.lock().expect("ctrl").set_probe(p.subset(&compress::LADDER, &ladder));
+        ctrl.lock().expect("ctrl").set_probe(p.subset(&compress::PROBE_LADDER, &ladder));
     } else if let Some(task) = probe_task
         && mode == Mode::Auto
         && !ladder.is_empty()
@@ -716,7 +739,7 @@ async fn send_inner(conn: &Connection, files: Arc<Vec<LocalFile>>, progress: Arc
         let ctrl = ctrl.clone();
         tokio::spawn(async move {
             if let Ok(Some(p)) = task.await {
-                let sub = p.subset(&compress::LADDER, &ladder);
+                let sub = p.subset(&compress::PROBE_LADDER, &ladder);
                 ctrl.lock().expect("ctrl").set_probe(sub);
             }
         });
@@ -738,7 +761,7 @@ async fn send_inner(conn: &Connection, files: Arc<Vec<LocalFile>>, progress: Arc
                 let rtt = crate::net::quic_sample(&conn).map(|q| q.rtt_ms);
                 let key = (*peer.as_bytes(), code);
                 let v = recall_link(&key).unwrap_or_else(|| default_link(kind, rtt));
-                ctrl.lock().expect("ctrl").rebase_link(v);
+                ctrl.lock().expect("ctrl").rebase_link(v, kind == Some(crate::net::PathKind::Relay));
             }
         }
     }));
@@ -762,15 +785,14 @@ async fn send_inner(conn: &Connection, files: Arc<Vec<LocalFile>>, progress: Arc
         let (peer_prog, path_now, queued, gate_us) = (peer_prog.clone(), path_now.clone(), queued.clone(), gate_us.clone());
         workers.spawn(async move {
             let mut stream = conn.open_uni().await.map_err(|e| anyhow::anyhow!(explain_close(&e)))?;
-            // 이 스트림의 zstd 문맥 (v0.6.0). 레벨을 바꿀 때만 새로 만든다(묶음 경계에서).
+            // 이 스트림의 스트림 문맥 (v0.6.0 zstd, v0.6.1 xz). 코덱·레벨을 바꿀 때만 새로 만든다(묶음 경계에서).
             let mut enc: Option<compress::StreamEnc> = None;
             loop {
                 let run = queue.lock().expect("lock").pop_front();
                 let Some(run) = run else { break };
-                // 묶음 경계: 조절기가 고른 스트림 레벨이 지금 문맥과 다르면 새 문맥.
-                if let Codec::ZstdStream(l) = ctrl.lock().expect("ctrl").pick()
-                    && enc.as_ref().is_some_and(|e| e.level() != l)
-                {
+                // 묶음 경계: 조절기가 고른 스트림 코덱·레벨이 지금 문맥과 다르면 새 문맥.
+                let want = ctrl.lock().expect("ctrl").pick();
+                if want.is_stream() && enc.as_ref().is_some_and(|e| e.codec() != want) {
                     enc = None;
                 }
                 for (fi, ci) in run {
@@ -783,8 +805,8 @@ async fn send_inner(conn: &Connection, files: Arc<Vec<LocalFile>>, progress: Arc
                         Codec::Raw
                     } else {
                         match ctrl.lock().expect("ctrl").pick() {
-                            // 묶음 안에서는 문맥 레벨 그대로 (레벨을 바꾸면 문맥이 끊긴다).
-                            Codec::ZstdStream(l) => Codec::ZstdStream(enc.as_ref().map_or(l, |e| e.level())),
+                            // 묶음 안에서는 문맥 코덱·레벨 그대로 (바꾸면 문맥이 끊긴다).
+                            c if c.is_stream() => enc.as_ref().map_or(c, |e| e.codec()),
                             c => c,
                         }
                     };
@@ -815,11 +837,11 @@ async fn send_inner(conn: &Connection, files: Arc<Vec<LocalFile>>, progress: Arc
                             return Ok((raw(buf, 0, 0.0), enc_in));
                         }
                         let t = Instant::now();
-                        if let Codec::ZstdStream(l) = tried {
+                        if tried.is_stream() {
                             // 스트림 문맥: 한 번 넣은 청크는 결과가 커도 그대로 보낸다(받는 쪽 문맥과 맞추려고, 설계 §3.2).
                             let (mut e, fresh) = match enc_in {
                                 Some(e) => (e, false),
-                                None => match compress::StreamEnc::new(l) {
+                                None => match compress::StreamEnc::new(tried) {
                                     Ok(e) => (e, true),
                                     Err(_) => return Ok((raw(buf, 0, 0.0), None)),
                                 },
@@ -895,8 +917,14 @@ async fn send_inner(conn: &Connection, files: Arc<Vec<LocalFile>>, progress: Arc
                     // 착각해 가벼운 코덱으로 내려간다(v0.6.0 중계 흉내 첫 실측: lz4 589청크, 169.9초).
                     let wait = t.elapsed().as_secs_f64() + gate_wait.as_secs_f64();
                     StepClock::add(&sclock.wait, tp.elapsed());
+                    // (v0.6.1, A) 받는 쪽이 실제로 받은 회선 속도 (PROGRESS, 최근 약 2초). 3초 넘게 안 오면 모름.
+                    let seen = match peer_prog.view() {
+                        (Some(last), r) if last.elapsed() <= GATE_STALE => r,
+                        _ => None,
+                    };
                     {
                         let mut c = ctrl.lock().expect("ctrl");
+                        c.note_peer_rate(seen);
                         c.observe(tried, job.sent, len as usize, job.compressed, wire, job.comp_secs, job.read_secs, wait, || {
                             crate::net::net_sample(&conn)
                         });
@@ -1144,7 +1172,7 @@ fn run_probe(files: &[LocalFile], key: u64) -> Option<compress::Probe> {
     let sizes: Vec<u64> = files.iter().map(|f| f.entry.size).collect();
     let paths: Vec<PathBuf> = files.iter().map(|f| f.path.clone()).collect();
     let samples = read_probe_spots(&paths, &sizes)?;
-    let p = compress::probe(&samples, &compress::LADDER);
+    let p = compress::probe(&samples, &compress::PROBE_LADDER);
     *PROBE_CACHE.lock().expect("probe cache") = Some((key, p.clone()));
     Some(p)
 }
@@ -1985,10 +2013,11 @@ where
     F: FnOnce(OfferView<'_>) -> Fut,
     Fut: std::future::Future<Output = bool>,
 {
+    prewarm_receive();
     // SP가 승인해야 제어 스트림을 연다. 거절하면 연결이 닫힌다.
     let (mut ctl_tx, mut ctl_rx) = conn.accept_bi().await.map_err(|e| anyhow::anyhow!(explain_close(&e)))?;
     let peer: Hello = proto::expect(&mut ctl_rx, FrameType::Hello).await?;
-    proto::write_msg(&mut ctl_tx, FrameType::Hello, &hello()).await?;
+    proto::write_msg(&mut ctl_tx, FrameType::Hello, &hello_rx().await).await?;
     let offer: Offer = proto::expect(&mut ctl_rx, FrameType::Offer).await?;
     ensure!(
         (1..=MAX_DATA_STREAMS).contains(&offer.data_streams),
@@ -2154,7 +2183,7 @@ where
                 ensure!(h.offset == h.chunk_index * e.chunk_size as u64, "청크 위치가 이상해요");
                 let want = chunk_len(e.size, e.chunk_size, h.chunk_index);
                 ensure!(h.len as u64 == want, "청크 길이가 이상해요");
-                let use_stream = h.codec == compress::ID_ZSTD_STREAM;
+                let use_stream = h.codec == compress::ID_ZSTD_STREAM || h.codec == compress::ID_XZ_STREAM;
                 if h.codec == compress::ID_RAW {
                     ensure!(data.len() as u64 == want, "청크 길이가 이상해요");
                 } else if use_stream {
@@ -2165,8 +2194,13 @@ where
                     ensure!((data.len() as u64) < want, "압축된 청크가 원본보다 커요");
                 }
                 if use_stream && h.fresh {
-                    dec = compress::StreamDec::new();
+                    // 새 문맥은 그 청크의 코덱으로 (v0.6.1: zstd ↔ xz를 오갈 수 있음).
+                    dec = compress::StreamDec::for_id(h.codec);
                     broken = dec.is_none();
+                } else if use_stream && dec.as_ref().is_some_and(|d| d.id() != h.codec) {
+                    // `fresh` 없이 다른 스트림 코덱이 옴 → 문맥이 어긋남
+                    dec = None;
+                    broken = true;
                 }
                 let dec_in = if use_stream && !broken { dec.take() } else { None };
                 let wire = data.len() as u64;

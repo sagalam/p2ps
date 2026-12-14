@@ -122,8 +122,8 @@ struct Common {
     #[arg(long)]
     no_log: bool,
     /// 압축: auto(기본 — 회선·CPU를 재서 자동. 상대가 v0.6 이상이면 zstd 스트림 문맥) · off(보내지도 받지도 않음) ·
-    /// 시험용 고정: lz4 · zstd:1~19(청크마다 따로) · zstd-stream:1~19(스트림 문맥, v0.6.0)
-    #[arg(long, default_value = "auto", value_parser = parse_compress, value_name = "auto|off|lz4|zstd:N|zstd-stream:N")]
+    /// 시험용 고정: lz4 · zstd:1~19(청크마다 따로) · zstd-stream:1~19(스트림 문맥, v0.6.0) · xz-stream:0~9(xz 스트림, v0.6.1)
+    #[arg(long, default_value = "auto", value_parser = parse_compress, value_name = "auto|off|lz4|zstd:N|zstd-stream:N|xz-stream:N")]
     compress: CompressMode,
     /// 받은 파일 마무리 (받을 때만): end(기본 — 끝에서 한꺼번에: 이름을 다 바꾼 뒤 한꺼번에 닫음, 백신 검사는 완료 뒤,
     /// 파일 2,000개 넘으면 그 전송은 early) · early(받는 즉시, v0.5.2)
@@ -135,7 +135,7 @@ struct Common {
 }
 
 fn parse_compress(s: &str) -> Result<CompressMode, String> {
-    CompressMode::parse(s).ok_or_else(|| format!("'{s}'은(는) 모르는 압축 설정이에요. auto · off · lz4 · zstd:1~19 · zstd-stream:1~19 중 하나"))
+    CompressMode::parse(s).ok_or_else(|| format!("'{s}'은(는) 모르는 압축 설정이에요. auto · off · lz4 · zstd:1~19 · zstd-stream:1~19 · xz-stream:0~9 중 하나"))
 }
 
 fn parse_finish(s: &str) -> Result<FinishMode, String> {
@@ -364,9 +364,28 @@ fn spawn_progress(
         let mut meter = SpeedMeter::new(SPEED_WINDOW);
         let mut wire_meter = SpeedMeter::new(SPEED_WINDOW);
         let mut rate_limit_seen = net::relay_rate_limited(&ep);
+        let mut tick: u64 = 0;
         loop {
             tokio::time::sleep(Duration::from_millis(500)).await;
+            tick += 1;
             let path = *current.lock().expect("lock");
+
+            // (v0.6.1, C) 2초마다 압축 상태를 로그 파일에만 남긴다 (화면은 그대로). 앱 로그와 같은 형식이라
+            // 중계 세트처럼 레벨이 언제 바뀌었는지 CLI 로그로도 볼 수 있다.
+            if sending && tick.is_multiple_of(4) && progress.phase() == Phase::Transferring {
+                let live = progress.live();
+                let (done, wire) = (progress.done.load(std::sync::atomic::Ordering::Relaxed), progress.wire());
+                if live.active && wire > 0 {
+                    log.header(&format!(
+                        "압축: 지금 {} · 회선 추정 {} · 지금까지 {:.2}배{} [{}]",
+                        live.codec,
+                        live.link_mbps.map(|m| format!("{m:.1} Mbps")).unwrap_or_else(|| "재는 중".into()),
+                        done as f64 / wire as f64,
+                        live.bottleneck.map(|b| format!(" · 병목 {b}")).unwrap_or_default(),
+                        path.map(|k| k.label()).unwrap_or("확인 중")
+                    ));
+                }
+            }
 
             // 중계 서버가 "속도 제한 중"을 알려 오면 한 번 설명한다 (n0 공용 릴레이, L4).
             let rl = net::relay_rate_limited(&ep);
@@ -668,6 +687,8 @@ async fn connect_with_notice(ep: &Endpoint, addr: EndpointAddr, start: Instant, 
 }
 
 async fn receive_body(ep: &Endpoint, log: &Log, addr: EndpointAddr, out: &Path, yes: bool, active: &ActiveConn) -> Result<bool> {
+    // (v0.6.1, C10) 연결하는 동안 풀기 속도를 미리 잰다 (HELLO로 보내는 쪽에 알림).
+    transfer::prewarm_receive();
     log.header(&format!("상대 기기 ID: {}", addr.id));
     log.header(&format!("티켓 주소: {:?}", addr.addrs));
     log.say("보내는 PC에 연결하는 중...");

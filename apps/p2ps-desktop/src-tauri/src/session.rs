@@ -967,6 +967,7 @@ async fn connect_with_notice(app: &AppHandle, id: u64, ep: &Endpoint, addr: Endp
 }
 
 pub async fn receive_body(app: AppHandle, id: u64, ep: Endpoint, addr: EndpointAddr, out: PathBuf, log: SessionLog) -> Result<()> {
+    transfer::prewarm_receive(); // (v0.6.1, C10) 풀기 속도를 미리 잰다
     std::fs::create_dir_all(&out).with_context(|| format!("저장 폴더를 만들 수 없어요: {}", out.display()))?;
     log.line(&format!("상대 기기 ID: {}", addr.id));
     log.line(&format!("티켓 주소: {:?}", addr.addrs));
@@ -980,6 +981,7 @@ pub async fn receive_body(app: AppHandle, id: u64, ep: Endpoint, addr: EndpointA
 
 /// 밀어 받기: 다른 기기가 이 PC로 바로 보내 왔다 (주변 기기·신뢰하는 기기).
 pub async fn receive_push_body(app: AppHandle, id: u64, ep: Endpoint, conn: Connection, out: PathBuf, log: SessionLog) -> Result<()> {
+    transfer::prewarm_receive(); // (v0.6.1, C10) 풀기 속도를 미리 잰다
     std::fs::create_dir_all(&out).with_context(|| format!("저장 폴더를 만들 수 없어요: {}", out.display()))?;
     let peer_hex = conn.remote_id().to_string();
     let trusted = app.state::<App>().trusted_valid(&peer_hex);

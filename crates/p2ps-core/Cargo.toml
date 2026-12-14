@@ -24,6 +24,8 @@ reqwest.workspace = true
 # 청크 압축 (v0.5.0). zstd는 C 라이브러리(zstd-sys), lz4_flex는 안전한 Rust만. 프레임 형식·옛 zstd 형식은 쓰지 않는다.
 zstd = { version = "0.14", default-features = false }
 lz4_flex = { version = "0.14", default-features = false, features = ["std", "safe-encode", "safe-decode", "checked-decode"] }
+# (v0.6.1) xz 스트림 문맥(codec 4). C liblzma를 정적으로 (bindgen 없이 — v0.5.6 CLI bench에서 Windows MSVC CI 성공).
+liblzma = { version = "0.4.9", default-features = false, features = ["static"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_Storage_FileSystem"] }

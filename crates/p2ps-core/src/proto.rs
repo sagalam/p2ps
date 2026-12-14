@@ -49,7 +49,7 @@ impl FrameType {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Hello {
     pub minor: u32,
     #[serde(default)]
@@ -61,6 +61,17 @@ pub struct Hello {
     /// CBOR라 이 칸을 모르는 v0.1.x·v0.2.0·v0.2.1은 그냥 무시한다.
     #[serde(default)]
     pub name: String,
+    /// (v0.6.1, C10) 받는 쪽만: 코덱별 풀기 속도 (이름 `lz4`·`zstd`·`xz` → 원본 MB/s, 코어 1개). 보내는 쪽은 비움.
+    /// 비어 있으면 CBOR에 안 씀 → 옛 버전과 바이트까지 같다.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub dec: std::collections::BTreeMap<String, u32>,
+    /// (v0.6.1, C10) 받는 쪽만: 논리 코어 수 (최대 16). 0이면 안 씀.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub cores: u32,
+}
+
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
 }
 
 /// 신뢰하는 기기 메시지. `kind` = `request` · `accept` · `reject` · `revoke`.
@@ -117,7 +128,8 @@ pub struct ChunkHeader {
     pub blake3: [u8; 32],
     /// 데이터 형식 (v0.5.0~): 0 = 원본, 1 = lz4-block, 2 = zstd (`compress::ID_*`).
     /// 0이면 아예 쓰지 않아서 원본 청크는 옛 버전과 바이트까지 같다. 상대 HELLO caps에 있는 코덱만 쓴다.
-    /// v0.6.0: 5 = zstd 스트림 문맥 (`compress::ID_ZSTD_STREAM`, caps `zstd-stream`). 3(brotli)·4(xz)는 예약.
+    /// v0.6.0: 5 = zstd 스트림 문맥 (`compress::ID_ZSTD_STREAM`, caps `zstd-stream`). v0.6.1: 4 = xz 스트림 문맥
+    /// (`compress::ID_XZ_STREAM`, caps `xz-stream`). 3(brotli)은 예약.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub codec: u8,
     /// (v0.6.0) 스트림 문맥 코덱에서 "이 청크부터 새 문맥(새 풀기 객체)". 처음 청크와 레벨을 바꿀 때 `true`.
@@ -430,7 +442,7 @@ mod tests {
         let h: Hello = ciborium::from_reader(old.as_slice()).unwrap();
         assert_eq!(h.name, "");
         // 새 HELLO는 이름까지 왕복한다.
-        let new = encode(&Hello { minor: 0, caps: vec![], app: "p2ps-desktop 0.2.2".into(), name: "민수 노트북".into() }).unwrap();
+        let new = encode(&Hello { minor: 0, caps: vec![], app: "p2ps-desktop 0.2.2".into(), name: "민수 노트북".into(), ..Default::default() }).unwrap();
         let h: Hello = ciborium::from_reader(new.as_slice()).unwrap();
         assert_eq!(h.name, "민수 노트북");
     }
@@ -444,5 +456,34 @@ mod tests {
         let mut r = buf.as_slice();
         let e = expect::<_, Done>(&mut r, FrameType::Done).await.unwrap_err();
         assert!(e.to_string().contains("FILE_CHANGED"));
+    }
+
+    /// (v0.6.1, C10) HELLO `dec`·`cores`: 비어 있으면 CBOR에 안 들어가고(옛 버전과 같은 바이트), 있으면 새 버전이 읽고
+    /// 옛 버전(칸을 모름)은 무시한다.
+    #[test]
+    fn hello_dec_is_optional_both_ways() {
+        #[derive(Serialize, Deserialize)]
+        struct OldHello {
+            minor: u32,
+            #[serde(default)]
+            caps: Vec<String>,
+            #[serde(default)]
+            app: String,
+            #[serde(default)]
+            name: String,
+        }
+        let plain = Hello { minor: 2, caps: vec!["zstd".into()], app: "p2ps-cli 0.6.1".into(), ..Default::default() };
+        let old = OldHello { minor: 2, caps: vec!["zstd".into()], app: "p2ps-cli 0.6.1".into(), name: String::new() };
+        assert_eq!(encode(&plain).unwrap(), encode(&old).unwrap(), "dec·cores가 없으면 바이트까지 같음");
+        let mut rx = plain.clone();
+        rx.dec.insert("xz".into(), 120);
+        rx.cores = 8;
+        let b = encode(&rx).unwrap();
+        let back: Hello = ciborium::from_reader(b.as_slice()).unwrap();
+        assert_eq!((back.dec.get("xz").copied(), back.cores), (Some(120), 8));
+        let o: OldHello = ciborium::from_reader(b.as_slice()).unwrap();
+        assert_eq!(o.minor, 2);
+        let n: Hello = ciborium::from_reader(encode(&old).unwrap().as_slice()).unwrap();
+        assert!(n.dec.is_empty() && n.cores == 0);
     }
 }

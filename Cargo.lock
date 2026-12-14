@@ -3799,7 +3799,7 @@ dependencies = [
 
 [[package]]
 name = "p2ps-cli"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "anyhow",
  "brotli",
@@ -3817,13 +3817,14 @@ dependencies = [
 
 [[package]]
 name = "p2ps-core"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "anyhow",
  "blake3",
  "ciborium",
  "iroh",
  "iroh-tickets",
+ "liblzma",
  "lz4_flex",
  "n0-future",
  "reqwest",
@@ -3839,7 +3840,7 @@ dependencies = [
 
 [[package]]
 name = "p2ps-desktop"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "anyhow",
  "chrono",
