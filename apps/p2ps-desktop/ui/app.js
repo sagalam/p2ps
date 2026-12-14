@@ -935,6 +935,8 @@ on('progress', (p) => {
   $('xfer-eta').textContent = p.phase === 'transferring' && p.eta != null ? `약 ${hd(p.eta)}` : p.phase === 'finishing' ? '곧 끝나요' : '-';
   $('xfer-elapsed').textContent = p.elapsed != null ? hd(p.elapsed) : '-';
   let phase = '';
+  // v0.6.0: 진행률은 받는 PC가 받아 쓴 양. 보낸 양이 많이 앞서면(중계 등) 한 줄로 알려 준다.
+  if (p.phase === 'transferring' && p.sent != null) phase = `보냄 ${hb(p.sent)} · 받는 PC 확인 ${hb(p.done)}`;
   if (p.phase === 'finishing') {
     phase = S.role === 'send'
       ? '다 보냈어요. 받는 PC가 파일 전체 해시를 확인하는 중…'
@@ -1570,7 +1572,7 @@ on('trust:revoked', (handle) => toast(`${handle}이(가) 신뢰하는 기기에�
 const CC_LABEL = { cubic: 'CUBIC', bbr3: 'BBR3', 'new-reno': 'NewReno' };
 const WIN_LABEL = { default: '창 기본', large: '창 크게', huge: '창 아주 크게' };
 
-const CODEC_LABEL = { auto: '자동', lz4: 'lz4 고정', zstd1: 'zstd 1 고정', zstd3: 'zstd 3 고정', zstd9: 'zstd 9 고정', zstd19: 'zstd 19 고정' };
+const CODEC_LABEL = { auto: '자동', lz4: 'lz4 고정', zstd1: 'zstd 1 고정', zstd3: 'zstd 3 고정', zstd9: 'zstd 9 고정', zstd19: 'zstd 19 고정', 'zstd-stream9': 'zstd 스트림 9 고정', 'zstd-stream19': 'zstd 스트림 19 고정' };
 
 function compressLabel(x) {
   return x.compress === false ? '압축 끔' : `압축 ${CODEC_LABEL[x.codec] || '자동'}`;

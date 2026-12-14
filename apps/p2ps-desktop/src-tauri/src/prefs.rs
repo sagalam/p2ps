@@ -120,6 +120,9 @@ pub enum CodecPref {
     Zstd3,
     Zstd9,
     Zstd19,
+    /// (v0.6.0) zstd 스트림 문맥 고정 (시험용). 상대가 v0.5면 원본으로 보낸다.
+    ZstdStream9,
+    ZstdStream19,
 }
 
 impl CodecPref {
@@ -131,6 +134,8 @@ impl CodecPref {
             CodecPref::Zstd3 => CompressMode::Fixed(Codec::Zstd(3)),
             CodecPref::Zstd9 => CompressMode::Fixed(Codec::Zstd(9)),
             CodecPref::Zstd19 => CompressMode::Fixed(Codec::Zstd(19)),
+            CodecPref::ZstdStream9 => CompressMode::Fixed(Codec::ZstdStream(9)),
+            CodecPref::ZstdStream19 => CompressMode::Fixed(Codec::ZstdStream(19)),
         }
     }
 }
@@ -319,6 +324,10 @@ mod tests {
         let q: Prefs = serde_json::from_str(r#"{"xfer":{"compress":false,"codec":"zstd9"}}"#).unwrap();
         assert_eq!(q.xfer.compress_mode(), CompressMode::Off);
         assert_eq!(Xfer { compress: true, ..q.xfer }.compress_mode(), CompressMode::Fixed(Codec::Zstd(9)));
+        // v0.6.0 스트림 고정 값 글자 (app.js·index.html과 같아야 함)
+        let z: Prefs = serde_json::from_str(r#"{"xfer":{"codec":"zstd-stream19"}}"#).unwrap();
+        assert_eq!(z.xfer.compress_mode(), CompressMode::Fixed(Codec::ZstdStream(19)));
+        assert_eq!(serde_json::to_string(&CodecPref::ZstdStream9).unwrap(), r#""zstd-stream9""#);
         // v0.5.2 설정 파일(마무리 칸 없음) → 끝에서 한꺼번에 · 만들 때
         assert_eq!((q.xfer.finish, q.xfer.motw), (FinishPref::End, MotwPref::Create));
         let r: Prefs = serde_json::from_str(r#"{"xfer":{"finish":"early","motw":"done"}}"#).unwrap();

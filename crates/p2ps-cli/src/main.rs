@@ -8,7 +8,8 @@
 //! ```
 //!
 //! 압축(v0.5.0~): 기본 `--compress auto`(회선·CPU를 재서 lz4·zstd 중 자동). `off`면 보내지도 받지도 않는다.
-//! 상대가 옛 버전이거나 압축을 껐으면 자동으로 원본을 보낸다.
+//! 상대가 옛 버전이거나 압축을 껐으면 자동으로 원본을 보낸다. v0.6.0: 상대도 v0.6 이상이면 zstd를 **스트림 문맥**으로
+//! (데이터 스트림마다 이어지는 문맥) 보내고, 받는 쪽이 알려 주는 "받아 쓴 양"으로 진행률을 보여 준다.
 //!
 //! 받은 파일 마무리(v0.5.3~, 받을 때만): 기본 `--finish end`(받는 동안 임시 파일을 닫지 않고, 끝에서 열어 둔 핸들로
 //! 모든 파일 이름을 먼저 바꾼 다음 한꺼번에 닫음(v0.5.4 두 단계) — Windows 백신 검사는 "완료" 뒤에)
@@ -120,8 +121,9 @@ struct Common {
     /// 로그 파일을 만들지 않기
     #[arg(long)]
     no_log: bool,
-    /// 압축: auto(기본 — 회선·CPU를 재서 lz4·zstd 중 자동) · off(보내지도 받지도 않음) · lz4 · zstd:1~19 (시험용 고정)
-    #[arg(long, default_value = "auto", value_parser = parse_compress, value_name = "auto|off|lz4|zstd:N")]
+    /// 압축: auto(기본 — 회선·CPU를 재서 자동. 상대가 v0.6 이상이면 zstd 스트림 문맥) · off(보내지도 받지도 않음) ·
+    /// 시험용 고정: lz4 · zstd:1~19(청크마다 따로) · zstd-stream:1~19(스트림 문맥, v0.6.0)
+    #[arg(long, default_value = "auto", value_parser = parse_compress, value_name = "auto|off|lz4|zstd:N|zstd-stream:N")]
     compress: CompressMode,
     /// 받은 파일 마무리 (받을 때만): end(기본 — 끝에서 한꺼번에: 이름을 다 바꾼 뒤 한꺼번에 닫음, 백신 검사는 완료 뒤,
     /// 파일 2,000개 넘으면 그 전송은 early) · early(받는 즉시, v0.5.2)
@@ -133,7 +135,7 @@ struct Common {
 }
 
 fn parse_compress(s: &str) -> Result<CompressMode, String> {
-    CompressMode::parse(s).ok_or_else(|| format!("'{s}'은(는) 모르는 압축 설정이에요. auto · off · lz4 · zstd:1~19 중 하나"))
+    CompressMode::parse(s).ok_or_else(|| format!("'{s}'은(는) 모르는 압축 설정이에요. auto · off · lz4 · zstd:1~19 · zstd-stream:1~19 중 하나"))
 }
 
 fn parse_finish(s: &str) -> Result<FinishMode, String> {
@@ -393,9 +395,15 @@ fn spawn_progress(
                     let wire = wire_meter.sample(now, progress.wire());
                     match meter.sample(now, done) {
                         Some(r) => {
-                            let eta = progress::eta(total.saturating_sub(done), r)
+                            let mut eta = progress::eta(total.saturating_sub(done), r)
                                 .map(|d| format!(" · 남은 약 {}", human_duration(d)))
                                 .unwrap_or_default();
+                            // (v0.6.0) 받는 쪽 확인 기준일 때, 보낸 양이 1초어치 넘게 앞서 있으면 같이 보여 준다.
+                            if let Some((sent, ok)) = progress.sent_and_confirmed()
+                                && sent.saturating_sub(ok) as f64 > r.max(1.0)
+                            {
+                                eta.push_str(&format!(" · 보냄 {}", human_bytes(sent)));
+                            }
                             // 압축으로 회선보다 빨라 보이면 둘 다 보여 준다 (체감 = 원본 기준, 회선 = 실제로 오간 바이트).
                             match wire {
                                 Some(w) if w > 0.0 && r > w * 1.05 => {

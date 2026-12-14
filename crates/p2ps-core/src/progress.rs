@@ -6,7 +6,7 @@
 //! - [`eta`], [`human_duration`], [`human_bytes`]: 화면 표시용
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// 전송 단계.
@@ -39,6 +39,9 @@ impl Phase {
 ///
 /// `done`은 SP에서는 "QUIC 스트림에 넘긴 바이트"라서 느린 경로(중계)에서는 실제 도착보다 앞선다.
 /// 그래서 SP는 다 넘긴 뒤 [`Phase::Finishing`]으로 "받는 쪽 확인 기다리는 중"을 보여 준다.
+///
+/// (v0.6.0, C30) 받는 쪽이 PROGRESS로 "여기까지 받아 썼어요"를 알려 주면(`confirming`), [`Progress::snapshot`]과
+/// [`Progress::wire`]는 **받는 쪽이 확인한 양**을 돌려준다. 그래서 중계에서 "100%인데 30초 넘게 기다림"이 없어진다.
 #[derive(Debug, Default)]
 pub struct Progress {
     pub done: AtomicU64,
@@ -49,6 +52,10 @@ pub struct Progress {
     /// 압축 실시간 상태 (보내는 쪽: 지금 고른 코덱·회선 추정).
     pub live: std::sync::Mutex<crate::compress::Live>,
     phase: AtomicU8,
+    /// (v0.6.0) SP: 받는 쪽 PROGRESS를 받는 중 → 화면은 `confirmed`·`confirmed_wire` 기준.
+    pub confirming: AtomicBool,
+    pub confirmed: AtomicU64,
+    pub confirmed_wire: AtomicU64,
 }
 
 impl Progress {
@@ -61,13 +68,34 @@ impl Progress {
     }
 
     /// (보낸·받은 바이트, 전체 바이트, 단계)
+    ///
+    /// SP가 받는 쪽 확인을 받는 중이면 바이트는 **확인된 양**이고, 다 넘겼어도 확인이 덜 됐으면 단계는 아직
+    /// [`Phase::Transferring`]이다 (v0.6.0, C30).
     pub fn snapshot(&self) -> (u64, u64, Phase) {
-        (self.done.load(Ordering::Relaxed), self.total.load(Ordering::Relaxed), self.phase())
+        let total = self.total.load(Ordering::Relaxed);
+        let phase = self.phase();
+        if self.confirming.load(Ordering::Relaxed) {
+            let c = self.confirmed.load(Ordering::Relaxed).min(total);
+            let phase = if phase == Phase::Finishing && c < total { Phase::Transferring } else { phase };
+            return (c, total, phase);
+        }
+        (self.done.load(Ordering::Relaxed), total, phase)
     }
 
-    /// 회선 바이트 (압축 후). 압축하지 않으면 `done`과 같다.
+    /// 회선 바이트 (압축 후). 압축하지 않으면 `done`과 같다. SP가 받는 쪽 확인을 받는 중이면 받는 쪽이 받은 양.
     pub fn wire(&self) -> u64 {
+        if self.confirming.load(Ordering::Relaxed) {
+            return self.confirmed_wire.load(Ordering::Relaxed);
+        }
         self.wire.load(Ordering::Relaxed)
+    }
+
+    /// (v0.6.0) SP: (QUIC에 넘긴 원본 바이트, 받는 쪽이 확인한 원본 바이트). 확인을 안 받으면 `None`.
+    /// 화면 보조 줄 "보냄 X · 받는 쪽 확인 Y"용.
+    pub fn sent_and_confirmed(&self) -> Option<(u64, u64)> {
+        self.confirming
+            .load(Ordering::Relaxed)
+            .then(|| (self.done.load(Ordering::Relaxed), self.confirmed.load(Ordering::Relaxed)))
     }
 
     pub fn live(&self) -> crate::compress::Live {
@@ -162,6 +190,24 @@ mod tests {
     use super::*;
 
     const MIB: u64 = 1024 * 1024;
+
+    #[test]
+    fn confirmed_progress_replaces_sent() {
+        let p = Progress::default();
+        p.total.store(100, Ordering::Relaxed);
+        p.done.store(100, Ordering::Relaxed);
+        p.wire.store(20, Ordering::Relaxed);
+        p.set_phase(Phase::Finishing);
+        assert_eq!(p.snapshot(), (100, 100, Phase::Finishing), "확인을 안 받으면 v0.5와 같음");
+        p.confirming.store(true, Ordering::Relaxed);
+        p.confirmed.store(40, Ordering::Relaxed);
+        p.confirmed_wire.store(8, Ordering::Relaxed);
+        assert_eq!(p.snapshot(), (40, 100, Phase::Transferring), "다 넘겼어도 확인이 덜 되면 아직 보내는 중");
+        assert_eq!(p.wire(), 8);
+        assert_eq!(p.sent_and_confirmed(), Some((100, 40)));
+        p.confirmed.store(100, Ordering::Relaxed);
+        assert_eq!(p.snapshot(), (100, 100, Phase::Finishing));
+    }
 
     #[test]
     fn phase_roundtrip() {

@@ -8,11 +8,16 @@
 //!  │                          ← ACCEPT  │
 //!  │ ══ 데이터 스트림 N개(단방향) ══     │
 //!  │ CHUNK … (청크마다 BLAKE3)          │
+//!  │                ← PROGRESS (250 ms) │  (v0.6.0, 보내는 쪽 caps `rx-progress`가 있을 때만)
 //!  │ DONE(루트 해시) →                  │
 //!  │                        ← VERIFIED  │
 //! ```
 //!
-//! 부스 빌드 범위: 이어받기·NACK 재요청·진행률 메시지는 아직 없다. 해시가 틀린 청크가 있으면
+//! v0.6.0: 청크는 이어진 "묶음"으로 스트림에 나누고, 상대가 `zstd-stream`을 풀 수 있으면 스트림마다 zstd 문맥을 이어
+//! 쓴다(설계 `claude/P2PS-stage2-design-v1.md` §3). 중계 경로에서는 처음 회선 추정을 낮게 잡고(C28) 날아가는 양을
+//! 묶는다(C29). 보내는 쪽 진행률은 받는 쪽 PROGRESS 기준(C30).
+//!
+//! 부스 빌드 범위: 이어받기·NACK 재요청은 아직 없다. 해시가 틀린 청크가 있으면
 //! VERIFIED(failed)로 알리고 임시 파일을 지운다. 받기가 오류·취소로 끝나도 임시 파일(`.p2ps-part`)을
 //! 지운다(이어받기가 없으니 남겨 봐야 디스크만 차지한다).
 
@@ -467,7 +472,10 @@ pub fn set_local_identity(app: &str, name: &str) {
 fn hello() -> Hello {
     let (app, name) = LOCAL_IDENTITY.read().expect("identity lock").clone();
     let app = if app.is_empty() { "p2ps-cli".to_string() } else { app };
-    Hello { minor: crate::PROTOCOL_MINOR, caps: compress::local_caps(), app: format!("{app} {}", crate::VERSION), name }
+    // rx-progress(v0.6.0)는 압축 설정과 상관없이 늘 넣는다 — 옛 버전은 모르는 caps를 무시한다.
+    let mut caps = compress::local_caps();
+    caps.push(proto::CAP_RX_PROGRESS.to_string());
+    Hello { minor: crate::PROTOCOL_MINOR, caps, app: format!("{app} {}", crate::VERSION), name }
 }
 
 /// 상대 앱 종류: `"desktop"` / `"cli"` / `"unknown"`.
@@ -632,25 +640,66 @@ async fn send_inner(conn: &Connection, files: Arc<Vec<LocalFile>>, progress: Arc
     progress.set_phase(Phase::Transferring);
     report.bytes = total;
 
-    // 작업 목록: (파일 번호, 청크 번호)
-    let mut queue = VecDeque::new();
+    // 작업 목록 (v0.6.0): 이어진 청크 "묶음"을 하나씩 꺼낸다 (설계 §3.1). 묶음 안의 청크는 한 스트림으로 순서대로 가서
+    // 스트림 문맥 압축이 이어진 데이터를 본다. 파일 경계는 넘어도 된다(작은 파일 여러 개가 한 묶음).
+    let mut jobs: Vec<(usize, u64, u64)> = Vec::new();
     let mut hashes: HashMap<usize, Arc<Mutex<Vec<[u8; 32]>>>> = HashMap::new();
     for &i in &accepted {
         let e = &files[i].entry;
         let n = chunk_count(e.size, e.chunk_size);
         hashes.insert(i, Arc::new(Mutex::new(vec![[0u8; 32]; n as usize])));
         for c in 0..n {
-            queue.push_back((i, c));
+            jobs.push((i, c, chunk_len(e.size, e.chunk_size, c)));
         }
     }
-    let queue = Arc::new(Mutex::new(queue));
+    let queue = Arc::new(Mutex::new(make_runs(&jobs, run_target(total, offer.data_streams))));
     let hashes = Arc::new(hashes);
+
+    // (v0.6.0, C30·C29) 받는 쪽이 PROGRESS를 보낼 수 있으면(caps) 진행률을 받는 쪽 확인 기준으로, 중계에서는 날아가는 양에 상한.
+    let peer_confirms = peer.caps.iter().any(|c| c == proto::CAP_RX_PROGRESS);
+    let peer_prog = Arc::new(PeerProg::default());
+    progress.confirmed.store(0, Ordering::Relaxed);
+    progress.confirmed_wire.store(0, Ordering::Relaxed);
+    progress.confirming.store(peer_confirms, Ordering::Relaxed);
+    // 제어 스트림은 이제 작업 하나가 읽는다: PROGRESS는 반영하고, 나머지(VERIFIED·ERROR·CANCEL)는 넘겨준다.
+    let (ctl_frames, mut ctl_in) = tokio::sync::mpsc::unbounded_channel::<Result<proto::Frame>>();
+    let _ctl_reader = AbortOnDrop(tokio::spawn({
+        let (peer_prog, progress) = (peer_prog.clone(), progress.clone());
+        async move {
+            loop {
+                match proto::read_frame(&mut ctl_rx).await {
+                    Ok(Some(f)) if f.ty == FrameType::Progress => {
+                        if let Ok(m) = f.decode::<proto::ProgressMsg>() {
+                            peer_prog.update(m);
+                            progress.confirmed.store(m.written, Ordering::Relaxed);
+                            progress.confirmed_wire.store(m.wire, Ordering::Relaxed);
+                        }
+                    }
+                    Ok(Some(f)) => {
+                        if ctl_frames.send(Ok(f)).is_err() {
+                            break;
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(e) => {
+                        let _ = ctl_frames.send(Err(e));
+                        break;
+                    }
+                }
+            }
+        }
+    }));
 
     let start = Instant::now();
     let pacer = Arc::new(Pacer::default());
     let link0 = link_start(conn);
+    let path_now = Arc::new(AtomicU8::new(path_code(link0.kind)));
     let ctrl = Arc::new(Mutex::new(Ctrl::new(mode, ladder.clone(), offer.data_streams, link0.bytes_per_sec)));
-    ctrl.lock().expect("ctrl").note_link_start(link0.remembered);
+    {
+        let mut c = ctrl.lock().expect("ctrl");
+        c.note_link_start(link0.remembered);
+        c.note_path_start(link0.kind.map(path_short).unwrap_or("모름"));
+    }
     if let Some(n) = crate::net::net_sample(conn) {
         // 데이터를 보내기 전 RTT = 회선에 아무것도 쌓이지 않았을 때 (병목 판단 기준, v0.5.1)
         ctrl.lock().expect("ctrl").set_base_rtt(n.rtt);
@@ -672,9 +721,33 @@ async fn send_inner(conn: &Connection, files: Arc<Vec<LocalFile>>, progress: Arc
             }
         });
     }
+    // (v0.6.0, C28) 경로 감시: 200 ms마다. 바뀌면(중계 → 직통 등) 회선 추정을 그 경로 기준으로 다시 시작한다.
+    let _path_watch = AbortOnDrop(tokio::spawn({
+        let (conn, ctrl, path_now, peer) = (conn.clone(), ctrl.clone(), path_now.clone(), conn.remote_id());
+        async move {
+            let mut last = path_now.load(Ordering::Relaxed);
+            loop {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                let kind = current_path(&conn);
+                let code = path_code(kind);
+                if code == last || kind.is_none() {
+                    continue;
+                }
+                path_now.store(code, Ordering::Relaxed);
+                last = code;
+                let rtt = crate::net::quic_sample(&conn).map(|q| q.rtt_ms);
+                let key = (*peer.as_bytes(), code);
+                let v = recall_link(&key).unwrap_or_else(|| default_link(kind, rtt));
+                ctrl.lock().expect("ctrl").rebase_link(v);
+            }
+        }
+    }));
     // 파일마다: 압축해도 연달아 안 줄면(사진·영상·ZIP) 그 파일은 원본으로 보낸다.
     let skip: Arc<Vec<AtomicU8>> = Arc::new((0..files.len()).map(|_| AtomicU8::new(0)).collect());
     let sclock = Arc::new(SendClock::default());
+    // (v0.6.0, C29) QUIC에 넘긴 회선 바이트(쓰기 직전에 더함)와 중계 상한 때문에 기다린 시간(µs).
+    let queued = Arc::new(AtomicU64::new(0));
+    let gate_us = Arc::new(AtomicU64::new(0));
     let mut workers = JoinSet::new();
     for _ in 0..offer.data_streams {
         let ctrl = ctrl.clone();
@@ -686,87 +759,154 @@ async fn send_inner(conn: &Connection, files: Arc<Vec<LocalFile>>, progress: Arc
         let hashes = hashes.clone();
         let progress = progress.clone();
         let sclock = sclock.clone();
+        let (peer_prog, path_now, queued, gate_us) = (peer_prog.clone(), path_now.clone(), queued.clone(), gate_us.clone());
         workers.spawn(async move {
             let mut stream = conn.open_uni().await.map_err(|e| anyhow::anyhow!(explain_close(&e)))?;
+            // 이 스트림의 zstd 문맥 (v0.6.0). 레벨을 바꿀 때만 새로 만든다(묶음 경계에서).
+            let mut enc: Option<compress::StreamEnc> = None;
             loop {
-                let job = queue.lock().expect("lock").pop_front();
-                let Some((fi, ci)) = job else { break };
-                let lf = &files[fi];
-                let cs = lf.entry.chunk_size;
-                let len = chunk_len(lf.entry.size, cs, ci);
-                let offset = ci * cs as u64;
-                let path = lf.path.clone();
-                let tried = if skip[fi].load(Ordering::Relaxed) >= 2 { Codec::Raw } else { ctrl.lock().expect("ctrl").pick() };
-                let job = tokio::task::spawn_blocking(move || -> Result<Prepared> {
-                    let t = Instant::now();
-                    let mut f = File::open(&path).with_context(|| format!("파일을 열 수 없어요: {}", path.display()))?;
-                    f.seek(SeekFrom::Start(offset))?;
-                    let mut buf = vec![0u8; len as usize];
-                    f.read_exact(&mut buf).context("파일을 읽는 중에 끝에 닿았어요(보내는 중에 파일이 바뀌었을 수 있어요)")?;
-                    let read_secs = t.elapsed().as_secs_f64();
-                    // 해시는 원본으로 (루트 해시·검증은 압축과 무관).
-                    let t = Instant::now();
-                    let hash = chunk_hash(&buf);
-                    let hash_secs = t.elapsed().as_secs_f64();
-                    if tried == Codec::Raw {
-                        return Ok(Prepared { data: buf, hash, sent: Codec::Raw, compressed: 0, comp_secs: 0.0, read_secs, hash_secs });
-                    }
-                    let t = Instant::now();
-                    let z = tried.compress(&buf);
-                    let comp_secs = t.elapsed().as_secs_f64();
-                    let compressed = z.len();
-                    Ok(if compress::worth_it(buf.len(), compressed) {
-                        Prepared { data: z, hash, sent: tried, compressed, comp_secs, read_secs, hash_secs }
-                    } else {
-                        Prepared { data: buf, hash, sent: Codec::Raw, compressed, comp_secs, read_secs, hash_secs }
-                    })
-                })
-                .await??;
-                StepClock::add(&sclock.read, Duration::from_secs_f64(job.read_secs));
-                StepClock::add(&sclock.hash, Duration::from_secs_f64(job.hash_secs));
-                StepClock::add(&sclock.compress, Duration::from_secs_f64(job.comp_secs));
-                sclock.chunks.fetch_add(1, Ordering::Relaxed);
-                if tried != Codec::Raw {
-                    if job.sent == Codec::Raw {
-                        let _ = skip[fi].fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| Some(v.saturating_add(1)));
-                    } else {
-                        skip[fi].store(0, Ordering::Relaxed);
-                    }
-                }
-                hashes[&fi].lock().expect("lock")[ci as usize] = job.hash;
-                let header = ChunkHeader {
-                    file_id: lf.entry.file_id,
-                    chunk_index: ci,
-                    offset,
-                    len: len as u32,
-                    blake3: job.hash,
-                    codec: job.sent.id(),
-                };
-                let mut job = job;
-                if job.sent != Codec::Raw && ci == 1 && test_corrupt_compressed() {
-                    // 시험 전용: 압축 청크 하나를 일부러 깨뜨려 받는 쪽이 "실패"로 처리하는지 본다.
-                    let mid = job.data.len() / 2;
-                    job.data[mid] ^= 0xFF;
-                }
-                let wire = job.data.len();
-                // 속도 상한은 실제로 회선에 나가는 바이트 기준.
-                let tp = Instant::now();
-                pacer.wait(wire as u64).await;
-                let t = Instant::now();
-                proto::write_chunk(&mut stream, &header, &job.data).await?;
-                let wait = t.elapsed().as_secs_f64();
-                StepClock::add(&sclock.wait, tp.elapsed());
+                let run = queue.lock().expect("lock").pop_front();
+                let Some(run) = run else { break };
+                // 묶음 경계: 조절기가 고른 스트림 레벨이 지금 문맥과 다르면 새 문맥.
+                if let Codec::ZstdStream(l) = ctrl.lock().expect("ctrl").pick()
+                    && enc.as_ref().is_some_and(|e| e.level() != l)
                 {
-                    let mut c = ctrl.lock().expect("ctrl");
-                    c.observe(tried, job.sent, len as usize, job.compressed, wire, job.comp_secs, job.read_secs, wait, || {
-                        crate::net::net_sample(&conn)
-                    });
-                    if c.enabled() {
-                        *progress.live.lock().expect("live") = c.live();
-                    }
+                    enc = None;
                 }
-                progress.done.fetch_add(len, Ordering::Relaxed);
-                progress.wire.fetch_add(wire as u64, Ordering::Relaxed);
+                for (fi, ci) in run {
+                    let lf = &files[fi];
+                    let cs = lf.entry.chunk_size;
+                    let len = chunk_len(lf.entry.size, cs, ci);
+                    let offset = ci * cs as u64;
+                    let path = lf.path.clone();
+                    let tried = if skip[fi].load(Ordering::Relaxed) >= 2 {
+                        Codec::Raw
+                    } else {
+                        match ctrl.lock().expect("ctrl").pick() {
+                            // 묶음 안에서는 문맥 레벨 그대로 (레벨을 바꾸면 문맥이 끊긴다).
+                            Codec::ZstdStream(l) => Codec::ZstdStream(enc.as_ref().map_or(l, |e| e.level())),
+                            c => c,
+                        }
+                    };
+                    let enc_in = if tried.is_stream() { enc.take() } else { None };
+                    let (job, enc_back) = tokio::task::spawn_blocking(move || -> Result<(Prepared, Option<compress::StreamEnc>)> {
+                        let t = Instant::now();
+                        let mut f = File::open(&path).with_context(|| format!("파일을 열 수 없어요: {}", path.display()))?;
+                        f.seek(SeekFrom::Start(offset))?;
+                        let mut buf = vec![0u8; len as usize];
+                        f.read_exact(&mut buf).context("파일을 읽는 중에 끝에 닿았어요(보내는 중에 파일이 바뀌었을 수 있어요)")?;
+                        let read_secs = t.elapsed().as_secs_f64();
+                        // 해시는 원본으로 (루트 해시·검증은 압축과 무관).
+                        let t = Instant::now();
+                        let hash = chunk_hash(&buf);
+                        let hash_secs = t.elapsed().as_secs_f64();
+                        let raw = |buf: Vec<u8>, compressed: usize, comp_secs: f64| Prepared {
+                            data: buf,
+                            hash,
+                            sent: Codec::Raw,
+                            fresh: false,
+                            shrunk: false,
+                            compressed,
+                            comp_secs,
+                            read_secs,
+                            hash_secs,
+                        };
+                        if tried == Codec::Raw {
+                            return Ok((raw(buf, 0, 0.0), enc_in));
+                        }
+                        let t = Instant::now();
+                        if let Codec::ZstdStream(l) = tried {
+                            // 스트림 문맥: 한 번 넣은 청크는 결과가 커도 그대로 보낸다(받는 쪽 문맥과 맞추려고, 설계 §3.2).
+                            let (mut e, fresh) = match enc_in {
+                                Some(e) => (e, false),
+                                None => match compress::StreamEnc::new(l) {
+                                    Ok(e) => (e, true),
+                                    Err(_) => return Ok((raw(buf, 0, 0.0), None)),
+                                },
+                            };
+                            return Ok(match e.pack(&buf) {
+                                Ok(z) => {
+                                    let comp_secs = t.elapsed().as_secs_f64();
+                                    let compressed = z.len();
+                                    let shrunk = compress::worth_it(buf.len(), compressed);
+                                    let p = Prepared { data: z, hash, sent: tried, fresh, shrunk, compressed, comp_secs, read_secs, hash_secs };
+                                    (p, Some(e))
+                                }
+                                // 압축기가 고장 → 문맥을 버리고 원본으로. 다음 스트림 청크는 새 문맥(fresh).
+                                Err(_) => (raw(buf, 0, t.elapsed().as_secs_f64()), None),
+                            });
+                        }
+                        let z = tried.compress(&buf);
+                        let comp_secs = t.elapsed().as_secs_f64();
+                        let compressed = z.len();
+                        Ok(if compress::worth_it(buf.len(), compressed) {
+                            (Prepared { data: z, hash, sent: tried, fresh: false, shrunk: true, compressed, comp_secs, read_secs, hash_secs }, None)
+                        } else {
+                            (raw(buf, compressed, comp_secs), None)
+                        })
+                    })
+                    .await??;
+                    if tried.is_stream() {
+                        enc = enc_back;
+                    }
+                    StepClock::add(&sclock.read, Duration::from_secs_f64(job.read_secs));
+                    StepClock::add(&sclock.hash, Duration::from_secs_f64(job.hash_secs));
+                    StepClock::add(&sclock.compress, Duration::from_secs_f64(job.comp_secs));
+                    sclock.chunks.fetch_add(1, Ordering::Relaxed);
+                    if tried != Codec::Raw {
+                        if job.shrunk {
+                            skip[fi].store(0, Ordering::Relaxed);
+                        } else {
+                            let _ = skip[fi].fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| Some(v.saturating_add(1)));
+                        }
+                    }
+                    if job.fresh {
+                        ctrl.lock().expect("ctrl").note_fresh();
+                    }
+                    hashes[&fi].lock().expect("lock")[ci as usize] = job.hash;
+                    let header = ChunkHeader {
+                        file_id: lf.entry.file_id,
+                        chunk_index: ci,
+                        offset,
+                        len: len as u32,
+                        blake3: job.hash,
+                        codec: job.sent.id(),
+                        fresh: job.fresh,
+                    };
+                    let mut job = job;
+                    if job.sent != Codec::Raw && ci == 1 && test_corrupt_compressed() {
+                        // 시험 전용: 압축 청크 하나를 일부러 깨뜨려 받는 쪽이 "실패"로 처리하는지 본다.
+                        let mid = job.data.len() / 2;
+                        job.data[mid] ^= 0xFF;
+                    }
+                    let wire = job.data.len();
+                    // 속도 상한은 실제로 회선에 나가는 바이트 기준.
+                    let tp = Instant::now();
+                    let mut gate_wait = Duration::ZERO;
+                    if peer_confirms {
+                        gate_wait = relay_gate(&peer_prog, &path_now, &queued, start).await;
+                        gate_us.fetch_add(gate_wait.as_micros() as u64, Ordering::Relaxed);
+                    }
+                    pacer.wait(wire as u64).await;
+                    queued.fetch_add(wire as u64, Ordering::Relaxed);
+                    let t = Instant::now();
+                    proto::write_chunk(&mut stream, &header, &job.data).await?;
+                    // 중계 상한으로 기다린 시간도 "회선이 바빠서 기다림"으로 센다. 안 세면 조절기가 "압축이 병목"으로
+                    // 착각해 가벼운 코덱으로 내려간다(v0.6.0 중계 흉내 첫 실측: lz4 589청크, 169.9초).
+                    let wait = t.elapsed().as_secs_f64() + gate_wait.as_secs_f64();
+                    StepClock::add(&sclock.wait, tp.elapsed());
+                    {
+                        let mut c = ctrl.lock().expect("ctrl");
+                        c.observe(tried, job.sent, len as usize, job.compressed, wire, job.comp_secs, job.read_secs, wait, || {
+                            crate::net::net_sample(&conn)
+                        });
+                        if c.enabled() {
+                            *progress.live.lock().expect("live") = c.live();
+                        }
+                    }
+                    progress.done.fetch_add(len, Ordering::Relaxed);
+                    progress.wire.fetch_add(wire as u64, Ordering::Relaxed);
+                }
             }
             stream.finish().context("데이터 스트림을 닫지 못했어요")?;
             anyhow::Ok(())
@@ -802,9 +942,10 @@ async fn send_inner(conn: &Connection, files: Arc<Vec<LocalFile>>, progress: Arc
         });
     }
 
-    // VERIFIED
+    // VERIFIED (제어 스트림 읽기 작업이 넘겨준다 — PROGRESS는 거기서 이미 걸러짐)
     for _ in &accepted {
-        let v: Verified = proto::expect(&mut ctl_rx, FrameType::Verified).await?;
+        let f = ctl_in.recv().await.context("Verified를 기다리는데 상대가 스트림을 닫았어요")??;
+        let v: Verified = proto::expect_frame(f, FrameType::Verified)?;
         if let Some(lf) = files.iter().find(|f| f.entry.file_id == v.file_id)
             && let Some(r) = report.files.iter_mut().find(|r| r.rel_path == lf.entry.rel_path && !r.ok)
         {
@@ -816,11 +957,14 @@ async fn send_inner(conn: &Connection, files: Arc<Vec<LocalFile>>, progress: Arc
     {
         let c = ctrl.lock().expect("ctrl");
         if report.files.iter().all(|f| f.ok) {
-            remember_link(&link0, c.trusted_link());
+            let key = (link0.key.0, path_now.load(Ordering::Relaxed));
+            remember_link(key, c.trusted_link());
         }
         if mode != Mode::Off {
             let mut st = c.stats();
             st.wide_files = wide_files;
+            st.rx_progress = peer_confirms;
+            st.gate_wait_secs = gate_us.load(Ordering::Relaxed) as f64 / 1e6;
             report.compress = Some(st);
         }
     }
@@ -829,10 +973,125 @@ async fn send_inner(conn: &Connection, files: Arc<Vec<LocalFile>>, progress: Arc
     Ok(report)
 }
 
+/// 작업이 버려지면(오류로 빠져나가면) 같이 멈춘다.
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// (v0.6.0) 묶음 목표 크기: 전체 ÷ (스트림 수 × 8), 1~16 MiB (설계 §3.1).
+fn run_target(total: u64, streams: u32) -> u64 {
+    (total / (streams.max(1) as u64 * 8)).clamp(1 << 20, 16 << 20)
+}
+
+/// (v0.6.0) 작업 `(파일 번호, 청크 번호, 원본 길이)`을 순서대로 이어 붙여, 원본 합이 `target` 이상이 되면 끊는다.
+fn make_runs(jobs: &[(usize, u64, u64)], target: u64) -> VecDeque<Vec<(usize, u64)>> {
+    let mut runs = VecDeque::new();
+    let mut cur = Vec::new();
+    let mut acc = 0u64;
+    for &(fi, ci, len) in jobs {
+        cur.push((fi, ci));
+        acc += len;
+        if acc >= target {
+            runs.push_back(std::mem::take(&mut cur));
+            acc = 0;
+        }
+    }
+    if !cur.is_empty() {
+        runs.push_back(cur);
+    }
+    runs
+}
+
+/// (v0.6.0) 받는 쪽 PROGRESS로 아는 것.
+#[derive(Default)]
+struct PeerProg {
+    wire: AtomicU64,
+    /// (받은 시각, 받는 쪽 회선 바이트) 최근 약 2.5초.
+    hist: Mutex<VecDeque<(Instant, u64)>>,
+    notify: tokio::sync::Notify,
+}
+
+/// (v0.6.0, C29) 중계에서 날아가는 양 상한: 최소 512 KiB, 또는 받는 쪽 처리량 × 1초.
+const GATE_MIN_BYTES: f64 = 512.0 * 1024.0;
+const GATE_SECS: f64 = 1.0;
+/// 받는 쪽 확인이 이만큼 안 오면 상한을 푼다(막혀서 영영 못 보내는 일이 없게).
+const GATE_STALE: Duration = Duration::from_secs(3);
+/// 받는 쪽 처리량을 재는 구간.
+const GATE_RATE_WINDOW: Duration = Duration::from_secs(2);
+
+impl PeerProg {
+    fn update(&self, m: proto::ProgressMsg) {
+        self.wire.store(m.wire, Ordering::Relaxed);
+        let now = Instant::now();
+        let mut h = self.hist.lock().expect("peer prog");
+        h.push_back((now, m.wire));
+        while h.len() > 2 && now.saturating_duration_since(h[1].0) >= GATE_RATE_WINDOW {
+            h.pop_front();
+        }
+        drop(h);
+        self.notify.notify_waiters();
+    }
+
+    /// (마지막으로 받은 시각, 최근 받는 쪽 처리량 바이트/초)
+    fn view(&self) -> (Option<Instant>, Option<f64>) {
+        let h = self.hist.lock().expect("peer prog");
+        let last = h.back().map(|x| x.0);
+        let rate = match (h.front(), h.back()) {
+            (Some(&(t0, b0)), Some(&(t1, b1))) if t1.saturating_duration_since(t0) >= Duration::from_millis(500) => {
+                Some(b1.saturating_sub(b0) as f64 / t1.duration_since(t0).as_secs_f64())
+            }
+            _ => None,
+        };
+        (last, rate)
+    }
+}
+
+/// (v0.6.0, C29) 중계 경로일 때만: 보낸 회선 바이트 − 받는 쪽이 받은 회선 바이트가 상한 아래가 될 때까지 기다린다.
+/// 중계 앞에 몇 MB가 줄을 서면(실측 RTT 7.6초, 100% 뒤 31~36초 기다림) 회선 추정·[그만두기]가 늦어지기 때문.
+/// 직통·LAN이면 바로 돌아온다. 받는 쪽 확인이 3초 넘게 안 오면 상한을 푼다. 기다린 시간을 돌려준다.
+async fn relay_gate(pp: &PeerProg, path_now: &AtomicU8, queued: &AtomicU64, data_start: Instant) -> Duration {
+    let t = Instant::now();
+    loop {
+        if path_now.load(Ordering::Relaxed) != PATH_RELAY {
+            break;
+        }
+        let (last, rate) = pp.view();
+        if last.unwrap_or(data_start).elapsed() > GATE_STALE {
+            break;
+        }
+        let cap = rate.map_or(GATE_MIN_BYTES, |r| (r * GATE_SECS).max(GATE_MIN_BYTES));
+        let in_flight = queued.load(Ordering::Relaxed).saturating_sub(pp.wire.load(Ordering::Relaxed));
+        if (in_flight as f64) <= cap {
+            break;
+        }
+        let _ = tokio::time::timeout(Duration::from_millis(100), pp.notify.notified()).await;
+    }
+    t.elapsed()
+}
+
 /// 시험 전용 스위치 `P2PS_TEST_CORRUPT_COMPRESSED=1`: 파일마다 두 번째 청크가 압축됐으면 한 바이트를 뒤집어 보낸다.
 fn test_corrupt_compressed() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("P2PS_TEST_CORRUPT_COMPRESSED").is_ok_and(|v| v == "1"))
+}
+
+/// 시험 전용 스위치 `P2PS_TEST_PRETEND_RELAY=1` (v0.6.0): 보내는 쪽이 경로를 "중계"로 보고 C28(처음 1.5 Mbps)·
+/// C29(날아가는 양 상한)를 켠다. 실제 중계 서버에 닿지 않는 시험 환경(루프백 + 속도 제한)에서 확인하려고.
+fn test_pretend_relay() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("P2PS_TEST_PRETEND_RELAY").is_ok_and(|v| v == "1"))
+}
+
+/// 보내는 쪽이 판단에 쓰는 지금 경로 종류 (시험 스위치 포함).
+fn current_path(conn: &Connection) -> Option<crate::net::PathKind> {
+    if test_pretend_relay() {
+        return Some(crate::net::PathKind::Relay);
+    }
+    crate::net::selected_path(conn).map(|(k, _)| k)
 }
 
 /// 보내기 작업자가 읽고 해시하고(필요하면) 압축한 청크.
@@ -840,6 +1099,10 @@ struct Prepared {
     data: Vec<u8>,
     hash: [u8; 32],
     sent: Codec,
+    /// (v0.6.0) 새 스트림 문맥의 첫 청크.
+    fresh: bool,
+    /// 원본의 95% 미만으로 줄었는지 (안 줄면 그 파일의 건너뛰기 수를 올린다).
+    shrunk: bool,
     compressed: usize,
     comp_secs: f64,
     /// 파일 열기·읽기 / 해시에 걸린 시간 (v0.5.3, 단계별 시간·병목 판단용).
@@ -919,31 +1182,73 @@ fn read_probe_spots(paths: &[PathBuf], sizes: &[u64]) -> Option<Vec<Vec<u8>>> {
     (!out.is_empty()).then_some(out)
 }
 
-/// 회선을 재기 전의 가정: RTT가 아주 짧으면(같은 LAN) 1 Gbps, 아니면 100 Mbps (바이트/초).
-/// 회선 추정 기억의 열쇠: (상대 기기 ID, LAN처럼 가까운지).
-type LinkKey = ([u8; 32], bool);
+/// 회선 추정 기억의 열쇠: (상대 기기 ID, 경로 종류 [`path_code`]) — v0.6.0. v0.5.x는 (ID, RTT < 3 ms)였다.
+type LinkKey = ([u8; 32], u8);
+
+/// 경로 종류 번호 (원자 변수·기억 열쇠용).
+const PATH_UNKNOWN: u8 = 0;
+const PATH_LAN: u8 = 1;
+const PATH_DIRECT: u8 = 2;
+const PATH_RELAY: u8 = 3;
+const PATH_OTHER: u8 = 4;
+
+fn path_code(kind: Option<crate::net::PathKind>) -> u8 {
+    use crate::net::PathKind;
+    match kind {
+        None => PATH_UNKNOWN,
+        Some(PathKind::Lan) => PATH_LAN,
+        Some(PathKind::Direct) => PATH_DIRECT,
+        Some(PathKind::Relay) => PATH_RELAY,
+        Some(PathKind::Other) => PATH_OTHER,
+    }
+}
+
+/// 기록용 짧은 경로 이름.
+fn path_short(kind: crate::net::PathKind) -> &'static str {
+    use crate::net::PathKind;
+    match kind {
+        PathKind::Lan => "LAN",
+        PathKind::Direct => "직통",
+        PathKind::Relay => "중계",
+        PathKind::Other => "기타",
+    }
+}
+
+/// (v0.6.0, C28) 중계로 시작할 때 처음 회선 추정 1.5 Mbps (n0 공용 중계 실측 약 1 Mbps).
+/// v0.5.x는 중계에서도 100 Mbps로 시작해서 처음 몇 MB를 가벼운 코덱으로 보냈다(세트 1 zstd 19가 657청크 중 88개).
+pub const RELAY_START_BPS: f64 = 1.5e6 / 8.0;
+
+/// 기억 값이 없을 때의 가정 (바이트/초): 중계면 1.5 Mbps, RTT가 아주 짧으면(같은 LAN) 1 Gbps, 그 밖 100 Mbps.
+fn default_link(kind: Option<crate::net::PathKind>, rtt_ms: Option<f64>) -> f64 {
+    if kind == Some(crate::net::PathKind::Relay) {
+        return RELAY_START_BPS;
+    }
+    if rtt_ms.is_some_and(|r| r > 0.0 && r < 3.0) { 1e9 / 8.0 } else { 100e6 / 8.0 }
+}
 
 /// 처음 회선 추정과 그 출처 (v0.5.2).
 struct LinkStart {
     bytes_per_sec: f64,
     remembered: bool,
     key: LinkKey,
+    kind: Option<crate::net::PathKind>,
 }
 
-/// 같은 기기와의 지난 전송에서 잰 회선 추정 (v0.5.2). 열쇠 = (상대 기기 ID, LAN처럼 가까운지(RTT < 3 ms)).
+/// 같은 기기와의 지난 전송에서 잰 회선 추정 (v0.5.2). 열쇠 = (상대 기기 ID, 경로 종류).
 /// 앱이 켜져 있는 동안만 기억한다 — CLI는 한 번 보내고 끝나므로 효과가 없다.
 static LINK_MEMORY: LazyLock<Mutex<HashMap<LinkKey, (f64, Instant)>>> = LazyLock::new(Default::default);
 /// 기억한 회선 추정을 믿는 시간 (네트워크를 옮겼을 수 있으니 오래 믿지 않는다).
 const LINK_MEMORY_TTL: Duration = Duration::from_secs(30 * 60);
 
-/// 처음 회선 추정: 같은 기기·같은 거리(LAN/먼 경로)로 30분 안에 보낸 적이 있으면 그때 잰 값,
-/// 아니면 RTT로 가정(3 ms 미만 1 Gbps, 그 밖 100 Mbps). 첫 판단 구간(8청크)부터는 실제로 잰 값으로 바뀐다.
+/// 처음 회선 추정: 같은 기기·같은 경로 종류로 30분 안에 보낸 적이 있으면 그때 잰 값, 아니면 [`default_link`].
+/// 첫 판단 구간(8청크)부터는 실제로 잰 값으로 바뀐다.
 fn link_start(conn: &Connection) -> LinkStart {
-    let lan = matches!(crate::net::quic_sample(conn), Some(q) if q.rtt_ms > 0.0 && q.rtt_ms < 3.0);
-    let key = (*conn.remote_id().as_bytes(), lan);
+    let kind = current_path(conn);
+    let rtt = crate::net::quic_sample(conn).map(|q| q.rtt_ms);
+    let key = (*conn.remote_id().as_bytes(), path_code(kind));
     match recall_link(&key) {
-        Some(v) => LinkStart { bytes_per_sec: v, remembered: true, key },
-        None => LinkStart { bytes_per_sec: if lan { 1e9 / 8.0 } else { 100e6 / 8.0 }, remembered: false, key },
+        Some(v) => LinkStart { bytes_per_sec: v, remembered: true, key, kind },
+        None => LinkStart { bytes_per_sec: default_link(kind, rtt), remembered: false, key, kind },
     }
 }
 
@@ -951,14 +1256,14 @@ fn recall_link(key: &LinkKey) -> Option<f64> {
     LINK_MEMORY.lock().expect("link memory").get(key).filter(|(_, at)| at.elapsed() < LINK_MEMORY_TTL).map(|(v, _)| *v)
 }
 
-/// 전송이 성공하고 회선을 믿을 만큼 쟀으면 기억한다.
-fn remember_link(start: &LinkStart, trusted: Option<f64>) {
+/// 전송이 성공하고 회선을 믿을 만큼 쟀으면 기억한다 (끝날 때의 경로 종류로).
+fn remember_link(key: LinkKey, trusted: Option<f64>) {
     if let Some(v) = trusted.filter(|v| v.is_finite() && *v > 0.0) {
         let mut m = LINK_MEMORY.lock().expect("link memory");
         if m.len() > 64 {
             m.retain(|_, (_, at)| at.elapsed() < LINK_MEMORY_TTL);
         }
-        m.insert(start.key, (v, Instant::now()));
+        m.insert(key, (v, Instant::now()));
     }
 }
 
@@ -1000,9 +1305,13 @@ fn codec_name(id: u8) -> String {
         compress::ID_RAW => "원본".into(),
         compress::ID_LZ4 => "lz4".into(),
         compress::ID_ZSTD => "zstd".into(),
+        compress::ID_ZSTD_STREAM => "zstd 스트림".into(),
         n => format!("알 수 없음({n})"),
     }
 }
+
+/// (v0.6.0, C30) 받는 쪽이 PROGRESS를 보내는 간격.
+const PROGRESS_EVERY_MS: u64 = 250;
 
 /// 받기가 끝나기 전에 오류·취소(퓨처가 버려짐)로 빠져나가면 임시 파일을 지운다.
 /// 성공한 파일은 이미 이름이 바뀌어 `.p2ps-part`가 없으므로 지울 것이 없다.
@@ -1784,6 +2093,41 @@ where
         .await?;
 
     let start = Instant::now();
+    // (v0.6.0, C30) 보내는 쪽이 받을 수 있으면(caps) 250 ms마다 "여기까지 받아 썼어요"를 알린다. 제어 스트림 쓰기는
+    // 데이터 구간 동안 이 작업이 맡고, 데이터가 끝나면 마지막 값을 한 번 보내고 돌려준다(VERIFIED는 그 뒤).
+    let send_progress = peer.caps.iter().any(|c| c == proto::CAP_RX_PROGRESS);
+    let (prog_stop, prog_job) = if send_progress {
+        let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let progress = progress.clone();
+        let mut tx = ctl_tx;
+        let job = tokio::spawn(async move {
+            let msg = |p: &Progress| proto::ProgressMsg {
+                written: p.done.load(Ordering::Relaxed),
+                wire: p.wire.load(Ordering::Relaxed),
+                ms: start.elapsed().as_millis().min(u32::MAX as u128) as u32,
+            };
+            let mut iv = tokio::time::interval(Duration::from_millis(PROGRESS_EVERY_MS));
+            iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut ok = true;
+            loop {
+                tokio::select! {
+                    _ = &mut stop_rx => break,
+                    _ = iv.tick() => {
+                        if ok {
+                            ok = proto::write_msg(&mut tx, FrameType::Progress, &msg(&progress)).await.is_ok();
+                        }
+                    }
+                }
+            }
+            if ok {
+                let _ = proto::write_msg(&mut tx, FrameType::Progress, &msg(&progress)).await;
+            }
+            tx
+        });
+        (Some(stop_tx), Ok(job))
+    } else {
+        (None, Err(ctl_tx))
+    };
     let rstats = Arc::new(Mutex::new(compress::Stats { mode: "상대가 압축함".into(), negotiated: true, ..Default::default() }));
     let sync_sem = Arc::new(tokio::sync::Semaphore::new(SYNC_PARALLEL));
     let mut tasks = JoinSet::new();
@@ -1796,6 +2140,10 @@ where
         let mut prep_rx = prep_rx.clone();
         let (cancelled, clock) = (cancelled.clone(), clock.clone());
         tasks.spawn(async move {
+            // (v0.6.0) 이 스트림의 zstd 풀기 문맥. `fresh` 청크에서 새로 만들고, 한 번이라도 못 풀거나 해시가 틀리면
+            // 다음 `fresh`까지 이 스트림의 스트림 코덱 청크는 모두 실패로 둔다(문맥을 믿을 수 없음 — 설계 §3.3).
+            let mut dec: Option<compress::StreamDec> = None;
+            let mut broken = false;
             while let Some(frame) = proto::read_frame(&mut stream).await? {
                 ensure!(frame.ty == FrameType::Chunk, "데이터 스트림에 CHUNK가 아닌 {:?}가 왔어요", frame.ty);
                 let (h, data) = proto::split_chunk(&frame.payload)?;
@@ -1806,39 +2154,67 @@ where
                 ensure!(h.offset == h.chunk_index * e.chunk_size as u64, "청크 위치가 이상해요");
                 let want = chunk_len(e.size, e.chunk_size, h.chunk_index);
                 ensure!(h.len as u64 == want, "청크 길이가 이상해요");
+                let use_stream = h.codec == compress::ID_ZSTD_STREAM;
                 if h.codec == compress::ID_RAW {
                     ensure!(data.len() as u64 == want, "청크 길이가 이상해요");
+                } else if use_stream {
+                    // 스트림 문맥은 안 줄어도 그대로 온다 (문맥을 맞추려고). 그래도 원본 + 0.1% + 256바이트까지만.
+                    ensure!(compress::stream_len_ok(want, data.len() as u64), "스트림 압축 청크가 너무 커요");
                 } else {
                     // 압축본은 원본보다 작을 때만 보낸다 (95% 규칙). 같거나 크면 규칙 위반.
                     ensure!((data.len() as u64) < want, "압축된 청크가 원본보다 커요");
                 }
+                if use_stream && h.fresh {
+                    dec = compress::StreamDec::new();
+                    broken = dec.is_none();
+                }
+                let dec_in = if use_stream && !broken { dec.take() } else { None };
                 let wire = data.len() as u64;
                 let codec = h.codec;
                 let data = data.to_vec();
                 let rf2 = rf.clone();
                 wait_part(&mut prep_rx, rf.idx).await?;
                 let file = rf.file.lock().expect("lock").clone().context("이미 마무리한 파일에 청크가 왔어요")?;
-                let complete = tokio::task::spawn_blocking(move || -> Result<bool> {
+                let (complete, dec_back, good) = tokio::task::spawn_blocking(move || -> Result<(bool, Option<compress::StreamDec>, bool)> {
+                    let mut dec_in = dec_in;
                     let i = h.chunk_index as usize;
-                    let fresh = rf2.hashes.lock().expect("lock")[i].is_none() && !rf2.bad.lock().expect("lock").contains(&h.chunk_index);
+                    let first = rf2.hashes.lock().expect("lock")[i].is_none() && !rf2.bad.lock().expect("lock").contains(&h.chunk_index);
                     // 원본 길이까지만 푼다 (압축 폭탄 방지). 못 풀면 해시가 틀린 청크와 같이 실패로 처리.
-                    let data = if codec == compress::ID_RAW { Some(data) } else { compress::decompress(codec, &data, want as usize) };
-                    match data.map(|d| (chunk_hash(&d), d)) {
+                    let data = if codec == compress::ID_RAW {
+                        Some(data)
+                    } else if use_stream {
+                        dec_in.as_mut().and_then(|d| d.unpack(&data, want as usize))
+                    } else {
+                        compress::decompress(codec, &data, want as usize)
+                    };
+                    let good = match data.map(|d| (chunk_hash(&d), d)) {
                         Some((got, d)) if got == h.blake3 => {
                             write_all_at(&file, &d, h.offset)?;
                             rf2.hashes.lock().expect("lock")[i] = Some(got);
+                            true
                         }
-                        _ => rf2.bad.lock().expect("lock").push(h.chunk_index),
-                    }
+                        _ => {
+                            rf2.bad.lock().expect("lock").push(h.chunk_index);
+                            false
+                        }
+                    };
                     drop(file);
-                    if !fresh {
-                        return Ok(false);
+                    if !first {
+                        return Ok((false, dec_in, good));
                     }
                     // 처음 온 청크만 센다 (같은 청크가 두 번 와도 0 아래로 내려가지 않게).
                     let prev = rf2.left.fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| v.checked_sub(1));
-                    Ok(prev == Ok(1) && rf2.bad.lock().expect("lock").is_empty())
+                    Ok((prev == Ok(1) && rf2.bad.lock().expect("lock").is_empty(), dec_in, good))
                 })
                 .await??;
+                if use_stream {
+                    if good && dec_back.is_some() {
+                        dec = dec_back;
+                    } else {
+                        dec = None;
+                        broken = true;
+                    }
+                }
                 if complete {
                     // 파일의 마지막 청크까지 썼다 → 미리 마무리 (받기는 계속, 동시에 최대 4개):
                     // 저장 확정 · (다 받았을 때 방식이면) 출처 표시 · (받는 즉시 방식이면) 닫기.
@@ -1866,6 +2242,12 @@ where
         r.context("받기 작업이 중단됐어요")??;
     }
     report.data_elapsed = start.elapsed();
+    // PROGRESS 작업을 멈추고(마지막 값 한 번) 제어 스트림 쓰기를 돌려받는다.
+    drop(prog_stop);
+    let mut ctl_tx = match prog_job {
+        Ok(job) => job.await.context("진행 알림 작업이 중단됐어요")?,
+        Err(tx) => tx,
+    };
     {
         let st = rstats.lock().expect("stats").clone();
         if st.chunks.keys().any(|k| k != "원본") {
@@ -2457,13 +2839,97 @@ mod write_tests {
     }
 
     #[test]
-    fn link_memory_is_per_peer_and_distance() {
-        let a = LinkStart { bytes_per_sec: 0.0, remembered: false, key: ([7; 32], true) };
-        remember_link(&a, None);
-        assert_eq!(recall_link(&a.key), None, "믿을 만큼 못 쟀으면 기억하지 않음");
-        remember_link(&a, Some(87e6 / 8.0));
-        assert_eq!(recall_link(&a.key), Some(87e6 / 8.0));
-        assert_eq!(recall_link(&([7; 32], false)), None, "먼 경로는 따로");
-        assert_eq!(recall_link(&([8; 32], true)), None, "다른 기기는 따로");
+    fn link_memory_is_per_peer_and_path() {
+        let key = ([7; 32], PATH_LAN);
+        remember_link(key, None);
+        assert_eq!(recall_link(&key), None, "믿을 만큼 못 쟀으면 기억하지 않음");
+        remember_link(key, Some(87e6 / 8.0));
+        assert_eq!(recall_link(&key), Some(87e6 / 8.0));
+        assert_eq!(recall_link(&([7; 32], PATH_RELAY)), None, "중계는 따로 (v0.6.0)");
+        assert_eq!(recall_link(&([7; 32], PATH_DIRECT)), None, "먼 직통도 따로");
+        assert_eq!(recall_link(&([8; 32], PATH_LAN)), None, "다른 기기는 따로");
+    }
+
+    /// (v0.6.0, C28) 중계로 시작하면 1.5 Mbps, LAN(RTT < 3 ms)은 1 Gbps, 그 밖 100 Mbps.
+    #[test]
+    fn default_link_by_path() {
+        use crate::net::PathKind;
+        assert_eq!(default_link(Some(PathKind::Relay), Some(0.5)), RELAY_START_BPS, "중계는 RTT와 상관없이");
+        assert!((RELAY_START_BPS * 8.0 / 1e6 - 1.5).abs() < 1e-9);
+        assert_eq!(default_link(Some(PathKind::Lan), Some(0.8)), 1e9 / 8.0);
+        assert_eq!(default_link(Some(PathKind::Direct), Some(25.0)), 100e6 / 8.0);
+        assert_eq!(default_link(None, None), 100e6 / 8.0);
+    }
+
+    /// (v0.6.0, 설계 §3.1) 묶음: 이어진 청크를 원본 합이 목표 이상이 될 때까지, 파일 경계는 넘어도 된다.
+    #[test]
+    fn runs_cover_every_chunk_in_order() {
+        const K: u64 = 128 * 1024;
+        // 작은 파일 10개(각 청크 2개) + 큰 파일 하나(청크 20개)
+        let mut jobs = Vec::new();
+        for f in 0..10 {
+            jobs.push((f, 0, K));
+            jobs.push((f, 1, K / 2));
+        }
+        for c in 0..20 {
+            jobs.push((10, c, K));
+        }
+        let runs = make_runs(&jobs, 1 << 20);
+        let flat: Vec<(usize, u64)> = runs.iter().flatten().copied().collect();
+        assert_eq!(flat, jobs.iter().map(|&(f, c, _)| (f, c)).collect::<Vec<_>>(), "빠짐·순서 바뀜 없음");
+        assert!(runs.iter().any(|r| r.iter().map(|x| x.0).collect::<std::collections::BTreeSet<_>>().len() > 1), "파일 경계를 넘는 묶음");
+        for r in runs.iter().take(runs.len() - 1) {
+            let bytes: u64 = r.iter().map(|&(f, c)| jobs.iter().find(|j| j.0 == f && j.1 == c).unwrap().2).sum();
+            assert!(((1 << 20)..(1 << 20) + K).contains(&bytes), "{bytes}");
+        }
+        // 목표: 전체 ÷ (스트림 × 8), 1~16 MiB
+        assert_eq!(run_target(63_300_993, 4), 63_300_993 / 32);
+        assert_eq!(run_target(1000, 4), 1 << 20);
+        assert_eq!(run_target(10 << 30, 4), 16 << 20);
+        assert!(make_runs(&[], 1 << 20).is_empty());
+    }
+
+    /// (v0.6.0, C29) 받는 쪽 처리량은 최근 2초로 잰다.
+    #[test]
+    fn peer_rate_from_progress() {
+        let pp = PeerProg::default();
+        assert_eq!(pp.view(), (None, None));
+        pp.update(proto::ProgressMsg { written: 0, wire: 0, ms: 0 });
+        std::thread::sleep(Duration::from_millis(600));
+        pp.update(proto::ProgressMsg { written: 500_000, wire: 75_000, ms: 600 });
+        let (last, rate) = pp.view();
+        assert!(last.is_some());
+        let r = rate.unwrap();
+        assert!(r > 100_000.0 && r < 130_000.0, "약 125 KB/s(1 Mbps): {r}");
+        assert_eq!(pp.wire.load(Ordering::Relaxed), 75_000);
+    }
+
+    #[tokio::test]
+    async fn gate_only_holds_on_relay() {
+        let pp = PeerProg::default();
+        let queued = AtomicU64::new(10 << 20);
+        let path = AtomicU8::new(PATH_DIRECT);
+        let t0 = Instant::now();
+        // 직통이면 10 MB가 날아가는 중이어도 바로
+        assert!(relay_gate(&pp, &path, &queued, t0).await < Duration::from_millis(50));
+        // 중계 + 512 KiB 아래면 바로
+        path.store(PATH_RELAY, Ordering::Relaxed);
+        queued.store(400 << 10, Ordering::Relaxed);
+        assert!(relay_gate(&pp, &path, &queued, Instant::now()).await < Duration::from_millis(50));
+        // 중계 + 많이 날아가는 중 → 받는 쪽이 따라잡을 때까지 기다림
+        queued.store(4 << 20, Ordering::Relaxed);
+        let pp = Arc::new(pp);
+        let pp2 = pp.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            pp2.update(proto::ProgressMsg { written: 0, wire: 4 << 20, ms: 300 });
+        });
+        let w = relay_gate(&pp, &path, &queued, Instant::now()).await;
+        assert!(w >= Duration::from_millis(250) && w < Duration::from_secs(1), "{w:?}");
+        // 받는 쪽 확인이 3초 넘게 안 오면 상한을 푼다(막힘 방지)
+        queued.store(40 << 20, Ordering::Relaxed);
+        let old = Instant::now() - Duration::from_secs(4);
+        let fresh_pp = PeerProg::default();
+        assert!(relay_gate(&fresh_pp, &path, &queued, old).await < Duration::from_millis(50));
     }
 }

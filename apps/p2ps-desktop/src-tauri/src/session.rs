@@ -155,6 +155,8 @@ struct ProgressEv {
     eta: Option<f64>,
     elapsed: Option<f64>,
     path: Option<&'static str>,
+    /// (v0.6.0) 보내는 쪽: 받는 쪽 확인(`done`)보다 보낸 양이 1초어치 넘게 앞설 때만, QUIC에 넘긴 원본 바이트.
+    sent: Option<u64>,
 }
 
 #[derive(Clone, Serialize)]
@@ -404,6 +406,10 @@ fn spawn_ticker(
                 _ => None,
             };
             let eta = speed.and_then(|r| progress::eta(total.saturating_sub(done), r)).map(|d| d.as_secs_f64());
+            let sent = progress
+                .sent_and_confirmed()
+                .filter(|&(s, c)| phase == Phase::Transferring && s.saturating_sub(c) as f64 > speed.unwrap_or(0.0).max(1.0))
+                .map(|(s, _)| s);
             emit(
                 &app,
                 "progress",
@@ -418,6 +424,7 @@ fn spawn_ticker(
                     eta,
                     elapsed: Some(now.duration_since(since).as_secs_f64()),
                     path: path.map(kind_key),
+                    sent,
                 },
             );
         }

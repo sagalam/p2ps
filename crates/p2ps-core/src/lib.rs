@@ -39,8 +39,8 @@ pub const ALPN_TRUST: &[u8] = b"p2ps/trust/0";
 /// 디스크를 빼고 네트워크·QUIC 설정만 재기 위한 것.
 pub const ALPN_BENCH: &[u8] = b"p2ps/bench/0";
 
-/// HELLO에 넣는 minor 버전. 1 = 청크 압축(v0.5.0~). 실제로 압축할지는 caps로 정한다.
-pub const PROTOCOL_MINOR: u32 = 1;
+/// HELLO에 넣는 minor 버전. 1 = 청크 압축(v0.5.0~), 2 = 스트림 문맥·받는 쪽 진행 알림(v0.6.0~). 실제로 쓸지는 caps로 정한다.
+pub const PROTOCOL_MINOR: u32 = 2;
 
 /// 이 빌드의 버전 (Cargo.toml).
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

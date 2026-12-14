@@ -117,12 +117,38 @@ pub struct ChunkHeader {
     pub blake3: [u8; 32],
     /// 데이터 형식 (v0.5.0~): 0 = 원본, 1 = lz4-block, 2 = zstd (`compress::ID_*`).
     /// 0이면 아예 쓰지 않아서 원본 청크는 옛 버전과 바이트까지 같다. 상대 HELLO caps에 있는 코덱만 쓴다.
+    /// v0.6.0: 5 = zstd 스트림 문맥 (`compress::ID_ZSTD_STREAM`, caps `zstd-stream`). 3(brotli)·4(xz)는 예약.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub codec: u8,
+    /// (v0.6.0) 스트림 문맥 코덱에서 "이 청크부터 새 문맥(새 풀기 객체)". 처음 청크와 레벨을 바꿀 때 `true`.
+    /// `false`면 아예 쓰지 않는다 → 옛 코덱 청크 헤더는 v0.5와 바이트까지 같다.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub fresh: bool,
 }
 
 fn is_zero(v: &u8) -> bool {
     *v == 0
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+/// (v0.6.0) HELLO caps 이름: "PROGRESS 프레임을 받아 처리할 수 있다". v0.6.0부터 양쪽이 늘 넣는다.
+/// 받는 쪽은 **보내는 쪽** caps에 이게 있을 때만 PROGRESS를 보낸다 — v0.5 이하 보내는 쪽은 VERIFIED만 기다려서
+/// 그 사이 다른 프레임이 오면 전송이 깨진다.
+pub const CAP_RX_PROGRESS: &str = "rx-progress";
+
+/// (v0.6.0) PROGRESS 프레임: 받는 쪽 → 보내는 쪽, 제어 스트림, 약 250 ms마다 (설계 C30·C29).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProgressMsg {
+    /// 지금까지 풀어서 디스크에 쓴 원본 바이트.
+    pub written: u64,
+    /// 지금까지 받은 회선 바이트 (CHUNK 데이터 기준, 압축된 크기).
+    pub wire: u64,
+    /// ACCEPT를 보낸 때부터 지난 시간 (ms).
+    #[serde(default)]
+    pub ms: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -223,6 +249,11 @@ pub async fn read_frame<R: AsyncRead + Unpin>(r: &mut R) -> Result<Option<Frame>
 /// 특정 종류의 메시지를 기다린다. ERROR·CANCEL이 오면 에러로 바꾼다.
 pub async fn expect<R: AsyncRead + Unpin, T: DeserializeOwned>(r: &mut R, ty: FrameType) -> Result<T> {
     let f = read_frame(r).await?.with_context(|| format!("{ty:?}를 기다리는데 상대가 스트림을 닫았어요"))?;
+    expect_frame(f, ty)
+}
+
+/// 이미 읽은 프레임이 기다리던 종류인지 본다 ([`expect`]와 같은 규칙).
+pub fn expect_frame<T: DeserializeOwned>(f: Frame, ty: FrameType) -> Result<T> {
     match f.ty {
         t if t == ty => f.decode(),
         FrameType::Error => {
@@ -312,7 +343,7 @@ mod tests {
             data_streams: 4,
         };
         write_msg(&mut buf, FrameType::Offer, &offer).await.unwrap();
-        let hdr = ChunkHeader { file_id: 1, chunk_index: 0, offset: 0, len: 3, blake3: [9; 32], codec: 0 };
+        let hdr = ChunkHeader { file_id: 1, chunk_index: 0, offset: 0, len: 3, blake3: [9; 32], codec: 0, fresh: false };
         write_chunk(&mut buf, &hdr, b"abc").await.unwrap();
 
         let mut r = buf.as_slice();
@@ -352,7 +383,7 @@ mod tests {
             blake3: [u8; 32],
         }
         let old = ChunkHeaderOld { file_id: 3, chunk_index: 7, offset: 917504, len: 131072, blake3: [5; 32] };
-        let raw = ChunkHeader { file_id: 3, chunk_index: 7, offset: 917504, len: 131072, blake3: [5; 32], codec: 0 };
+        let raw = ChunkHeader { file_id: 3, chunk_index: 7, offset: 917504, len: 131072, blake3: [5; 32], codec: 0, fresh: false };
         assert_eq!(encode(&raw).unwrap(), encode(&old).unwrap(), "원본 청크 헤더는 옛 형식과 같은 바이트");
         let from_old: ChunkHeader = ciborium::from_reader(encode(&old).unwrap().as_slice()).unwrap();
         assert_eq!(from_old.codec, 0);
@@ -361,6 +392,29 @@ mod tests {
         assert_eq!(seen_by_old, old, "옛 버전은 codec 칸을 무시");
         let back: ChunkHeader = ciborium::from_reader(encode(&zstd).unwrap().as_slice()).unwrap();
         assert_eq!(back.codec, crate::compress::ID_ZSTD);
+        assert!(!back.fresh);
+        // v0.6.0 스트림 청크: fresh 칸이 있어도 옛 버전은 무시하고, 새 버전은 왕복한다.
+        let st = ChunkHeader { codec: crate::compress::ID_ZSTD_STREAM, fresh: true, ..raw };
+        let seen_by_old: ChunkHeaderOld = ciborium::from_reader(encode(&st).unwrap().as_slice()).unwrap();
+        assert_eq!(seen_by_old, old);
+        let back: ChunkHeader = ciborium::from_reader(encode(&st).unwrap().as_slice()).unwrap();
+        assert_eq!((back.codec, back.fresh), (crate::compress::ID_ZSTD_STREAM, true));
+        // fresh=false는 칸 자체를 안 쓴다
+        let nf = ChunkHeader { codec: crate::compress::ID_ZSTD, fresh: false, ..raw };
+        assert_eq!(encode(&nf).unwrap(), encode(&zstd).unwrap());
+    }
+
+    #[tokio::test]
+    async fn progress_frame_roundtrip() {
+        let mut buf = Vec::new();
+        let m = ProgressMsg { written: 123_456_789, wire: 9_876, ms: 250 };
+        write_msg(&mut buf, FrameType::Progress, &m).await.unwrap();
+        let mut r = buf.as_slice();
+        let got: ProgressMsg = expect(&mut r, FrameType::Progress).await.unwrap();
+        assert_eq!(got, m);
+        // 옛 보내는 쪽처럼 VERIFIED만 기다리면 PROGRESS는 오류 → 받는 쪽이 caps를 보고 막아야 하는 이유.
+        let mut r = buf.as_slice();
+        assert!(expect::<_, Verified>(&mut r, FrameType::Verified).await.is_err());
     }
 
     #[test]

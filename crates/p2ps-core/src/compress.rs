@@ -10,6 +10,10 @@
 //! - **계산형 조절기** ([`Ctrl`]): 파일 세 군데로 코덱마다 압축·해제 속도와 압축률을 재 두고(연결·수락 대기 중),
 //!   회선이 바쁠 때(QUIC에 넘기며 기다린 시간이 많을 때) 회선 속도를 재고, 회선이 기다리기만 하면 추정을 올려
 //!   시험하고, 8청크마다 `min(압축 × 작업자 수, 회선 × 압축률, 해제 × 작업자 수)`가 가장 큰 코덱을 고른다.
+//! - **(v0.6.0) 스트림 문맥** (설계 `claude/P2PS-stage2-design-v1.md` §3, C13): 상대 caps에 `zstd-stream`이 있으면
+//!   데이터 스트림(작업자)마다 zstd 압축기를 하나 두고 청크를 이어 넣으면서 청크마다 flush한다 (codec 5).
+//!   앞 청크들이 문맥이 되어 작은 파일이 많을수록 더 줄어든다. 받는 쪽도 스트림마다 풀기 객체 하나 ([`StreamDec`]).
+//!   한 번 압축기에 넣은 청크는 결과가 커도 그대로 보낸다(문맥을 맞추려고). 레벨을 바꾸면 새 문맥(`fresh`).
 
 use std::collections::BTreeMap;
 use std::sync::RwLock;
@@ -20,11 +24,19 @@ use serde::{Deserialize, Serialize};
 /// HELLO caps 이름.
 pub const CAP_LZ4: &str = "lz4-block";
 pub const CAP_ZSTD: &str = "zstd";
+/// (v0.6.0) zstd 스트림 문맥.
+pub const CAP_ZSTD_STREAM: &str = "zstd-stream";
 
 /// 청크 헤더의 `codec` 값.
 pub const ID_RAW: u8 = 0;
 pub const ID_LZ4: u8 = 1;
 pub const ID_ZSTD: u8 = 2;
+// 3 = brotli (예약, 쓰지 않음 — U38), 4 = xz 스트림 (v0.6.1 예정)
+/// (v0.6.0) zstd 스트림 문맥: 스트림마다 이어지는 문맥, 청크마다 flush. 헤더 `fresh`면 새 문맥.
+pub const ID_ZSTD_STREAM: u8 = 5;
+
+/// (v0.6.0) 스트림 문맥 받는 쪽 창 상한 2^24 = 16 MiB (zstd 19가 쓰는 창 8 MiB보다 크고, 메모리는 묶어 둠).
+pub const STREAM_WINDOW_LOG_MAX: u32 = 24;
 
 /// 압축 결과가 원본의 이 비율(%) 이상이면 그 청크는 원본 그대로 보낸다 (문서 C5).
 pub const WORTH_PERCENT: usize = 95;
@@ -41,6 +53,8 @@ pub enum Codec {
     Raw,
     Lz4,
     Zstd(i32),
+    /// (v0.6.0) zstd 스트림 문맥, 레벨.
+    ZstdStream(i32),
 }
 
 impl Codec {
@@ -49,6 +63,21 @@ impl Codec {
             Codec::Raw => ID_RAW,
             Codec::Lz4 => ID_LZ4,
             Codec::Zstd(_) => ID_ZSTD,
+            Codec::ZstdStream(_) => ID_ZSTD_STREAM,
+        }
+    }
+
+    /// 스트림 문맥 코덱인지 (청크마다 따로가 아니라 데이터 스트림마다 이어지는 문맥).
+    pub fn is_stream(self) -> bool {
+        matches!(self, Codec::ZstdStream(_))
+    }
+
+    /// 코덱 속도 재기(청크마다 따로)에서 이 코덱 대신 쓰는 값: zstd 스트림 N → zstd N.
+    /// 압축·풀기 속도는 거의 같고, 압축률은 조절기가 "문맥 보너스"로 고친다.
+    pub fn probe_twin(self) -> Codec {
+        match self {
+            Codec::ZstdStream(l) => Codec::Zstd(l),
+            c => c,
         }
     }
 
@@ -58,26 +87,118 @@ impl Codec {
             Codec::Raw => None,
             Codec::Lz4 => Some(CAP_LZ4),
             Codec::Zstd(_) => Some(CAP_ZSTD),
+            Codec::ZstdStream(_) => Some(CAP_ZSTD_STREAM),
         }
     }
 
-    /// 화면·로그용 이름: `원본`, `lz4`, `zstd 9`.
+    /// 화면·로그용 이름: `원본`, `lz4`, `zstd 9`, `zstd 스트림 9`.
     pub fn label(self) -> String {
         match self {
             Codec::Raw => "원본".into(),
             Codec::Lz4 => "lz4".into(),
             Codec::Zstd(l) => format!("zstd {l}"),
+            Codec::ZstdStream(l) => format!("zstd 스트림 {l}"),
         }
     }
 
+    /// 청크 하나를 따로 압축한다. 스트림 코덱은 문맥 없이 같은 레벨 zstd로 (속도 재기용 — 전송은 [`StreamEnc`]).
     pub fn compress(self, data: &[u8]) -> Vec<u8> {
         match self {
             Codec::Raw => data.to_vec(),
             Codec::Lz4 => lz4_flex::block::compress(data),
             // bulk::compress는 메모리 안에서만 동작하고 실패할 일이 거의 없다. 실패하면 원본으로 보낸다.
-            Codec::Zstd(l) => zstd::bulk::compress(data, l).unwrap_or_else(|_| data.to_vec()),
+            Codec::Zstd(l) | Codec::ZstdStream(l) => zstd::bulk::compress(data, l).unwrap_or_else(|_| data.to_vec()),
         }
     }
+}
+
+// ───────────────────────── 스트림 문맥 (v0.6.0) ─────────────────────────
+
+/// 보내는 쪽: 데이터 스트림(작업자) 하나의 zstd 압축 문맥. 청크를 넣을 때마다 flush해서 청크마다 조각 하나를 낸다.
+/// 레벨은 문맥 안에서 바꿀 수 없다 (단일 스레드 zstd는 프레임 중간 레벨 변경을 무시함 — 설계 §12.1 실험).
+pub struct StreamEnc {
+    level: i32,
+    enc: zstd::stream::raw::Encoder<'static>,
+}
+
+impl StreamEnc {
+    pub fn new(level: i32) -> std::io::Result<Self> {
+        Ok(StreamEnc { level, enc: zstd::stream::raw::Encoder::new(level)? })
+    }
+
+    pub fn level(&self) -> i32 {
+        self.level
+    }
+
+    /// 청크 하나를 문맥에 넣고 flush한 결과. 오류가 나면 이 문맥은 버려야 한다(받는 쪽과 어긋날 수 있음).
+    pub fn pack(&mut self, data: &[u8]) -> std::io::Result<Vec<u8>> {
+        use zstd::stream::raw::{InBuffer, Operation, OutBuffer};
+        let mut out: Vec<u8> = Vec::with_capacity(zstd::zstd_safe::compress_bound(data.len()) + 64);
+        let mut inb = InBuffer::around(data);
+        while inb.pos() < data.len() {
+            if out.len() == out.capacity() {
+                out.reserve(4096);
+            }
+            let pos = out.len();
+            let mut ob = OutBuffer::around_pos(&mut out, pos);
+            self.enc.run(&mut inb, &mut ob)?;
+        }
+        loop {
+            if out.len() == out.capacity() {
+                out.reserve(4096);
+            }
+            let pos = out.len();
+            let mut ob = OutBuffer::around_pos(&mut out, pos);
+            if self.enc.flush(&mut ob)? == 0 {
+                break;
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// 받는 쪽: 데이터 스트림 하나의 zstd 풀기 문맥. `fresh` 청크에서 새로 만든다.
+pub struct StreamDec {
+    dec: zstd::stream::raw::Decoder<'static>,
+}
+
+impl StreamDec {
+    pub fn new() -> Option<Self> {
+        let mut dec = zstd::stream::raw::Decoder::new().ok()?;
+        dec.set_parameter(zstd::zstd_safe::DParameter::WindowLogMax(STREAM_WINDOW_LOG_MAX)).ok()?;
+        Some(StreamDec { dec })
+    }
+
+    /// 조각 하나를 푼다. **정확히 `want` 바이트**가 나오고 입력을 다 써야 성공 (원본 길이까지만 — 압축 폭탄 방지).
+    /// 실패하면 `None` — 이 문맥은 더 믿을 수 없다.
+    pub fn unpack(&mut self, data: &[u8], want: usize) -> Option<Vec<u8>> {
+        use zstd::stream::raw::{InBuffer, Operation, OutBuffer};
+        // 한 바이트 여유: 원본보다 크게 풀리려 하면 그 바이트가 채워져 실패로 드러난다.
+        let mut out: Vec<u8> = Vec::with_capacity(want + 1);
+        let mut inb = InBuffer::around(data);
+        loop {
+            let pos = out.len();
+            let before = (inb.pos(), pos);
+            {
+                let mut ob = OutBuffer::around_pos(&mut out, pos);
+                self.dec.run(&mut inb, &mut ob).ok()?;
+            }
+            if out.len() > want {
+                return None;
+            }
+            // 입력을 다 먹고 더 나올 것도 없을 때까지 (flush한 조각이라 이 청크 몫은 모두 나온다).
+            if (inb.pos(), out.len()) == before {
+                break;
+            }
+        }
+        (inb.pos() == data.len() && out.len() == want).then_some(out)
+    }
+}
+
+/// 스트림 코덱 청크의 길이 상한: 원본보다 조금 클 수 있다(안 줄어드는 데이터는 zstd raw 블록 + 헤더).
+/// 그래도 원본 + 0.1% + 256바이트를 넘으면 규칙 위반으로 본다.
+pub fn stream_len_ok(want: u64, wire: u64) -> bool {
+    wire <= want + want / 1024 + 256
 }
 
 /// 받은 청크를 푼다. **원본 길이 `want`까지만** 풀고, 결과가 정확히 `want`가 아니면 `None`.
@@ -95,6 +216,7 @@ pub fn decompress(id: u8, data: &[u8], want: usize) -> Option<Vec<u8>> {
         }
         // 용량 = want. 더 크게 풀리려 하면 오류로 멈춘다.
         ID_ZSTD => zstd::bulk::decompress(data, want).ok().filter(|o| o.len() == want),
+        // 스트림 문맥은 앞 청크들이 있어야 풀린다 → StreamDec으로만.
         _ => None,
     }
 }
@@ -134,7 +256,12 @@ impl Mode {
             "auto" | "자동" => Some(Mode::Auto),
             "lz4" => Some(Mode::Fixed(Codec::Lz4)),
             "zstd" => Some(Mode::Fixed(Codec::Zstd(3))),
+            "zstd-stream" | "zstd스트림" => Some(Mode::Fixed(Codec::ZstdStream(9))),
             _ => {
+                if let Some(rest) = s.strip_prefix("zstd-stream:").or_else(|| s.strip_prefix("zstd-stream-")) {
+                    let l: i32 = rest.parse().ok()?;
+                    return (1..=19).contains(&l).then_some(Mode::Fixed(Codec::ZstdStream(l)));
+                }
                 let l: i32 = s.strip_prefix("zstd:").or_else(|| s.strip_prefix("zstd-"))?.parse().ok()?;
                 (-7..=19).contains(&l).then_some(Mode::Fixed(Codec::Zstd(l)))
             }
@@ -157,19 +284,33 @@ pub fn mode() -> Mode {
 pub fn local_caps() -> Vec<String> {
     match mode() {
         Mode::Off => vec![],
-        _ => vec![CAP_LZ4.into(), CAP_ZSTD.into()],
+        _ => vec![CAP_LZ4.into(), CAP_ZSTD.into(), CAP_ZSTD_STREAM.into()],
     }
 }
 
-/// 자동 선택 사다리 (빠름 → 세게). 1단계 = lz4·zstd (문서 C2).
+/// 자동 선택 사다리 (빠름 → 세게). 1단계 = lz4·zstd (문서 C2). 옛 버전 상대(v0.5.x)용이자, 코덱 속도 재기 목록.
 pub const LADDER: [Codec; 7] =
     [Codec::Lz4, Codec::Zstd(1), Codec::Zstd(3), Codec::Zstd(6), Codec::Zstd(9), Codec::Zstd(13), Codec::Zstd(19)];
 
+/// (v0.6.0) 상대가 `zstd-stream`을 풀 수 있을 때의 사다리: lz4(청크마다) + zstd 스트림 1·3·6·9·13·19.
+/// lz4 청크는 zstd 문맥에 안 들어가므로 lz4 ↔ zstd 스트림을 오가도 문맥이 살아 있다.
+pub const STREAM_LADDER: [Codec; 7] = [
+    Codec::Lz4,
+    Codec::ZstdStream(1),
+    Codec::ZstdStream(3),
+    Codec::ZstdStream(6),
+    Codec::ZstdStream(9),
+    Codec::ZstdStream(13),
+    Codec::ZstdStream(19),
+];
+
 /// 설정과 상대 caps로 이번 전송에 쓸 사다리를 정한다. 비어 있으면 압축하지 않는다.
 pub fn ladder_for(mode: Mode, peer_caps: &[String]) -> Vec<Codec> {
-    let ok = |c: &Codec| c.cap().is_some_and(|cap| peer_caps.iter().any(|p| p == cap));
+    let has = |cap: &str| peer_caps.iter().any(|p| p == cap);
+    let ok = |c: &Codec| c.cap().is_some_and(has);
     match mode {
         Mode::Off => vec![],
+        Mode::Auto if has(CAP_ZSTD_STREAM) => STREAM_LADDER.iter().copied().filter(ok).collect(),
         Mode::Auto => LADDER.iter().copied().filter(ok).collect(),
         Mode::Fixed(c) => [c].into_iter().filter(ok).collect(),
     }
@@ -188,8 +329,9 @@ pub struct Probe {
 
 impl Probe {
     /// `full` 사다리로 잰 결과에서 `want` 코덱들만 같은 순서로 골라낸다 (상대 caps로 줄어든 사다리용).
+    /// 스트림 코덱은 같은 레벨 zstd 값을 쓴다 ([`Codec::probe_twin`]).
     pub fn subset(&self, full: &[Codec], want: &[Codec]) -> Probe {
-        let idx: Vec<usize> = want.iter().filter_map(|c| full.iter().position(|f| f == c)).collect();
+        let idx: Vec<usize> = want.iter().filter_map(|c| full.iter().position(|f| *f == c.probe_twin())).collect();
         Probe {
             sp_c: idx.iter().map(|&i| self.sp_c[i]).collect(),
             sp_d: idx.iter().map(|&i| self.sp_d[i]).collect(),
@@ -271,6 +413,13 @@ const LOSS_FRACTION: f64 = 0.005;
 const HEAVIER_GAIN: f64 = 1.02;
 /// (v0.5.1) 연달아 원본으로 보낸 청크가 이만큼이면 화면·로그에 "원본(안 줄어듦)"으로 보인다.
 const RAW_STREAK: u32 = 4;
+/// (v0.6.0) 스트림 문맥의 레벨을 바꾸면 문맥이 끊겨 압축률이 1.4~3.5% 떨어진다(설계 §12.1). 그래서 다른 레벨이
+/// 점수가 5% 넘게 높고, **두 판단 구간 연달아** 같은 답일 때만 바꾼다. 실제 바꾸기는 작업자가 묶음 경계에서 한다.
+const LEVEL_GAIN: f64 = 1.05;
+/// (v0.6.0) 처음 회선 추정이 이 이하(2 Mbps)면 코덱 속도를 재기 전에도 사다리 맨 끝(가장 센 칸)으로 시작한다.
+const SLOW_START_BPS: f64 = 2e6 / 8.0;
+/// (v0.6.0) 문맥 보너스(실제 스트림 압축률 ÷ 청크마다 따로 잰 압축률)의 범위.
+const BONUS_RANGE: (f64, f64) = (0.5, 3.0);
 
 /// QUIC가 본 회선 상태. 판단 구간이 끝날 때 한 번 읽는다 (v0.5.1).
 /// 보내기가 막힌 이유가 회선인지 받는 쪽인지 가르는 데 쓴다.
@@ -385,6 +534,17 @@ pub struct Stats {
     pub link_remembered: bool,
     /// 잘 줄어드는 큰 파일이라 청크를 키운(1 MiB) 파일 수 (보내는 쪽만, v0.5.2).
     pub wide_files: u32,
+    /// (v0.6.0) 데이터 시작 때 경로 종류 (`중계`/`LAN`/`직통`, 보내는 쪽만)와, 보내는 중 경로가 바뀌어 회선 추정을 다시 시작한 횟수.
+    pub path_start: String,
+    pub path_changes: u32,
+    /// (v0.6.0) 스트림 문맥으로 보냈는지 (상대가 `zstd-stream`을 지원) · 새 문맥을 연 횟수(작업자 시작·레벨 변경).
+    pub stream: bool,
+    pub stream_fresh: u32,
+    /// (v0.6.0) 문맥 보너스 마지막 값 (보내는 쪽만).
+    pub stream_bonus: Option<f64>,
+    /// (v0.6.0) 받는 쪽 확인(PROGRESS)을 받았는지 · 중계에서 날아가는 양 상한 때문에 기다린 시간(초) (보내는 쪽만).
+    pub rx_progress: bool,
+    pub gate_wait_secs: f64,
 }
 
 impl Stats {
@@ -433,6 +593,17 @@ impl Stats {
         if self.wide_files > 0 {
             parts.push(format!("큰 파일 {}개는 청크 1 MiB", self.wide_files));
         }
+        if self.stream {
+            let bonus = self.stream_bonus.map(|b| format!(", 문맥 보너스 {b:.2}배")).unwrap_or_default();
+            parts.push(format!("스트림 문맥(새 문맥 {}번{bonus})", self.stream_fresh));
+        }
+        if !self.path_start.is_empty() {
+            let ch = if self.path_changes > 0 { format!(" → 경로 바뀜 {}번", self.path_changes) } else { String::new() };
+            parts.push(format!("시작 경로 {}{ch}", self.path_start));
+        }
+        if self.gate_wait_secs >= 0.05 {
+            parts.push(format!("중계 대기열 상한으로 기다림 {:.1}초", self.gate_wait_secs));
+        }
         if let Some(ms) = self.probe_ms {
             parts.push(format!("코덱 속도 재기 {ms:.0} ms"));
         }
@@ -477,6 +648,10 @@ pub struct Ctrl {
     /// 기억할 값은 이들의 **중간값** (v0.5.3 — v0.5.2는 마지막 값이라 흐름이 줄어드는 끝부분의 낮은 값이 들어갔다:
     /// 12/13 실측 세트 3 처음 추정 54 Mbps, 실제 회선 약 93 Mbps).
     trusted: Vec<f64>,
+    /// (v0.6.0) 문맥 보너스: 스트림 코덱의 실제 압축률 ÷ 탐색(청크마다 따로) 압축률, 이동 평균. 모든 스트림 칸에 곱한다.
+    bonus: f64,
+    /// (v0.6.0) 지난 판단 구간에서 "바꾸자"고 나온 스트림 레벨 (두 번 연달아일 때만 바꾼다).
+    pending: Option<usize>,
 }
 
 /// 회선 추정 기억용으로 모아 두는 구간 수 상한 (아주 긴 전송).
@@ -487,8 +662,14 @@ impl Ctrl {
     pub fn new(mode: Mode, ladder: Vec<Codec>, streams: u32, link_guess: f64) -> Self {
         let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2) as f64;
         let streams_f = streams.max(1) as f64;
-        // 속도를 재기 전에는 zstd 3 (사다리에 없으면 첫 단계).
-        let lv = ladder.iter().position(|c| *c == Codec::Zstd(3)).unwrap_or(0);
+        // 속도를 재기 전에는 zstd 3 (스트림 사다리면 zstd 스트림 3, 사다리에 없으면 첫 단계).
+        // (v0.6.0) 단, 처음 회선 추정이 아주 낮으면(중계로 시작, C28) 가장 센 칸 — 그 회선에서는 zstd 19도 압축이 병목이
+        // 아니고, 스트림 문맥은 레벨을 바꾸면 끊기므로 처음부터 센 칸이 낫다 (중계 흉내 세트 2: 첫 16청크가 zstd 스트림 3).
+        let lv = if link_guess <= SLOW_START_BPS && !ladder.is_empty() {
+            ladder.len() - 1
+        } else {
+            ladder.iter().position(|c| matches!(c, Codec::Zstd(3) | Codec::ZstdStream(3))).unwrap_or(0)
+        };
         Ctrl {
             stats: negotiated_stats(mode, !ladder.is_empty()),
             ladder,
@@ -509,7 +690,20 @@ impl Ctrl {
             last_limit: None,
             last_net: None,
             trusted: Vec::new(),
+            bonus: 1.0,
+            pending: None,
         }
+    }
+
+    /// (v0.6.0, C28) 경로가 바뀌었을 때(중계 → 직통 등) 회선 추정을 그 경로의 기억 값·기본값으로 다시 시작한다.
+    /// 앞 경로에서 잰 값은 다음 전송 기억에 섞지 않는다. 코덱도 바로 다시 고른다(레벨을 실제로 바꾸는 건 묶음 경계).
+    pub fn rebase_link(&mut self, bytes_per_sec: f64) {
+        self.link = bytes_per_sec.max(1.0);
+        self.trusted.clear();
+        self.pending = None;
+        self.stats.path_changes += 1;
+        self.lv = self.best(self.link);
+        self.stats.link_mbps = Some(self.link * 8.0 / 1e6);
     }
 
     /// 처음 회선 추정이 어디서 왔는지 기록에 남긴다 (v0.5.2).
@@ -563,7 +757,34 @@ impl Ctrl {
 
     fn score(&self, j: usize, link: f64) -> f64 {
         let p = self.probe.as_ref().expect("probe");
-        (p.sp_c[j] * self.par * self.cpu_f).min(link * p.rat[j]).min(p.sp_d[j] * self.par)
+        (p.sp_c[j] * self.par * self.cpu_f).min(link * self.ratio_est(j)).min(p.sp_d[j] * self.par)
+    }
+
+    /// 칸 `j`의 압축률 추정. 스트림 코덱은 탐색 값 × 문맥 보너스.
+    fn ratio_est(&self, j: usize) -> f64 {
+        let p = self.probe.as_ref().expect("probe");
+        if self.ladder[j].is_stream() { p.rat[j] * self.bonus } else { p.rat[j] }
+    }
+
+    /// (v0.6.0) 스트림 레벨끼리 바꾸는 건 드물게: 5% 넘게 낫고 두 번 연달아일 때만. lz4 ↔ 스트림은 바로.
+    fn settle(&mut self, cand: usize) -> usize {
+        let cur = self.lv;
+        if cand == cur || self.probe.is_none() {
+            self.pending = None;
+            return cand;
+        }
+        if !(self.ladder[cur].is_stream() && self.ladder[cand].is_stream()) {
+            self.pending = None;
+            return cand;
+        }
+        let gain = self.score(cand, self.link) > self.score(cur, self.link) * LEVEL_GAIN;
+        if gain && self.pending == Some(cand) {
+            self.pending = None;
+            cand
+        } else {
+            self.pending = gain.then_some(cand);
+            cur
+        }
     }
 
     /// 사다리는 가벼운 것부터 무거운 것 순서. 무거운 코덱은 점수가 2% 이상 높을 때만 고른다
@@ -620,7 +841,14 @@ impl Ctrl {
             let f = ((orig as f64 / comp_secs) / p.sp_c[j]).clamp(0.05, 4.0);
             self.cpu_f = 0.7 * self.cpu_f + 0.3 * f;
             if compressed > 0 {
-                p.rat[j] = 0.8 * p.rat[j] + 0.2 * (orig as f64 / compressed as f64);
+                let got = orig as f64 / compressed as f64;
+                if tried.is_stream() {
+                    // 스트림 칸은 탐색 값을 그대로 두고 "문맥 보너스"를 배운다 → 다른 레벨 추정에도 같이 쓰인다.
+                    let b = (got / p.rat[j].max(1e-9)).clamp(BONUS_RANGE.0, BONUS_RANGE.1);
+                    self.bonus = 0.8 * self.bonus + 0.2 * b;
+                } else {
+                    p.rat[j] = 0.8 * p.rat[j] + 0.2 * got;
+                }
             }
         }
         self.win_chunks += 1;
@@ -675,7 +903,8 @@ impl Ctrl {
             if limit != Limit::Mid {
                 self.last_limit = Some(limit);
             }
-            self.lv = self.best(self.link);
+            let cand = self.best(self.link);
+            self.lv = self.settle(cand);
             self.stats.link_mbps = Some(self.link * 8.0 / 1e6);
             self.win_start = Instant::now();
             self.win_chunks = 0;
@@ -698,7 +927,22 @@ impl Ctrl {
     }
 
     pub fn stats(&self) -> Stats {
-        self.stats.clone()
+        let mut st = self.stats.clone();
+        if self.ladder.iter().any(|c| c.is_stream()) {
+            st.stream = true;
+            st.stream_bonus = Some(self.bonus);
+        }
+        st
+    }
+
+    /// (v0.6.0) 작업자가 새 스트림 문맥을 열 때마다.
+    pub fn note_fresh(&mut self) {
+        self.stats.stream_fresh += 1;
+    }
+
+    /// (v0.6.0) 데이터 시작 때 경로 이름.
+    pub fn note_path_start(&mut self, label: &str) {
+        self.stats.path_start = label.to_string();
     }
 
     #[cfg(test)]
@@ -1029,6 +1273,192 @@ mod tests {
         assert_eq!(c.live().codec, "원본(안 줄어듦)");
         c.observe(Codec::Zstd(3), Codec::Zstd(3), 131_072, 20_000, 20_000, 0.001, 0.0, 0.0, || None);
         assert_eq!(c.live().codec, "zstd 3");
+    }
+
+    // ───── v0.6.0 스트림 문맥 ─────
+
+    /// 청크마다 flush한 조각을 같은 순서로 풀면 원본이 나온다 (작은 청크·안 줄어드는 청크·빈 청크 섞어서).
+    #[test]
+    fn stream_roundtrip_and_context_helps() {
+        let t = text(1_000_000);
+        let chunks: Vec<&[u8]> = t.chunks(131_072).collect();
+        let mut e = StreamEnc::new(9).unwrap();
+        let mut d = StreamDec::new().unwrap();
+        let mut packed = 0;
+        for c in &chunks {
+            let z = e.pack(c).unwrap();
+            packed += z.len();
+            assert_eq!(d.unpack(&z, c.len()).as_deref(), Some(*c));
+        }
+        let each: usize = chunks.iter().map(|c| Codec::Zstd(9).compress(c).len()).sum();
+        assert!(packed < each, "문맥이 이어지면 청크마다 따로보다 작다: {packed} vs {each}");
+        // 안 줄어드는 데이터: 결과가 원본보다 조금 클 수 있지만 상한 안
+        let n = noise(131_072);
+        let z = e.pack(&n).unwrap();
+        assert!(stream_len_ok(n.len() as u64, z.len() as u64), "{} vs {}", z.len(), n.len());
+        assert_eq!(d.unpack(&z, n.len()).as_deref(), Some(&n[..]));
+        assert!(!stream_len_ok(131_072, 131_072 + 131_072 / 1024 + 257));
+    }
+
+    /// 원본·lz4 청크가 끼어도(문맥에 안 넣음) 스트림 문맥은 양쪽이 같이 이어진다.
+    #[test]
+    fn raw_and_lz4_chunks_do_not_touch_the_context() {
+        let t = text(600_000);
+        let mut e = StreamEnc::new(3).unwrap();
+        let mut d = StreamDec::new().unwrap();
+        for (i, c) in t.chunks(100_000).enumerate() {
+            if i % 2 == 1 {
+                // 홀수 번째는 lz4로 따로 (스트림 문맥 밖)
+                let z = Codec::Lz4.compress(c);
+                assert_eq!(decompress(ID_LZ4, &z, c.len()).as_deref(), Some(c));
+                continue;
+            }
+            let z = e.pack(c).unwrap();
+            assert_eq!(d.unpack(&z, c.len()).as_deref(), Some(c));
+        }
+    }
+
+    /// 길이가 하나라도 다르면 실패, 문맥 없이 중간 조각만 풀면 실패, 폭탄도 원본 길이에서 멈춘다.
+    #[test]
+    fn stream_rejects_wrong_lengths_and_missing_context() {
+        let t = text(400_000);
+        let mut e = StreamEnc::new(19).unwrap();
+        let a = e.pack(&t[..200_000]).unwrap();
+        let b = e.pack(&t[200_000..]).unwrap();
+        // 원본 길이 ±1
+        assert_eq!(StreamDec::new().unwrap().unpack(&a, 200_001), None);
+        assert_eq!(StreamDec::new().unwrap().unpack(&a, 199_999), None);
+        // 두 번째 조각만(fresh 없이 새 풀기 객체) → 프레임 헤더가 없어 못 푼다
+        assert_eq!(StreamDec::new().unwrap().unpack(&b, 200_000), None);
+        // 순서대로면 된다
+        let mut d = StreamDec::new().unwrap();
+        assert!(d.unpack(&a, 200_000).is_some() && d.unpack(&b, 200_000).is_some());
+        // 폭탄: 64 MiB 0을 한 조각으로 → 128 KiB만 원한다고 하면 실패
+        let mut e = StreamEnc::new(19).unwrap();
+        let bomb = e.pack(&vec![0u8; 64 << 20]).unwrap();
+        assert!(bomb.len() < 10_000);
+        assert_eq!(StreamDec::new().unwrap().unpack(&bomb, 128 * 1024), None);
+        // 일반 decompress는 스트림 코덱을 못 푼다 (문맥이 필요)
+        assert_eq!(decompress(ID_ZSTD_STREAM, &a, 200_000), None);
+    }
+
+    /// 조각 하나가 깨지면 그 뒤 조각도 (새 문맥 전까지) 믿을 수 없다 — 받는 쪽이 스트림을 "고장"으로 두는 이유.
+    #[test]
+    fn corrupt_piece_poisons_the_rest_until_fresh() {
+        let t = text(600_000);
+        let mut e = StreamEnc::new(6).unwrap();
+        let mut pieces: Vec<Vec<u8>> = t.chunks(150_000).map(|c| e.pack(c).unwrap()).collect();
+        let mid = pieces[1].len() / 2;
+        pieces[1][mid] ^= 0xFF;
+        let mut d = StreamDec::new().unwrap();
+        assert!(d.unpack(&pieces[0], 150_000).is_some());
+        let second = d.unpack(&pieces[1], 150_000);
+        assert!(second.as_deref() != Some(&t[150_000..300_000]), "깨진 조각은 원본이 안 나옴");
+        // 새 문맥(레벨 변경과 같음)으로 다시 시작하면 다시 된다
+        let mut e2 = StreamEnc::new(9).unwrap();
+        let z = e2.pack(&t[300_000..450_000]).unwrap();
+        assert_eq!(StreamDec::new().unwrap().unpack(&z, 150_000).as_deref(), Some(&t[300_000..450_000]));
+    }
+
+    #[test]
+    fn stream_modes_and_ladders() {
+        assert_eq!(Mode::parse("zstd-stream:19"), Some(Mode::Fixed(Codec::ZstdStream(19))));
+        assert_eq!(Mode::parse("zstd-stream-3"), Some(Mode::Fixed(Codec::ZstdStream(3))));
+        assert_eq!(Mode::parse("zstd-stream"), Some(Mode::Fixed(Codec::ZstdStream(9))));
+        assert_eq!(Mode::parse("zstd-stream:0"), None);
+        assert_eq!(Mode::parse("zstd-stream:20"), None);
+        assert_eq!(Mode::parse("zstd-19"), Some(Mode::Fixed(Codec::Zstd(19))), "옛 글자는 그대로");
+        assert_eq!(Mode::Fixed(Codec::ZstdStream(9)).label(), "압축 zstd 스트림 9 고정");
+
+        let v05 = vec![CAP_LZ4.to_string(), CAP_ZSTD.to_string()];
+        let v06 = vec![CAP_LZ4.to_string(), CAP_ZSTD.to_string(), CAP_ZSTD_STREAM.to_string()];
+        assert_eq!(ladder_for(Mode::Auto, &v05), LADDER.to_vec(), "v0.5 상대에게는 v0.5와 똑같이");
+        assert_eq!(ladder_for(Mode::Auto, &v06), STREAM_LADDER.to_vec());
+        let c = Ctrl::new(Mode::Auto, ladder_for(Mode::Auto, &v06), 4, 100e6 / 8.0);
+        assert_eq!(c.pick(), Codec::ZstdStream(3), "재기 전에는 zstd 스트림 3 (lz4가 아니라)");
+        let c = Ctrl::new(Mode::Auto, ladder_for(Mode::Auto, &v06), 4, 1.5e6 / 8.0);
+        assert_eq!(c.pick(), Codec::ZstdStream(19), "중계로 시작하면 재기 전에도 가장 센 칸");
+        let c = Ctrl::new(Mode::Auto, ladder_for(Mode::Auto, &v05), 4, 1.5e6 / 8.0);
+        assert_eq!(c.pick(), Codec::Zstd(19), "옛 상대에게도 중계면 센 칸");
+        assert_eq!(ladder_for(Mode::Fixed(Codec::ZstdStream(9)), &v05), vec![], "옛 상대에게 스트림 고정은 원본");
+        assert_eq!(ladder_for(Mode::Fixed(Codec::Zstd(9)), &v06), vec![Codec::Zstd(9)], "청크마다 zstd 고정도 그대로 됨");
+        assert!(local_caps().contains(&CAP_ZSTD_STREAM.to_string()) || mode() == Mode::Off);
+        // 탐색 값은 같은 레벨 zstd에서 가져온다
+        let sub = fake_probe().subset(&LADDER, &STREAM_LADDER);
+        assert_eq!(sub, fake_probe());
+        assert_eq!(Codec::ZstdStream(13).probe_twin(), Codec::Zstd(13));
+        assert_eq!((Codec::ZstdStream(1).id(), Codec::ZstdStream(1).label()), (ID_ZSTD_STREAM, "zstd 스트림 1".to_string()));
+    }
+
+    /// 문맥 보너스: 스트림 칸에서 실제로 더 줄면, 그 비율을 다른 스트림 칸 추정에도 곱한다.
+    #[test]
+    fn context_bonus_is_learned_and_shared() {
+        let v06 = vec![CAP_LZ4.to_string(), CAP_ZSTD.to_string(), CAP_ZSTD_STREAM.to_string()];
+        let mut c = Ctrl::new(Mode::Auto, ladder_for(Mode::Auto, &v06), 4, 100e6 / 8.0);
+        c.par = 4.0;
+        c.set_probe(fake_probe());
+        let j9 = c.ladder.iter().position(|x| *x == Codec::ZstdStream(9)).unwrap();
+        let j19 = c.ladder.iter().position(|x| *x == Codec::ZstdStream(19)).unwrap();
+        let (r9, r19) = (c.ratio_est(j9), c.ratio_est(j19));
+        for _ in 0..30 {
+            // zstd 스트림 9로 탐색(6.4배)보다 1.3배 더 줄었다
+            let orig = 131_072;
+            let comp = (orig as f64 / (6.4 * 1.3)) as usize;
+            c.observe(Codec::ZstdStream(9), Codec::ZstdStream(9), orig, comp, comp, orig as f64 / 92e6, 0.0, 0.0, || None);
+        }
+        assert!((c.bonus - 1.3).abs() < 0.02, "{}", c.bonus);
+        assert!((c.ratio_est(j9) / r9 - 1.3).abs() < 0.02);
+        assert!((c.ratio_est(j19) / r19 - 1.3).abs() < 0.02, "다른 레벨에도 같이");
+        let st = c.stats();
+        assert!(st.stream && (st.stream_bonus.unwrap() - 1.3).abs() < 0.02);
+        assert!(st.describe(None, true).contains("스트림 문맥"), "{}", st.describe(None, true));
+    }
+
+    /// 스트림 레벨끼리는 5% 넘게 낫고 두 판단 연달아일 때만 바꾼다. lz4 ↔ 스트림은 바로.
+    #[test]
+    fn stream_level_changes_are_rare() {
+        let v06 = vec![CAP_LZ4.to_string(), CAP_ZSTD.to_string(), CAP_ZSTD_STREAM.to_string()];
+        let mut c = Ctrl::new(Mode::Auto, ladder_for(Mode::Auto, &v06), 4, 1.5e6 / 8.0);
+        c.par = 4.0;
+        c.set_probe(fake_probe());
+        assert_eq!(c.pick(), Codec::ZstdStream(19), "중계(1.5 Mbps)로 시작하면 처음부터 가장 센 칸");
+        // 회선이 100 Mbps로 바뀜 → 한 번은 그대로, 두 번째에 바꿈
+        c.link = 100e6 / 8.0;
+        let cand = c.best(c.link);
+        assert_ne!(c.ladder[cand], Codec::ZstdStream(19));
+        assert_eq!(c.settle(cand), c.lv, "한 번은 기다림");
+        let lv2 = c.settle(cand);
+        assert_eq!(lv2, cand, "두 번 연달아면 바꿈");
+        c.lv = lv2;
+        // 이득이 5% 안이면 안 바꿈: 지금 칸과 바로 옆 칸 점수가 거의 같도록
+        let mut p = fake_probe();
+        p.rat = vec![3.5, 6.0, 6.0, 6.0, 6.0, 6.01, 6.02];
+        p.sp_c = vec![640e6; 7];
+        c.set_probe(p);
+        c.link = 10e6 / 8.0;
+        c.lv = 4;
+        assert_eq!(c.settle(6), 4);
+        assert_eq!(c.settle(6), 4, "5% 안이면 몇 번이고 그대로");
+        // lz4로 가는 건 바로 (문맥이 안 끊김)
+        assert_eq!(c.settle(0), 0);
+    }
+
+    /// 경로가 바뀌면(중계 → 직통) 회선 추정을 다시 시작하고 앞 경로 값은 기억에 안 섞는다.
+    #[test]
+    fn path_change_rebases_the_link() {
+        let v06 = vec![CAP_LZ4.to_string(), CAP_ZSTD.to_string(), CAP_ZSTD_STREAM.to_string()];
+        let mut c = Ctrl::new(Mode::Auto, ladder_for(Mode::Auto, &v06), 4, 1.5e6 / 8.0);
+        c.par = 4.0;
+        c.set_probe(fake_probe());
+        for _ in 0..3 {
+            c.note_trusted();
+            c.stats.win_link += 1;
+        }
+        assert!(c.trusted_link().is_some());
+        c.rebase_link(1e9 / 8.0);
+        assert_eq!(c.trusted_link(), None, "중계에서 잰 값은 버림");
+        assert_ne!(c.pick(), Codec::ZstdStream(19), "1 Gbps면 가벼운 쪽");
+        assert_eq!(c.stats().path_changes, 1);
     }
 
     #[test]
