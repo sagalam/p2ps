@@ -15,7 +15,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use iroh::endpoint::{Connection, ConnectionError};
 use iroh::{Endpoint, EndpointAddr};
 use p2ps_core::net::{self, PathChange, PathKind};
-use p2ps_core::progress::{self, Phase, Progress, SpeedMeter};
+use p2ps_core::progress::{self, Eta, EtaMeter, Phase, Progress, SpeedMeter};
 use p2ps_core::transfer::{self, OfferView, Report};
 use p2ps_core::{ALPN, chunk, confirm};
 use serde::Serialize;
@@ -157,6 +157,10 @@ struct ProgressEv {
     path: Option<&'static str>,
     /// (v0.6.0) 보내는 쪽: 받는 쪽 확인(`done`)보다 보낸 양이 1초어치 넘게 앞설 때만, QUIC에 넘긴 원본 바이트.
     sent: Option<u64>,
+    /// (v0.6.2, ④) 보내는 쪽: 받는 쪽 첫 확인 전이면 지금까지 보낸 회선 바이트 → 화면은 "보내는 중 · 회선 X".
+    wire_sent: Option<u64>,
+    /// (v0.6.2, ④) 남은 시간을 아직 고르게 잴 수 없음 → 화면은 "계산 중".
+    eta_calc: bool,
 }
 
 #[derive(Clone, Serialize)]
@@ -320,7 +324,8 @@ fn track_paths(app: &AppHandle, id: u64, conn: &Connection, start: Instant, log:
     Tracker { current, history }
 }
 
-/// 0.5초마다 진행률. 속도는 최근 3초 이동 평균, 남은 시간은 그 속도로 추정 (CLI와 같은 계산).
+/// 0.5초마다 진행률. 속도는 최근 3초 이동 평균, 남은 시간은 [`EtaMeter`](10초 평균 · 처음 "계산 중" · 변화 폭 제한,
+/// v0.6.2 ④) — CLI와 같은 계산.
 fn spawn_ticker(
     app: AppHandle,
     id: u64,
@@ -333,6 +338,7 @@ fn spawn_ticker(
     tokio::spawn(async move {
         let mut meter = SpeedMeter::new(SPEED_WINDOW);
         let mut wire_meter = SpeedMeter::new(SPEED_WINDOW);
+        let mut eta_meter = EtaMeter::new();
         let mut rate_limit_seen = net::relay_rate_limited(&ep);
         let mut started: Option<Instant> = None;
         let mut tick: u32 = 0;
@@ -405,7 +411,15 @@ fn spawn_ticker(
                 Phase::Transferring if total >= 1_000_000 => wire_meter.sample(now, progress.wire()),
                 _ => None,
             };
-            let eta = speed.and_then(|r| progress::eta(total.saturating_sub(done), r)).map(|d| d.as_secs_f64());
+            let (eta, eta_calc) = match phase {
+                Phase::Transferring if total >= 1_000_000 => match eta_meter.update(now, done, total) {
+                    Eta::Left(d) => (Some(d.as_secs_f64()), false),
+                    Eta::Calculating => (None, true),
+                    Eta::Unknown => (None, false),
+                },
+                _ => (None, false),
+            };
+            let wire_sent = progress.wire_before_confirm();
             let sent = progress
                 .sent_and_confirmed()
                 .filter(|&(s, c)| phase == Phase::Transferring && s.saturating_sub(c) as f64 > speed.unwrap_or(0.0).max(1.0))
@@ -425,6 +439,8 @@ fn spawn_ticker(
                     elapsed: Some(now.duration_since(since).as_secs_f64()),
                     path: path.map(kind_key),
                     sent,
+                    wire_sent,
+                    eta_calc,
                 },
             );
         }

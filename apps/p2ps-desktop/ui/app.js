@@ -932,11 +932,16 @@ on('progress', (p) => {
     $('xfer-mbps').textContent = '';
     $('xfer-wire').hidden = true;
   }
-  $('xfer-eta').textContent = p.phase === 'transferring' && p.eta != null ? `약 ${hd(p.eta)}` : p.phase === 'finishing' ? '곧 끝나요' : '-';
+  // v0.6.2: 남은 시간은 10초 평균. 처음 몇 초는 '계산 중'.
+  $('xfer-eta').textContent = p.phase === 'transferring' && p.eta != null ? `약 ${hd(p.eta)}`
+    : p.phase === 'transferring' && (p.etaCalc || p.wireSent != null) ? '계산 중'
+    : p.phase === 'finishing' ? '곧 끝나요' : '-';
   $('xfer-elapsed').textContent = p.elapsed != null ? hd(p.elapsed) : '-';
   let phase = '';
   // v0.6.0: 진행률은 받는 PC가 받아 쓴 양. 보낸 양이 많이 앞서면(중계 등) 한 줄로 알려 준다.
   if (p.phase === 'transferring' && p.sent != null) phase = `보냄 ${hb(p.sent)} · 받는 PC 확인 ${hb(p.done)}`;
+  // v0.6.2: 받는 PC 첫 확인 전(중계에서 몇 초)에는 0%로 멈춰 보이지 않게 보낸 양을 보여 준다.
+  if (p.phase === 'transferring' && p.wireSent != null) phase = `보내는 중 · 회선 ${hb(p.wireSent)}`;
   if (p.phase === 'finishing') {
     phase = S.role === 'send'
       ? '다 보냈어요. 받는 PC가 파일 전체 해시를 확인하는 중…'

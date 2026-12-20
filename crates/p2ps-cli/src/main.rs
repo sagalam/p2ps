@@ -32,7 +32,7 @@ use clap::{Args, Parser, Subcommand};
 use iroh::endpoint::{Connection, ConnectionError};
 use iroh::{Endpoint, EndpointAddr, SecretKey};
 use p2ps_core::net::{self, NetMode, PathChange, PathKind};
-use p2ps_core::progress::{self, Phase, Progress, SpeedMeter, human_bytes, human_duration};
+use p2ps_core::progress::{Eta, EtaMeter, Phase, Progress, SpeedMeter, human_bytes, human_duration};
 use p2ps_core::relays::{self, RelayChoice};
 use p2ps_core::transfer::{self, FinishMode, LocalFile, MotwWhen, OfferView, Report};
 use p2ps_core::compress::{self, Mode as CompressMode};
@@ -352,7 +352,8 @@ fn track_paths(conn: &Connection, start: Instant, log: &Log) -> PathTracker {
     PathTracker { current, history }
 }
 
-/// 0.5초마다 진행률 한 줄. 속도는 최근 3초 이동 평균, 남은 시간은 그 속도로 추정한다.
+/// 0.5초마다 진행률 한 줄. 속도는 최근 3초 이동 평균, 남은 시간은 10초 평균 + 처음 "계산 중" + 변화 폭 제한
+/// ([`EtaMeter`], v0.6.2 ④).
 fn spawn_progress(
     progress: Arc<Progress>,
     current: Arc<Mutex<Option<PathKind>>>,
@@ -363,6 +364,7 @@ fn spawn_progress(
     tokio::spawn(async move {
         let mut meter = SpeedMeter::new(SPEED_WINDOW);
         let mut wire_meter = SpeedMeter::new(SPEED_WINDOW);
+        let mut eta_meter = EtaMeter::new();
         let mut rate_limit_seen = net::relay_rate_limited(&ep);
         let mut tick: u64 = 0;
         loop {
@@ -405,18 +407,24 @@ fn spawn_progress(
             if total == 0 || phase == Phase::Waiting {
                 continue;
             }
+            let pre_confirm = progress.wire_before_confirm();
             let tail = match phase {
                 Phase::Finishing if sending => "받는 쪽 확인 기다리는 중...".to_string(),
                 Phase::Finishing => "해시 확인·저장 중...".to_string(),
                 _ if total < 1_000_000 => String::new(),
+                // (v0.6.2, ④) 받는 쪽 첫 확인 전: 0%로 멈춰 보이지 않게 보낸 회선 바이트를 보여 준다.
+                _ if pre_confirm.is_some() => format!("보내는 중 · 회선 {}", human_bytes(pre_confirm.unwrap_or(0))),
                 _ => {
                     let now = Instant::now();
                     let wire = wire_meter.sample(now, progress.wire());
+                    let left = eta_meter.update(now, done, total);
                     match meter.sample(now, done) {
                         Some(r) => {
-                            let mut eta = progress::eta(total.saturating_sub(done), r)
-                                .map(|d| format!(" · 남은 약 {}", human_duration(d)))
-                                .unwrap_or_default();
+                            let mut eta = match left {
+                                Eta::Left(d) => format!(" · 남은 약 {}", human_duration(d)),
+                                Eta::Calculating => " · 남은 시간 계산 중".to_string(),
+                                Eta::Unknown => String::new(),
+                            };
                             // (v0.6.0) 받는 쪽 확인 기준일 때, 보낸 양이 1초어치 넘게 앞서 있으면 같이 보여 준다.
                             if let Some((sent, ok)) = progress.sent_and_confirmed()
                                 && sent.saturating_sub(ok) as f64 > r.max(1.0)

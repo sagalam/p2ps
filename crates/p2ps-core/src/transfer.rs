@@ -34,6 +34,7 @@ use iroh::endpoint::Connection;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 
+use crate::bcj;
 use crate::chunk::{self, chunk_count, chunk_hash, chunk_len, root_hash};
 use crate::compress::{self, Codec, Ctrl, Mode};
 use crate::net::explain_close;
@@ -711,6 +712,7 @@ async fn send_inner(conn: &Connection, files: Arc<Vec<LocalFile>>, progress: Arc
         }
     }));
 
+    let compressing = !ladder.is_empty();
     let start = Instant::now();
     let pacer = Arc::new(Pacer::default());
     let link0 = link_start(conn);
@@ -765,6 +767,23 @@ async fn send_inner(conn: &Connection, files: Arc<Vec<LocalFile>>, progress: Arc
             }
         }
     }));
+    // (v0.6.2) 파일마다 x86 필터를 쓸지: 상대가 `bcj-x86`을 되돌릴 수 있고 압축하는 전송이면, PE(x86·x64) 파일만.
+    // 파일 앞 4 KiB만 읽으므로 파일이 많아도 금방 끝난다.
+    let bcj_on = compressing && peer.caps.iter().any(|c| c == bcj::CAP_BCJ_X86) && !bcj::test_disabled();
+    let pe: Arc<Vec<bool>> = Arc::new(if bcj_on {
+        let (files, accepted) = (files.clone(), accepted.clone());
+        tokio::task::spawn_blocking(move || {
+            let mut v = vec![false; files.len()];
+            for i in accepted {
+                v[i] = bcj::file_is_x86_pe(&files[i].path);
+            }
+            v
+        })
+        .await
+        .unwrap_or_default()
+    } else {
+        vec![]
+    });
     // 파일마다: 압축해도 연달아 안 줄면(사진·영상·ZIP) 그 파일은 원본으로 보낸다.
     let skip: Arc<Vec<AtomicU8>> = Arc::new((0..files.len()).map(|_| AtomicU8::new(0)).collect());
     let sclock = Arc::new(SendClock::default());
@@ -783,6 +802,7 @@ async fn send_inner(conn: &Connection, files: Arc<Vec<LocalFile>>, progress: Arc
         let progress = progress.clone();
         let sclock = sclock.clone();
         let (peer_prog, path_now, queued, gate_us) = (peer_prog.clone(), path_now.clone(), queued.clone(), gate_us.clone());
+        let pe = pe.clone();
         workers.spawn(async move {
             let mut stream = conn.open_uni().await.map_err(|e| anyhow::anyhow!(explain_close(&e)))?;
             // 이 스트림의 스트림 문맥 (v0.6.0 zstd, v0.6.1 xz). 코덱·레벨을 바꿀 때만 새로 만든다(묶음 경계에서).
@@ -811,6 +831,7 @@ async fn send_inner(conn: &Connection, files: Arc<Vec<LocalFile>>, progress: Arc
                         }
                     };
                     let enc_in = if tried.is_stream() { enc.take() } else { None };
+                    let filt = tried != Codec::Raw && pe.get(fi).copied().unwrap_or(false);
                     let (job, enc_back) = tokio::task::spawn_blocking(move || -> Result<(Prepared, Option<compress::StreamEnc>)> {
                         let t = Instant::now();
                         let mut f = File::open(&path).with_context(|| format!("파일을 열 수 없어요: {}", path.display()))?;
@@ -822,21 +843,35 @@ async fn send_inner(conn: &Connection, files: Arc<Vec<LocalFile>>, progress: Arc
                         let t = Instant::now();
                         let hash = chunk_hash(&buf);
                         let hash_secs = t.elapsed().as_secs_f64();
-                        let raw = |buf: Vec<u8>, compressed: usize, comp_secs: f64| Prepared {
-                            data: buf,
-                            hash,
-                            sent: Codec::Raw,
-                            fresh: false,
-                            shrunk: false,
-                            compressed,
-                            comp_secs,
-                            read_secs,
-                            hash_secs,
+                        // 원본으로 보낼 때는 필터를 벗긴 원래 바이트로 (원본 청크에는 필터를 쓰지 않는다).
+                        let raw = |mut buf: Vec<u8>, compressed: usize, comp_secs: f64| {
+                            if filt {
+                                bcj::decode(&mut buf, offset);
+                            }
+                            Prepared {
+                                data: buf,
+                                hash,
+                                sent: Codec::Raw,
+                                fresh: false,
+                                filter: bcj::FILTER_NONE,
+                                shrunk: false,
+                                compressed,
+                                comp_secs,
+                                read_secs,
+                                hash_secs,
+                            }
                         };
                         if tried == Codec::Raw {
                             return Ok((raw(buf, 0, 0.0), enc_in));
                         }
                         let t = Instant::now();
+                        // (v0.6.2) PE 실행 파일: 원본 청크 → x86 필터 → 압축 (받는 쪽은 풀기 → 되돌리기 → 해시).
+                        let filter = if filt {
+                            bcj::encode(&mut buf, offset);
+                            bcj::FILTER_X86
+                        } else {
+                            bcj::FILTER_NONE
+                        };
                         if tried.is_stream() {
                             // 스트림 문맥: 한 번 넣은 청크는 결과가 커도 그대로 보낸다(받는 쪽 문맥과 맞추려고, 설계 §3.2).
                             let (mut e, fresh) = match enc_in {
@@ -851,7 +886,8 @@ async fn send_inner(conn: &Connection, files: Arc<Vec<LocalFile>>, progress: Arc
                                     let comp_secs = t.elapsed().as_secs_f64();
                                     let compressed = z.len();
                                     let shrunk = compress::worth_it(buf.len(), compressed);
-                                    let p = Prepared { data: z, hash, sent: tried, fresh, shrunk, compressed, comp_secs, read_secs, hash_secs };
+                                    let p =
+                                        Prepared { data: z, hash, sent: tried, fresh, filter, shrunk, compressed, comp_secs, read_secs, hash_secs };
                                     (p, Some(e))
                                 }
                                 // 압축기가 고장 → 문맥을 버리고 원본으로. 다음 스트림 청크는 새 문맥(fresh).
@@ -862,7 +898,10 @@ async fn send_inner(conn: &Connection, files: Arc<Vec<LocalFile>>, progress: Arc
                         let comp_secs = t.elapsed().as_secs_f64();
                         let compressed = z.len();
                         Ok(if compress::worth_it(buf.len(), compressed) {
-                            (Prepared { data: z, hash, sent: tried, fresh: false, shrunk: true, compressed, comp_secs, read_secs, hash_secs }, None)
+                            (
+                                Prepared { data: z, hash, sent: tried, fresh: false, filter, shrunk: true, compressed, comp_secs, read_secs, hash_secs },
+                                None,
+                            )
                         } else {
                             (raw(buf, compressed, comp_secs), None)
                         })
@@ -885,6 +924,9 @@ async fn send_inner(conn: &Connection, files: Arc<Vec<LocalFile>>, progress: Arc
                     if job.fresh {
                         ctrl.lock().expect("ctrl").note_fresh();
                     }
+                    if job.filter != bcj::FILTER_NONE {
+                        ctrl.lock().expect("ctrl").note_filter();
+                    }
                     hashes[&fi].lock().expect("lock")[ci as usize] = job.hash;
                     let header = ChunkHeader {
                         file_id: lf.entry.file_id,
@@ -894,6 +936,7 @@ async fn send_inner(conn: &Connection, files: Arc<Vec<LocalFile>>, progress: Arc
                         blake3: job.hash,
                         codec: job.sent.id(),
                         fresh: job.fresh,
+                        filter: job.filter,
                     };
                     let mut job = job;
                     if job.sent != Codec::Raw && ci == 1 && test_corrupt_compressed() {
@@ -1129,6 +1172,8 @@ struct Prepared {
     sent: Codec,
     /// (v0.6.0) 새 스트림 문맥의 첫 청크.
     fresh: bool,
+    /// (v0.6.2) 압축 전에 씌운 필터 (`bcj::FILTER_*`). 원본으로 보내면 늘 0.
+    filter: u8,
     /// 원본의 95% 미만으로 줄었는지 (안 줄면 그 파일의 건너뛰기 수를 올린다).
     shrunk: bool,
     compressed: usize,
@@ -1198,13 +1243,20 @@ pub fn prewarm_probe(files: Arc<Vec<LocalFile>>) {
 }
 
 /// 코덱 속도 재기용 조각 (파일 처음·1/3·2/3, 각 128 KiB). 못 읽으면 `None` (재지 않고 zstd 3으로 시작).
+///
+/// (v0.6.2) PE 실행 파일의 조각은 x86 필터를 씌운 뒤 잰다 — 보낼 때도 필터를 거치므로 xz·zstd 비교가 실제와 맞게.
+/// (상대가 `bcj-x86`을 모르면 필터 없이 보내서 압축률을 약 5% 높게 보지만, 받는 쪽 압축률로 곧 고쳐진다.)
 fn read_probe_spots(paths: &[PathBuf], sizes: &[u64]) -> Option<Vec<Vec<u8>>> {
     let mut out = Vec::new();
+    let mut pe: HashMap<usize, bool> = HashMap::new();
     for (fi, start, len) in compress::probe_spots(sizes) {
         let mut f = File::open(&paths[fi]).ok()?;
         f.seek(SeekFrom::Start(start)).ok()?;
         let mut buf = vec![0u8; len];
         f.read_exact(&mut buf).ok()?;
+        if !bcj::test_disabled() && *pe.entry(fi).or_insert_with(|| bcj::file_is_x86_pe(&paths[fi])) {
+            bcj::encode(&mut buf, start);
+        }
         out.push(buf);
     }
     (!out.is_empty()).then_some(out)
@@ -1334,6 +1386,8 @@ fn codec_name(id: u8) -> String {
         compress::ID_LZ4 => "lz4".into(),
         compress::ID_ZSTD => "zstd".into(),
         compress::ID_ZSTD_STREAM => "zstd 스트림".into(),
+        // (v0.6.2) v0.6.1은 받는 쪽 기록에서 xz 스트림을 "알 수 없음(4)"로 적었다.
+        compress::ID_XZ_STREAM => "xz 스트림".into(),
         n => format!("알 수 없음({n})"),
     }
 }
@@ -2205,6 +2259,8 @@ where
                 let dec_in = if use_stream && !broken { dec.take() } else { None };
                 let wire = data.len() as u64;
                 let codec = h.codec;
+                // (v0.6.2) 모르는 필터 번호는 되돌릴 수 없으니 그 청크는 실패로 (해시 틀림과 같은 처리).
+                let filter = h.filter;
                 let data = data.to_vec();
                 let rf2 = rf.clone();
                 wait_part(&mut prep_rx, rf.idx).await?;
@@ -2220,6 +2276,15 @@ where
                         dec_in.as_mut().and_then(|d| d.unpack(&data, want as usize))
                     } else {
                         compress::decompress(codec, &data, want as usize)
+                    };
+                    // (v0.6.2) 풀고 나서 x86 필터 되돌리기 → 해시 (길이는 그대로, 원본 청크에는 필터가 오지 않음).
+                    let data = match filter {
+                        bcj::FILTER_NONE => data,
+                        bcj::FILTER_X86 if codec != compress::ID_RAW => data.map(|mut d| {
+                            bcj::decode(&mut d, h.offset);
+                            d
+                        }),
+                        _ => None,
                     };
                     let good = match data.map(|d| (chunk_hash(&d), d)) {
                         Some((got, d)) if got == h.blake3 => {
@@ -2267,7 +2332,13 @@ where
                 }
                 progress.done.fetch_add(want, Ordering::Relaxed);
                 progress.wire.fetch_add(wire, Ordering::Relaxed);
-                rstats.lock().expect("stats").add(codec_name(codec), want, wire);
+                {
+                    let mut st = rstats.lock().expect("stats");
+                    st.add(codec_name(codec), want, wire);
+                    if filter != bcj::FILTER_NONE {
+                        st.filter_chunks += 1;
+                    }
+                }
             }
             anyhow::Ok(())
         });

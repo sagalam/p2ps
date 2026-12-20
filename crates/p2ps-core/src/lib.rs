@@ -4,6 +4,7 @@
 //! - [`proto`]: 프레이밍(`u32 길이 | u8 종류 | 페이로드`)과 CBOR 메시지 (D3, D50)
 //! - [`chunk`]: 청크 크기 공식(D14)과 루트 해시 방식 A(D50)
 //! - [`compress`]: 청크 압축(v0.5.0, lz4·zstd, 계산형 자동 선택, 원본 길이까지만 풀기)
+//! - [`bcj`]: 실행 파일(PE)용 x86 필터 (v0.6.2, CHUNK `filter` = 1)
 //! - [`confirm`]: PC↔PC 확인 코드 6자리(D20, D50)
 //! - [`transfer`]: 보내기·받기 흐름
 //! - [`progress`]: 진행률·단계, 이동 평균 속도, 남은 시간 (CLI·UI 공용)
@@ -13,6 +14,7 @@
 //!
 //! UI(CLI, 나중에 Tauri)와 무관하게 동작하도록 만든다.
 
+pub mod bcj;
 pub mod chunk;
 pub mod compress;
 pub mod confirm;

@@ -101,6 +101,124 @@ impl Progress {
     pub fn live(&self) -> crate::compress::Live {
         self.live.lock().map(|l| l.clone()).unwrap_or_default()
     }
+
+    /// (v0.6.2, ④) SP: 받는 쪽 확인 기준인데 **아직 첫 확인이 안 왔고** 이미 보내고 있으면, 지금까지 보낸 회선 바이트.
+    /// 화면은 이때 "0%" 대신 "보내는 중 · 회선 X"를 보여 준다 (중계 1 Mbps에서 첫 1 MiB 청크가 도착·확인될 때까지
+    /// 4~8초 동안 0%로 멈춰 보이던 것 — compression v1.6 §2.2, v1.8 §2.2).
+    pub fn wire_before_confirm(&self) -> Option<u64> {
+        if !self.confirming.load(Ordering::Relaxed) || self.confirmed.load(Ordering::Relaxed) > 0 {
+            return None;
+        }
+        let w = self.wire.load(Ordering::Relaxed);
+        (w > 0 && self.phase() == Phase::Transferring).then_some(w)
+    }
+}
+
+/// (v0.6.2, ④) 남은 시간을 [`EtaMeter`]로 고른 결과.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Eta {
+    /// 아직 고르게 잴 만큼 보지 못함 → 화면에 "계산 중".
+    Calculating,
+    /// 남은 시간 (초).
+    Left(Duration),
+    /// 너무 느려서 모름 (100시간 넘음 등).
+    Unknown,
+}
+
+/// 남은 시간 평균 폭의 최소. 짧은 폭(3초)은 1 MiB 청크가 띄엄띄엄 확인될 때마다 튄다 (중계 세트 2: 1분 16초 ↔ 5분 36초).
+/// 실제 폭은 max(10초, 시작부터 지난 시간의 절반) — 긴 전송일수록 넓게 봐서 고르게.
+pub const ETA_WINDOW: Duration = Duration::from_secs(10);
+const ETA_WINDOW_SHARE: f64 = 0.5;
+/// 처음 늘어난 때부터 이만큼은 "계산 중".
+const ETA_WARMUP: Duration = Duration::from_secs(10);
+/// 빠르고 고른 전송(LAN): 늘어난 횟수가 이만큼이고 이만큼 지났으면 일찍 보여 준다.
+const ETA_FAST_STEPS: u32 = 8;
+const ETA_FAST_SPAN: Duration = Duration::from_secs(2);
+/// 한 번에 바뀌는 폭 상한 (초당 비율). 0.5초마다 부르면 한 번에 ±15%, 1초면 ±30%.
+const ETA_STEP_PER_SEC: f64 = 0.3;
+
+/// (v0.6.2, ④) 남은 시간 계산기: 이동 평균 속도(폭 = max(10초, 지난 시간의 절반)) + 처음 10초 "계산 중" +
+/// 한 번에 바뀌는 폭 제한.
+///
+/// 원본 기준 속도로 나누므로 압축률(남은 원본 ÷ 압축률 ÷ 회선 속도)이 저절로 들어간다.
+/// 보여 준 값은 시간이 지나는 만큼 줄어든 값을 기준으로 위아래 폭을 제한한다 → 새 추정이 튀어도 천천히 따라간다.
+#[derive(Debug, Clone)]
+pub struct EtaMeter {
+    samples: VecDeque<(Instant, u64)>,
+    first: Option<Instant>,
+    steps: u32,
+    last_done: u64,
+    shown: Option<(Instant, f64)>,
+}
+
+impl Default for EtaMeter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl EtaMeter {
+    pub fn new() -> Self {
+        Self { samples: VecDeque::new(), first: None, steps: 0, last_done: 0, shown: None }
+    }
+
+    /// 0.5초쯤마다 부른다. `done`·`total`은 화면 진행률과 같은 값([`Progress::snapshot`]).
+    pub fn update(&mut self, now: Instant, done: u64, total: u64) -> Eta {
+        if done < self.last_done {
+            *self = Self::new();
+        }
+        if done > self.last_done {
+            self.first.get_or_insert(now);
+            self.steps = self.steps.saturating_add(1);
+        }
+        self.last_done = done;
+        let Some(first) = self.first else { return Eta::Calculating };
+        let span = now.saturating_duration_since(first);
+        // 이동 평균: 폭 = max(10초, 지난 시간의 절반). 표본은 **늘어난 순간**만 둔다 — 0.5초마다 재면 청크가
+        // 띄엄띄엄 확인될 때 "마지막 확인 뒤 지난 시간"만큼 속도가 톱니처럼 내려갔다 올라간다. 다만 10초 넘게
+        // 안 늘면(멈춤) 지금까지 기다린 시간도 넣는다.
+        if self.samples.back().is_none_or(|&(_, d)| done > d) {
+            self.samples.push_back((now, done));
+        }
+        let window = ETA_WINDOW.max(span.mul_f64(ETA_WINDOW_SHARE));
+        while self.samples.len() >= 3 && now.saturating_duration_since(self.samples[1].0) >= window {
+            self.samples.pop_front();
+        }
+        let rate = match (self.samples.front(), self.samples.back()) {
+            (Some(&(t0, b0)), Some(&(t1, b1))) => {
+                let end = if now.saturating_duration_since(t1) > ETA_WINDOW { now } else { t1 };
+                let dt = end.saturating_duration_since(t0);
+                (dt >= MIN_SPAN).then(|| b1.saturating_sub(b0) as f64 / dt.as_secs_f64())
+            }
+            _ => None,
+        };
+        if span < ETA_WARMUP && !(self.steps >= ETA_FAST_STEPS && span >= ETA_FAST_SPAN) {
+            return Eta::Calculating;
+        }
+        let Some(r) = rate.filter(|r| *r >= 1.0) else {
+            return match self.shown {
+                Some((t, v)) => Eta::Left(Duration::from_secs_f64((v - now.saturating_duration_since(t).as_secs_f64()).max(0.0))),
+                None => Eta::Calculating,
+            };
+        };
+        let raw = total.saturating_sub(done) as f64 / r;
+        if raw > 100.0 * 3600.0 {
+            self.shown = None;
+            return Eta::Unknown;
+        }
+        let v = match self.shown {
+            Some((t, prev)) => {
+                let dt = now.saturating_duration_since(t).as_secs_f64();
+                let expect = (prev - dt).max(0.0);
+                let k = (ETA_STEP_PER_SEC * dt).min(ETA_STEP_PER_SEC);
+                // 0 근처에서 멈추지 않게 위쪽은 1초 더 허용.
+                raw.clamp(expect * (1.0 - k), expect * (1.0 + k) + 1.0)
+            }
+            None => raw,
+        };
+        self.shown = Some((now, v));
+        Eta::Left(Duration::from_secs_f64(v.ceil()))
+    }
 }
 
 /// 이동 평균 속도계. 일정한 간격(예: 0.5초)으로 [`SpeedMeter::sample`]을 부른다.
@@ -190,6 +308,88 @@ mod tests {
     use super::*;
 
     const MIB: u64 = 1024 * 1024;
+
+    /// 중계 세트 2 흉내: 1 MiB 청크가 들쭉날쭉(0.4~2.6초 간격)으로 확인된다. 3초 평균 남은 시간은 크게 튀고,
+    /// [`EtaMeter`]는 처음 "계산 중" 뒤 최대/최소 비가 훨씬 작다.
+    #[test]
+    fn eta_meter_is_calm_on_bursty_confirms() {
+        let t0 = Instant::now();
+        let total = 120 * MIB;
+        let gaps = [0.4, 2.6, 0.9, 1.8, 0.5, 2.2, 1.1, 1.5];
+        let mut events = vec![];
+        let (mut t, mut d) = (5.0, 0u64); // 처음 5초 0
+        while d < total {
+            t += gaps[events.len() % gaps.len()];
+            d = (d + MIB).min(total);
+            events.push((t, d));
+        }
+        let mut old = SpeedMeter::new(Duration::from_secs(3));
+        let mut em = EtaMeter::new();
+        let (mut old_v, mut new_v) = (vec![], vec![]);
+        let mut calc_seen = false;
+        let mut k = 0;
+        let mut now = 0.0;
+        let end = events.last().unwrap().0;
+        while now < end {
+            now += 0.5;
+            while k < events.len() && events[k].0 <= now {
+                k += 1;
+            }
+            let done = if k == 0 { 0 } else { events[k - 1].1 };
+            let at = t0 + Duration::from_secs_f64(now);
+            if let Some(r) = old.sample(at, done)
+                && let Some(e) = eta(total - done, r)
+                && now > 20.0
+                && now < end - 20.0
+            {
+                old_v.push(e.as_secs_f64() + now);
+            }
+            match em.update(at, done, total) {
+                Eta::Calculating => calc_seen = true,
+                Eta::Left(e) if now > 20.0 && now < end - 20.0 => new_v.push(e.as_secs_f64() + now),
+                _ => {}
+            }
+        }
+        assert!(calc_seen);
+        // 끝나는 예상 시각(지금 + 남은 시간)이 얼마나 흔들리나: 최대 ÷ 최소
+        let spread = |v: &[f64]| v.iter().cloned().fold(0.0, f64::max) / v.iter().cloned().fold(f64::INFINITY, f64::min);
+        let (so, sn) = (spread(&old_v), spread(&new_v));
+        assert!(sn < so, "새 {sn:.3} vs 3초 평균 {so:.3}");
+        // 샌드박스 값(12/20): 새 1.154 · 3초 평균 2.598
+        assert!(sn < 1.2 && (sn - 1.0) < (so - 1.0) / 2.0, "끝나는 예상 시각 흔들림 새 {sn:.3} · 3초 평균 {so:.3}");
+    }
+
+    /// LAN처럼 빠르고 고르면 2초쯤에 바로 보여 준다.
+    #[test]
+    fn eta_meter_shows_early_on_steady_fast_links() {
+        let t0 = Instant::now();
+        let mut em = EtaMeter::new();
+        let mut got = None;
+        for i in 1..=10u64 {
+            let at = t0 + Duration::from_millis(250 * i);
+            if let Eta::Left(e) = em.update(at, i * 10 * MIB, 1000 * MIB) {
+                got = Some((i, e));
+                break;
+            }
+        }
+        let (i, e) = got.expect("빠른 전송은 일찍 보여 줌");
+        assert!(i <= 9, "{i}");
+        assert!((e.as_secs_f64() - 22.5).abs() < 3.0, "{e:?}");
+    }
+
+    #[test]
+    fn wire_before_first_confirm() {
+        let p = Progress::default();
+        p.total.store(100, Ordering::Relaxed);
+        p.set_phase(Phase::Transferring);
+        assert_eq!(p.wire_before_confirm(), None, "확인 기준이 아니면 없음");
+        p.confirming.store(true, Ordering::Relaxed);
+        assert_eq!(p.wire_before_confirm(), None, "아직 보낸 게 없음");
+        p.wire.store(40_000, Ordering::Relaxed);
+        assert_eq!(p.wire_before_confirm(), Some(40_000));
+        p.confirmed.store(1, Ordering::Relaxed);
+        assert_eq!(p.wire_before_confirm(), None, "첫 확인이 오면 보통 표시");
+    }
 
     #[test]
     fn confirmed_progress_replaces_sent() {

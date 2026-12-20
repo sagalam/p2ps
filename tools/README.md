@@ -1,0 +1,41 @@
+# tools — 개발용 시험 도구 (배포물에 들어가지 않음)
+
+리눅스 샌드박스에서 CLI끼리 주고받으며 압축·회선 흉내를 재는 도구예요. 앱·CLI 빌드와는 상관없어요.
+개인정보(IP·기기 ID·티켓·사용자 이름)는 들어 있지 않고, 실행해도 결과에 남기지 않아요(티켓은 메모리에서만 씀).
+
+| 파일 | 하는 일 |
+|---|---|
+| `e2e.py` | CLI ↔ CLI 왕복 한 번(같은 PC, `--local-only --temp-key`) → JSON 한 줄(해시 비교·시간·압축 줄) |
+| `relaysim.sh` | `tc`로 루프백을 1 Mbit(중계 흉내)·93 Mbit(LAN 흉내) 등으로 묶고 세트를 보냄 (root 필요) |
+| `sumsim.py` | `relaysim.sh` 출력 요약 한 줄씩 |
+| `probesim.py` | 코덱 재기 조각 세 군데의 zstd 19 · xz 6 압축률 (v0.6.2 xz 보정 값 포함) |
+| `bcj.c` | x86 필터 C 참고 구현(LZMA SDK `Bra86.c` 방식, 퍼블릭 도메인). Rust `p2ps-core::bcj`와 같은 출력인지 비교용 |
+
+## 준비
+```bash
+apt-get install -y iproute2          # tc
+pip install --break-system-packages zstandard   # probesim.py
+gcc -O2 -o tools/bcj tools/bcj.c
+cargo build --release -p p2ps-cli
+```
+시험 세트는 저장소에 없어요(용량). `testset/out/<세트 이름>/` 아래 파일을 두고 `ROOT=`로 가리켜요.
+
+## 예
+```bash
+# 중계 흉내 1 Mbit, 세트 1·2
+ROOT=/path/testset/out SETS="1_code_files 2_big_text" BINS="target/release/p2ps" sudo -E tools/relaysim.sh | tee r.txt
+python3 -I tools/sumsim.py r.txt
+
+# LAN 흉내 93 Mbit + 레벨 바로 바꾸기 끄기 비교
+RATE=93mbit BURST=256kbit RELAY=0 EXTRA="--env P2PS_TEST_NO_FAST_SWITCH=1" ROOT=... sudo -E tools/relaysim.sh
+
+# x86 필터가 C와 같은지
+./tools/bcj enc 1048576 < some.exe > ref.bin
+P2PS_BCJ_IN=some.exe P2PS_BCJ_REF=ref.bin P2PS_BCJ_CHUNK=1048576 cargo test -p p2ps-core --lib matches_c
+```
+
+## 시험용 환경 변수 (보내는 쪽, 릴리스 빌드에도 있음)
+- `P2PS_TEST_PRETEND_RELAY=1` 경로를 중계로 보고 중계 대책을 켬
+- `P2PS_TEST_CORRUPT_COMPRESSED=1` 압축 청크 하나를 일부러 깨뜨림(받는 쪽 실패 처리 확인)
+- `P2PS_TEST_NO_FAST_SWITCH=1` (v0.6.2) 스트림 레벨 "바로 바꾸기" 끄기 — v0.6.0처럼 5%·두 번
+- `P2PS_TEST_NO_BCJ=1` (v0.6.2) x86 필터 끄기

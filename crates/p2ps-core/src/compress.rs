@@ -435,7 +435,14 @@ pub fn mode() -> Mode {
 pub fn local_caps() -> Vec<String> {
     match mode() {
         Mode::Off => vec![],
-        _ => vec![CAP_LZ4.into(), CAP_ZSTD.into(), CAP_ZSTD_STREAM.into(), CAP_XZ_STREAM.into()],
+        // (v0.6.2) bcj-x86: x86 필터를 되돌릴 수 있다 (필터는 압축할 때만 쓰므로 압축을 끄면 같이 뺀다).
+        _ => vec![
+            CAP_LZ4.into(),
+            CAP_ZSTD.into(),
+            CAP_ZSTD_STREAM.into(),
+            CAP_XZ_STREAM.into(),
+            crate::bcj::CAP_BCJ_X86.into(),
+        ],
     }
 }
 
@@ -605,13 +612,16 @@ impl Probe {
 pub fn probe(samples: &[Vec<u8>], ladder: &[Codec]) -> Probe {
     let t = Instant::now();
     let mut p = Probe { sp_c: vec![], sp_d: vec![], rat: vec![], millis: 0.0 };
+    // 첫 조각 하나만의 압축률 (xz 보정용)
+    let mut first: Vec<f64> = Vec::with_capacity(ladder.len());
     for &c in ladder {
         // (v0.6.1) xz는 느려서(xz 6 약 3 MB/s) 첫 조각 하나로만 잰다 — 빠른 회선에서는 어차피 안 고르고,
         // 느린 회선(긴 전송)에서는 실제 압축률로 곧 고쳐진다. 재기 시간 +약 50 ms.
         let samples = if c.is_xz() { &samples[..samples.len().min(1)] } else { samples };
         let total: usize = samples.iter().map(|s| s.len()).sum::<usize>().max(1);
         let (mut ct, mut dt, mut zl) = (0f64, 0f64, 0usize);
-        for s in samples {
+        let mut r0 = 0.0;
+        for (i, s) in samples.iter().enumerate() {
             let a = Instant::now();
             let z = c.compress(s);
             ct += a.elapsed().as_secs_f64();
@@ -619,10 +629,26 @@ pub fn probe(samples: &[Vec<u8>], ladder: &[Codec]) -> Probe {
             let _ = probe_unpack(c, &z, s.len());
             dt += b.elapsed().as_secs_f64();
             zl += z.len();
+            if i == 0 {
+                r0 = s.len() as f64 / z.len().max(1) as f64;
+            }
         }
+        first.push(r0);
         p.sp_c.push(total as f64 / ct.max(1e-6));
         p.sp_d.push(total as f64 / dt.max(1e-6));
         p.rat.push(total as f64 / zl.max(1) as f64);
+    }
+    // (v0.6.2) xz 압축률은 첫 조각 하나로만 쟀으니, 같은 첫 조각에서 가장 센 zstd와 비교한 비율을 세 군데 zstd 값에
+    // 곱한다. 그냥 쓰면 첫 조각(실행 파일이면 PE 헤더 근처 — 잘 안 줄어듦)만 보고 xz를 낮게 쳐서 실행 파일에서도 xz를
+    // 안 골랐다 (12/16 Windows 중계 exe 세트: 포터블 앞 128 KiB zstd 19 2.04배·xz 6 2.18배 vs 파일 전체 3.39·3.67배).
+    if let Some(k) = ladder.iter().rposition(|c| matches!(c, Codec::Zstd(_)))
+        && first[k] > 0.0
+    {
+        for (j, c) in ladder.iter().enumerate() {
+            if c.is_xz() && first[j] > 0.0 {
+                p.rat[j] = first[j] / first[k] * p.rat[k];
+            }
+        }
     }
     p.millis = t.elapsed().as_secs_f64() * 1e3;
     p
@@ -828,6 +854,8 @@ pub struct Stats {
     /// (v0.6.1, C10) 받는 쪽이 HELLO로 알린 xz 풀기 속도(MB/s, 코어 1개)와 코어 수. 없으면 옛 상대.
     pub peer_dec_xz: Option<u32>,
     pub peer_cores: Option<u32>,
+    /// (v0.6.2) x86 필터를 씌워 보낸(받은) 청크 수 (PE 실행 파일, 압축한 청크만).
+    pub filter_chunks: u64,
 }
 
 impl Stats {
@@ -880,6 +908,9 @@ impl Stats {
         if self.wide_files > 0 {
             parts.push(format!("큰 파일 {}개는 청크 1 MiB", self.wide_files));
         }
+        if self.filter_chunks > 0 {
+            parts.push(format!("x86 필터 {}청크", self.filter_chunks));
+        }
         if self.stream {
             let bonus = self.stream_bonus.map(|b| format!(", 문맥 보너스 {b:.2}배")).unwrap_or_default();
             parts.push(format!("스트림 문맥(새 문맥 {}번{bonus})", self.stream_fresh));
@@ -906,6 +937,12 @@ impl Stats {
         v.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
         v.iter().map(|(k, n)| format!("{k} {n}")).collect::<Vec<_>>().join(" · ")
     }
+}
+
+/// (v0.6.2) 시험 스위치 `P2PS_TEST_NO_FAST_SWITCH=1`: 스트림 레벨 "바로 바꾸기"(v0.6.1 B)를 끈다 ([`Ctrl::settle`]).
+fn test_no_fast_switch() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("P2PS_TEST_NO_FAST_SWITCH").is_ok_and(|v| v == "1"))
 }
 
 /// 계산형 조절기. 보내기 작업자들이 `Mutex`로 같이 쓴다.
@@ -1177,9 +1214,13 @@ impl Ctrl {
             self.pending = None;
             return cand;
         }
+        // (v0.6.2) 시험 스위치 `P2PS_TEST_NO_FAST_SWITCH=1`이면 아래 두 "바로 바꾸기"(B)를 건너뛰고 v0.6.0처럼
+        // 5%·두 번 연달아일 때만 바꾼다 — 같은 빌드로 켜고 끄며 LAN 시간을 비교하려고 (v1.7 §4.4, 세트 1 약 +2%).
+        let fast = !test_no_fast_switch();
         // (v0.6.1) 지금 칸의 압축이 회선 추정을 못 채우면(압축이 병목) 가벼운 쪽으로는 5%·한 번이면 바꾼다.
         // 압축이 병목인 동안은 기다릴수록 손해 (샌드박스 10 Mbps 흉내 세트 2: 19에서 13으로 가는 데 약 6초).
-        if cand < cur
+        if fast
+            && cand < cur
             && !self.ladder[cand].is_xz()
             && self.wire_cap(cur).is_some_and(|w| w < self.link)
             && self.score(cand, self.link) > self.score(cur, self.link) * LEVEL_GAIN
@@ -1195,7 +1236,8 @@ impl Ctrl {
         }
         // (v0.6.1, B) 더 센 레벨로 가는데 그 칸도 압축 여유가 넉넉하면(=회선이 병목이라 압축률이 곧 속도) 2%·한 번이면 바꾼다.
         // 문맥이 끊기는 손해(1.4~3.5%)는 한 번뿐이고, 회선 병목에서 압축률 차이는 남은 전송 내내 이득이다.
-        if cand > cur
+        if fast
+            && cand > cur
             && !self.ladder[cand].is_xz()
             && self.has_headroom(cand, self.link) == Some(true)
             && self.score(cand, self.link) > self.score(cur, self.link) * HEAVIER_GAIN
@@ -1397,6 +1439,11 @@ impl Ctrl {
             st.stream_bonus = Some(self.bonus_for(self.lv.min(self.ladder.len() - 1)));
         }
         st
+    }
+
+    /// (v0.6.2) x86 필터를 씌워 보낸 청크 하나.
+    pub fn note_filter(&mut self) {
+        self.stats.filter_chunks += 1;
     }
 
     /// (v0.6.0) 작업자가 새 스트림 문맥을 열 때마다.
@@ -2082,6 +2129,29 @@ mod tests {
         assert!(StreamEnc::new(Codec::Zstd(3)).is_err());
         assert!(StreamEnc::new(Codec::XzStream(10)).is_err());
         assert!(StreamDec::for_id(ID_ZSTD).is_none());
+    }
+
+    /// (v0.6.2) xz는 첫 조각 하나로만 재지만, 같은 조각의 zstd 19와 비교한 비율로 세 군데 값에 맞춘다
+    /// (첫 조각이 잘 안 줄어드는 데이터 — 실행 파일 헤더 — 여도 xz를 낮게 치지 않음).
+    #[test]
+    fn xz_probe_ratio_is_calibrated_to_all_spots() {
+        let mut x = 0x9e37_79b9u64;
+        let mut hard: Vec<u8> = (0..65_536)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                (x % 16) as u8
+            })
+            .collect();
+        hard.extend(text(65_536));
+        let samples = vec![hard, text(131_072), text(131_072)];
+        let p = probe(&samples, &PROBE_LADDER);
+        let (k19, kx6) = (6, 8);
+        assert_eq!((PROBE_LADDER[k19], PROBE_LADDER[kx6]), (Codec::Zstd(19), Codec::XzStream(6)));
+        let only_first = samples[0].len() as f64 / Codec::XzStream(6).compress(&samples[0]).len() as f64;
+        assert!(p.rat[kx6] > only_first * 1.3, "{} vs 첫 조각만 {only_first}", p.rat[kx6]);
+        assert!(p.rat[kx6] > p.rat[k19] * 0.85, "xz 6 {} · zstd 19 {}", p.rat[kx6], p.rat[k19]);
     }
 
     #[test]

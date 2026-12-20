@@ -136,6 +136,10 @@ pub struct ChunkHeader {
     /// `false`면 아예 쓰지 않는다 → 옛 코덱 청크 헤더는 v0.5와 바이트까지 같다.
     #[serde(default, skip_serializing_if = "is_false")]
     pub fresh: bool,
+    /// (v0.6.2) 압축 전에 씌운 필터: 0 = 없음, 1 = x86 BCJ (`bcj::FILTER_X86`, caps `bcj-x86`). 받는 쪽은 풀고 나서
+    /// 되돌린 뒤 해시를 본다. 0이면 아예 쓰지 않는다 → v0.6.1 이하와 바이트까지 같다. 원본(codec 0) 청크에는 쓰지 않는다.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub filter: u8,
 }
 
 fn is_zero(v: &u8) -> bool {
@@ -355,7 +359,7 @@ mod tests {
             data_streams: 4,
         };
         write_msg(&mut buf, FrameType::Offer, &offer).await.unwrap();
-        let hdr = ChunkHeader { file_id: 1, chunk_index: 0, offset: 0, len: 3, blake3: [9; 32], codec: 0, fresh: false };
+        let hdr = ChunkHeader { file_id: 1, chunk_index: 0, offset: 0, len: 3, blake3: [9; 32], codec: 0, fresh: false, filter: 0 };
         write_chunk(&mut buf, &hdr, b"abc").await.unwrap();
 
         let mut r = buf.as_slice();
@@ -395,7 +399,7 @@ mod tests {
             blake3: [u8; 32],
         }
         let old = ChunkHeaderOld { file_id: 3, chunk_index: 7, offset: 917504, len: 131072, blake3: [5; 32] };
-        let raw = ChunkHeader { file_id: 3, chunk_index: 7, offset: 917504, len: 131072, blake3: [5; 32], codec: 0, fresh: false };
+        let raw = ChunkHeader { file_id: 3, chunk_index: 7, offset: 917504, len: 131072, blake3: [5; 32], codec: 0, fresh: false, filter: 0 };
         assert_eq!(encode(&raw).unwrap(), encode(&old).unwrap(), "원본 청크 헤더는 옛 형식과 같은 바이트");
         let from_old: ChunkHeader = ciborium::from_reader(encode(&old).unwrap().as_slice()).unwrap();
         assert_eq!(from_old.codec, 0);
@@ -414,6 +418,16 @@ mod tests {
         // fresh=false는 칸 자체를 안 쓴다
         let nf = ChunkHeader { codec: crate::compress::ID_ZSTD, fresh: false, ..raw };
         assert_eq!(encode(&nf).unwrap(), encode(&zstd).unwrap());
+        // v0.6.2 x86 필터: filter 칸도 옛 버전은 무시하고(보내는 쪽이 caps로 거름), 새 버전은 왕복. 0이면 칸을 안 쓴다.
+        let fx = ChunkHeader { codec: crate::compress::ID_XZ_STREAM, fresh: true, filter: crate::bcj::FILTER_X86, ..raw };
+        let seen_by_old: ChunkHeaderOld = ciborium::from_reader(encode(&fx).unwrap().as_slice()).unwrap();
+        assert_eq!(seen_by_old, old);
+        let back: ChunkHeader = ciborium::from_reader(encode(&fx).unwrap().as_slice()).unwrap();
+        assert_eq!((back.codec, back.fresh, back.filter), (crate::compress::ID_XZ_STREAM, true, 1));
+        let f0 = ChunkHeader { filter: 0, ..st.clone() };
+        assert_eq!(encode(&f0).unwrap(), encode(&st).unwrap());
+        let st61 = ChunkHeader { codec: crate::compress::ID_ZSTD_STREAM, fresh: true, ..raw };
+        assert_eq!(encode(&st61).unwrap(), encode(&f0).unwrap(), "filter 0 = v0.6.1 바이트 그대로");
     }
 
     #[tokio::test]
