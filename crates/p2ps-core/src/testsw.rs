@@ -4,7 +4,7 @@
 //! "안내한 순서대로 했다"고 보고 판단해야 했다.
 
 /// 켤 수 있는 시험 스위치 (앞의 `P2PS_TEST_`를 뺀 이름). 새로 만들면 여기에도 넣는다.
-pub const NAMES: [&str; 4] = ["NO_FAST_SWITCH", "NO_BCJ", "PRETEND_RELAY", "CORRUPT_COMPRESSED"];
+pub const NAMES: [&str; 5] = ["NO_FAST_SWITCH", "NO_BCJ", "LAN_XZ", "PRETEND_RELAY", "CORRUPT_COMPRESSED"];
 
 /// `P2PS_TEST_<name>=1`인지.
 pub fn on(name: &str) -> bool {

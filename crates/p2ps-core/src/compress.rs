@@ -16,6 +16,7 @@
 //!   한 번 압축기에 넣은 청크는 결과가 커도 그대로 보낸다(문맥을 맞추려고). 레벨을 바꾸면 새 문맥(`fresh`).
 //! - **(v0.6.1) xz 스트림** (설계 §5, codec 4): 상대 caps에 `xz-stream`이 있고 HELLO로 풀기 속도(`dec`, C10)를
 //!   알려 왔을 때만 사다리에 xz 스트림 1·6을 붙인다. 청크마다 SYNC_FLUSH. 들어가는 조건은 [`Ctrl`]의 `xz_ok`.
+//!   (v0.6.3) 중계가 아닌데 회선이 30 Mbps 이상이면 쓰지 않는다 ([`XZ_LINK_MAX`]).
 
 use std::collections::BTreeMap;
 use std::sync::RwLock;
@@ -863,6 +864,19 @@ pub struct Stats {
     pub log: Vec<String>,
 }
 
+/// (v0.6.3, ③) 중계가 아닌 경로에서 회선이 이보다 빠르면 xz를 후보에서 뺀다 (30 Mbps, 사용자 결정 U65).
+///
+/// 데스크톱 텍스트에서 xz와 zstd가 같아지는 지점(compression v1.3 §8.8). 계산만으로 고르면 회선 추정이 잠깐 낮아졌을 때
+/// (12/25 LAN 실측: 실제 약 90 Mbps인데 마지막 추정 51·43) xz 1로 들어가 느려졌다(세트 2 1.83초 vs 1.69·1.72초).
+/// 그때도 압축 여유는 2~5배로 계산돼서 "압축 여유" 조건으로는 막을 수 없다.
+const XZ_LINK_MAX: f64 = 30e6 / 8.0;
+/// 위 판단에 쓰는 최근 회선 추정 개수 (중간값).
+const XZ_LINK_RECENT: usize = 15;
+/// (v0.6.3, ③) 스트림 코덱을 바꾼 뒤 이만큼의 판단 구간은 다시 바꾸지 않는다 (중계 제외, 압축이 회선을 못 채우면 예외).
+const HOLD_WINDOWS: u32 = 3;
+/// 회선을 이만큼 재기 전에는 위 규칙을 쓰지 않는다.
+const HOLD_AFTER_WINDOWS: usize = 3;
+
 /// 코덱을 바꾼 기록([`Stats::log`])의 상한. LAN은 1~2초에 20번쯤, 긴 전송도 이만큼이면 처음 흐름이 보인다.
 const SWITCH_LOG_MAX: u32 = 60;
 
@@ -953,6 +967,12 @@ fn test_no_fast_switch() -> bool {
     *ON.get_or_init(|| crate::testsw::on("NO_FAST_SWITCH"))
 }
 
+/// (v0.6.3) 시험 스위치 `P2PS_TEST_LAN_XZ=1`: [`XZ_LINK_MAX`] 문을 끈다 (LAN 실행 파일에서 xz가 이득인지 같은 빌드로 비교).
+fn test_lan_xz() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::testsw::on("LAN_XZ"))
+}
+
 /// 계산형 조절기. 보내기 작업자들이 `Mutex`로 같이 쓴다.
 pub struct Ctrl {
     ladder: Vec<Codec>,
@@ -1001,6 +1021,8 @@ pub struct Ctrl {
     /// (v0.6.3, ⑤) 데이터 시작 때와 코덱을 바꾼 횟수 (로그용).
     born: Instant,
     switches: u32,
+    /// (v0.6.3, ③) 스트림 코덱을 다시 바꾸지 않을 남은 판단 구간 수.
+    hold: u32,
 }
 
 /// 회선 추정 기억용으로 모아 두는 구간 수 상한 (아주 긴 전송).
@@ -1051,6 +1073,7 @@ impl Ctrl {
             peer_dec: None,
             born: Instant::now(),
             switches: 0,
+            hold: 0,
         }
     }
 
@@ -1115,7 +1138,20 @@ impl Ctrl {
             return true;
         }
         let Some(p) = self.probe.as_ref() else { return false };
+        if !self.relay && self.usual_link() >= XZ_LINK_MAX && !test_lan_xz() {
+            return false;
+        }
         self.peer_dec.is_some() && p.sp_d[j] * self.par / self.ratio_est(j).max(1.0) >= HEADROOM * link
+    }
+
+    /// (v0.6.3, ③) 튀는 값에 흔들리지 않는 회선 추정: 최근 회선·받는 쪽 구간들의 중간값, 아직 없으면 지금 추정.
+    fn usual_link(&self) -> f64 {
+        let mut v: Vec<f64> = self.trusted.iter().rev().take(XZ_LINK_RECENT).copied().collect();
+        if v.is_empty() {
+            return self.link;
+        }
+        v.sort_by(|a, b| a.total_cmp(b));
+        v[v.len() / 2]
     }
 
     /// (v0.6.1, A) 받는 쪽이 알려 온 실제 회선 속도 (바이트/초, PROGRESS로 잰 최근 약 2초). 청크마다 부른다.
@@ -1153,6 +1189,11 @@ impl Ctrl {
                 Some(k) => self.bonus_for(k),
                 None => return 1.0,
             };
+            // (v0.6.3, ③) 1보다 작으면 문맥이 아니라 **데이터가 재 본 것보다 덜 줄어드는 것**이라 xz도 똑같이 깎는다.
+            // 전에는 xz 1이 1/8만 깎여, 덜 줄어드는 파일에서 xz 1만 좋아 보였다.
+            if b19 < 1.0 {
+                return b19;
+            }
             return 1.0 + (b19 - 1.0) * (xz_dict_mib(p) / 8.0).min(1.0);
         }
         let Codec::ZstdStream(lj) = self.ladder[j] else { return 1.0 };
@@ -1252,7 +1293,17 @@ impl Ctrl {
     /// 칸 `j`의 압축률 추정. 스트림 코덱은 탐색 값 × 문맥 보너스.
     fn ratio_est(&self, j: usize) -> f64 {
         let p = self.probe.as_ref().expect("probe");
-        if self.ladder[j].is_stream() { p.rat[j] * self.bonus_for(j) } else { p.rat[j] }
+        if self.ladder[j].is_stream() { p.rat[j] * self.bonus_for(j) } else { p.rat[j] * self.data_penalty(j) }
+    }
+
+    /// (v0.6.3, ③) 스트림 칸들이 "재 본 것보다 덜 줄어든다"(보너스 < 1)고 배웠으면, 아직 안 써 본 lz4도 똑같이 깎는다.
+    /// 안 그러면 덜 줄어드는 실행 파일에서 lz4만 재기 값 그대로라 1 Mbps에서도 lz4가 최선으로 보인다.
+    fn data_penalty(&self, j: usize) -> f64 {
+        if self.bonus_seen[j] {
+            return 1.0;
+        }
+        let k = self.ladder.iter().rposition(|c| matches!(c, Codec::ZstdStream(_)));
+        k.map_or(1.0, |k| self.bonus_for(k).min(1.0))
     }
 
     /// (v0.6.0) 스트림 레벨끼리 바꾸는 건 드물게: 5% 넘게 낫고 두 번 연달아일 때만. lz4 ↔ 스트림은 바로.
@@ -1265,6 +1316,16 @@ impl Ctrl {
         if !(self.ladder[cur].is_stream() && self.ladder[cand].is_stream()) {
             self.pending = None;
             return cand;
+        }
+        // (v0.6.3, ③) LAN·직통: 바꾼 지 얼마 안 됐으면 그대로 둔다 — 바꿀 때마다 문맥이 끊겨 1.4~3.5% 손해다
+        // (12/25 LAN 세트 2: v0.6.0 새 문맥 10~12번, v0.6.2 19~21번). 압축이 회선을 못 채우면 가벼운 쪽으로는 바로,
+        // xz에서 나가는 문도 그대로.
+        if self.hold > 0
+            && !self.relay
+            && !self.ladder[cur].is_xz()
+            && !(cand < cur && self.wire_cap(cur).is_some_and(|w| w < self.link))
+        {
+            return cur;
         }
         // (v0.6.2) 시험 스위치 `P2PS_TEST_NO_FAST_SWITCH=1`이면 아래 두 "바로 바꾸기"(B)를 건너뛰고 v0.6.0처럼
         // 5%·두 번 연달아일 때만 바꾼다 — 같은 빌드로 켜고 끄며 LAN 시간을 비교하려고 (v1.7 §4.4, 세트 1 약 +2%).
@@ -1377,6 +1438,8 @@ impl Ctrl {
                     self.bonus_seen[j] = true;
                 } else if let Some(p) = self.probe.as_mut() {
                     p.rat[j] = 0.8 * p.rat[j] + 0.2 * got;
+                    // 써 봤으니 이제 이 값이 진짜다 ([`Ctrl::data_penalty`]).
+                    self.bonus_seen[j] = true;
                 }
             }
         }
@@ -1463,6 +1526,11 @@ impl Ctrl {
             }
             let cand = self.best(self.link);
             let next = self.settle(cand);
+            // 시작 직후(회선 추정이 튀는 때)나 lz4에서 넘어올 때(끊길 문맥이 없음)는 붙잡지 않는다 — 93 Mbit 흉내 세트 1에서
+            // 처음 0.1초에 고른 zstd 3을 0.4초 동안 붙잡아 느려졌다.
+            let settled = self.trusted.len() >= HOLD_AFTER_WINDOWS;
+            let broke = next != self.lv && self.ladder[next].is_stream() && self.pick().is_stream();
+            self.hold = if broke && settled { HOLD_WINDOWS } else { self.hold.saturating_sub(1) };
             self.move_to(next, limit.label().unwrap_or("애매함"));
             self.stats.link_mbps = Some(self.link * 8.0 / 1e6);
             self.win_start = Instant::now();
@@ -2312,5 +2380,88 @@ mod tests {
         f.set_peer_dec(dec, 4);
         f.set_probe(xz_probe());
         assert!(!f.ladder[f.best(f.link)].is_xz());
+    }
+
+    /// 12/14 데스크톱 bench 값(세트 2 · 실행 파일)과 노트북 풀기 속도(37 MB/s × 12코어)로 만든 조절기.
+    fn desktop(rat: [f64; 9], sp_mb: [f64; 9], mbps: f64, relay: bool) -> Ctrl {
+        let caps: Vec<String> = [CAP_LZ4, CAP_ZSTD, CAP_ZSTD_STREAM, CAP_XZ_STREAM].iter().map(|s| s.to_string()).collect();
+        let dec: BTreeMap<String, u32> = [("xz".to_string(), 37u32), ("zstd".to_string(), 700), ("lz4".to_string(), 1500)].into();
+        let mut c = Ctrl::new(Mode::Auto, ladder_with_xz(Mode::Auto, &caps, &dec), 4, mbps * 1e6 / 8.0);
+        c.par = 4.0;
+        c.set_relay(relay);
+        c.set_peer_dec(dec, 12);
+        c.set_probe(Probe { sp_c: sp_mb.iter().map(|v| v * 1e6).collect(), sp_d: vec![1500e6; 9], rat: rat.to_vec(), millis: 1.0 });
+        c
+    }
+    const TEXT: ([f64; 9], [f64; 9]) =
+        ([3.59, 5.2, 5.65, 6.45, 6.68, 6.8, 7.52, 6.54, 7.78], [780.0, 480.0, 388.0, 110.0, 60.0, 16.0, 3.1, 37.0, 5.95]);
+    const EXE: ([f64; 9], [f64; 9]) =
+        ([1.75, 2.0, 2.1, 2.2, 2.25, 2.27, 2.39, 2.45, 2.55], [800.0, 450.0, 330.0, 95.0, 56.0, 19.0, 5.7, 17.5, 5.6]);
+
+    /// (v0.6.3, ③) 12코어 PC의 LAN에서는 회선 추정이 잠깐 45~60으로 내려가도 xz로 안 들어가고, 중계·느린 직통에서는 들어간다.
+    #[test]
+    fn xz_stays_out_of_fast_links() {
+        for (rat, sp) in [TEXT, EXE] {
+            for bonus in [0.58, 0.8, 1.0, 1.3, 2.46] {
+                let mut c = desktop(rat, sp, 95.0, false);
+                let j9 = c.ladder.iter().position(|x| *x == Codec::ZstdStream(9)).unwrap();
+                (c.bonus[j9], c.bonus_seen[j9]) = (bonus, true);
+                c.trusted = [95.0, 92.0, 45.0, 90.0, 51.0].iter().map(|m| m * 1e6 / 8.0).collect();
+                for now in [20.0, 45.0, 60.0, 75.0, 95.0, 110.0] {
+                    let b = c.best(now * 1e6 / 8.0);
+                    assert!(!c.ladder[b].is_xz(), "LAN(지금 추정 {now} Mbps, 보너스 {bonus})에서 {}", c.ladder[b].label());
+                }
+            }
+            for (mbps, relay) in [(1.0, true), (0.4, true), (10.0, true), (10.0, false)] {
+                let c = desktop(rat, sp, mbps, relay);
+                assert_eq!(c.ladder[c.best(c.link)], Codec::XzStream(6), "{mbps} Mbps · 중계 {relay}");
+            }
+        }
+    }
+
+    /// (v0.6.3, ③) 덜 줄어드는 데이터(보너스 < 1)는 안 써 본 xz도 똑같이 깎고, 문맥 이득(> 1)은 사전 크기만큼만 빌린다.
+    #[test]
+    fn unseen_xz_shares_the_data_penalty() {
+        let mut c = desktop(TEXT.0, TEXT.1, 10.0, false);
+        let at = |c: &Ctrl, k: Codec| c.ladder.iter().position(|x| *x == k).unwrap();
+        let (j19, x1, x6) = (at(&c, Codec::ZstdStream(19)), at(&c, Codec::XzStream(1)), at(&c, Codec::XzStream(6)));
+        (c.bonus[j19], c.bonus_seen[j19]) = (0.6, true);
+        assert!((c.bonus_for(x1) - 0.6).abs() < 1e-9 && (c.bonus_for(x6) - 0.6).abs() < 1e-9);
+        c.bonus[j19] = 1.4;
+        assert!((c.bonus_for(x1) - 1.05).abs() < 1e-9);
+        // 덜 줄어드는 실행 파일을 중계로: lz4로 내려가지 않는다
+        let mut e = desktop(EXE.0, EXE.1, 1.0, true);
+        (e.bonus[j19], e.bonus_seen[j19]) = (0.58, true);
+        assert_eq!(e.ladder[e.best(e.link)], Codec::XzStream(6));
+    }
+
+    /// (v0.6.3, ③) LAN에서는 스트림 레벨을 바꾼 뒤 세 구간은 그대로. 압축이 회선을 못 채우면 바로 내려간다. 중계는 예전 그대로.
+    #[test]
+    fn stream_level_holds_after_a_change() {
+        let at = |c: &Ctrl, k: Codec| c.ladder.iter().position(|x| *x == k).unwrap();
+        let mut c = desktop(TEXT.0, TEXT.1, 95.0, false);
+        let (j3, j9, j19) = (at(&c, Codec::ZstdStream(3)), at(&c, Codec::ZstdStream(9)), at(&c, Codec::ZstdStream(19)));
+        c.lv = j3;
+        c.hold = HOLD_WINDOWS;
+        assert_eq!(c.settle(j9), j3, "막 바꿨으면 그대로");
+        c.hold = 0;
+        assert_eq!(c.settle(j9), j9);
+        c.lv = j19;
+        c.hold = HOLD_WINDOWS;
+        assert_eq!(c.settle(j9), j9, "zstd 19가 95 Mbps를 못 채움 → 바로");
+        let mut r = desktop(TEXT.0, TEXT.1, 95.0, true);
+        r.lv = j3;
+        r.hold = HOLD_WINDOWS;
+        assert_eq!(r.settle(j9), j9, "중계에는 적용하지 않음");
+    }
+
+    /// (v0.6.3, ⑤) 로그에 재기 결과와 바꾼 이유가 남고, 기록(JSON)에는 안 들어간다.
+    #[test]
+    fn codec_switches_are_logged() {
+        let c = desktop(TEXT.0, TEXT.1, 1.0, true);
+        let st = c.stats();
+        assert!(st.log[0].contains("코덱 재기") && st.log[0].contains("xz 스트림 6 6 MB/s 7.78배"), "{:?}", st.log);
+        assert!(st.log.iter().any(|l| l.contains("코덱 바꿈") && l.contains("→ xz 스트림 6 (재기 끝) · 회선 추정 1.0 Mbps")), "{:?}", st.log);
+        assert!(!serde_json::to_string(&st).unwrap().contains("코덱 재기"));
     }
 }

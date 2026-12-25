@@ -7,6 +7,7 @@
 |---|---|
 | `e2e.py` | CLI ↔ CLI 왕복 한 번(같은 PC, `--local-only --temp-key`) → JSON 한 줄(해시 비교·시간·압축 줄) |
 | `relaysim.sh` | `tc`로 루프백을 1 Mbit(중계 흉내)·93 Mbit(LAN 흉내) 등으로 묶고 세트를 보냄 (root 필요) |
+| `nssim.sh` | (v0.6.3) 네트워크 공간 두 개로 양방향을 따로 묶는 느린 중계 흉내 (390 kbit, 진행 줄 표본 포함) |
 | `sumsim.py` | `relaysim.sh` 출력 요약 한 줄씩 |
 | `etacheck.py` | (v0.6.3) 남은 시간 표시 ÷ 실제, 0으로 보인 속도 줄 수 (흉내 결과·CLI 로그·앱 로그) |
 | `probesim.py` | 코덱 재기 조각 세 군데의 zstd 19 · xz 6 압축률 (v0.6.2 xz 보정 값 포함) |
@@ -40,3 +41,4 @@ P2PS_BCJ_IN=some.exe P2PS_BCJ_REF=ref.bin P2PS_BCJ_CHUNK=1048576 cargo test -p p
 - `P2PS_TEST_CORRUPT_COMPRESSED=1` 압축 청크 하나를 일부러 깨뜨림(받는 쪽 실패 처리 확인)
 - `P2PS_TEST_NO_FAST_SWITCH=1` (v0.6.2) 스트림 레벨 "바로 바꾸기" 끄기 — v0.6.0처럼 5%·두 번
 - `P2PS_TEST_NO_BCJ=1` (v0.6.2) x86 필터 끄기
+- `P2PS_TEST_LAN_XZ=1` (v0.6.3) 회선 30 Mbps 이상에서도 xz를 후보에 넣기 (중계는 원래 넣음)
