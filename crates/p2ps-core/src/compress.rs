@@ -963,14 +963,12 @@ impl Stats {
 
 /// (v0.6.2) 시험 스위치 `P2PS_TEST_NO_FAST_SWITCH=1`: 스트림 레벨 "바로 바꾸기"(v0.6.1 B)를 끈다 ([`Ctrl::settle`]).
 fn test_no_fast_switch() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::testsw::on("NO_FAST_SWITCH"))
+    crate::testsw::on("NO_FAST_SWITCH")
 }
 
 /// (v0.6.3) 시험 스위치 `P2PS_TEST_LAN_XZ=1`: [`XZ_LINK_MAX`] 문을 끈다 (LAN 실행 파일에서 xz가 이득인지 같은 빌드로 비교).
 fn test_lan_xz() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::testsw::on("LAN_XZ"))
+    crate::testsw::on("LAN_XZ")
 }
 
 /// 계산형 조절기. 보내기 작업자들이 `Mutex`로 같이 쓴다.

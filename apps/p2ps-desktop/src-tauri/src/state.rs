@@ -133,8 +133,10 @@ impl UiState {
 pub struct App {
     pub key: SecretKey,
     pub temp_key: bool,
-    /// 보통은 Normal. `--local-only`(개발·시험용)면 중계 서버 없이 같은 네트워크만.
+    /// 이번 실행의 연결 방식: 설정 → 개발자 옵션 (v0.6.3-1). `--local-only` 인자가 있으면 그게 먼저.
     pub mode: NetMode,
+    /// `--local-only` 인자로 켠 시험용 실행 (주변 기기에 사설 LAN이 아닌 주소도 알린다).
+    pub test_local: bool,
     pub data_dir: PathBuf,
     pub ep: OnceCell<Endpoint>,
     pub relays_desc: Mutex<String>,
@@ -149,12 +151,14 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(key: SecretKey, temp_key: bool, mode: NetMode, data_dir: PathBuf) -> Self {
+    pub fn new(key: SecretKey, temp_key: bool, test_local: bool, data_dir: PathBuf) -> Self {
         let ui = load_ui(&data_dir);
+        let mode = if test_local { NetMode::LocalOnly } else { ui.prefs.xfer.net.mode() };
         Self {
             key,
             temp_key,
             mode,
+            test_local,
             data_dir,
             ep: OnceCell::new(),
             relays_desc: Mutex::new(String::new()),

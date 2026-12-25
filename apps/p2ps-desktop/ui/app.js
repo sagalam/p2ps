@@ -204,6 +204,11 @@ function endSession() {
 
 // ───────────── 상태 표시 ─────────────
 
+/// 이번 실행에 적용된 연결 방식 (v0.6.3-1). 설정에서 바꿔도 다시 시작하기 전에는 그대로다.
+function netMode() {
+  return (S.info && S.info.netMode) || 'normal';
+}
+
 function renderNet(n) {
   const chip = $('net-chip');
   let state = n.state;
@@ -213,15 +218,16 @@ function renderNet(n) {
   else if (n.state === 'ready') {
     const where = [n.relayRegion, n.relayMs != null ? `${n.relayMs}ms` : null].filter(Boolean).join(', ');
     text = `준비됨 · 중계 서버 연결됨${where ? ` (${where})` : ''}`;
+    if (netMode() === 'relay-only') text = `중계 서버만 (시험용)${where ? ` · ${where}` : ''}`;
     if (n.vpn) {
       state = 'vpn';
       text = '준비됨 · VPN 주소가 보여요';
       chip.title = 'VPN(또는 공유 주소)이 켜져 있으면 직통이 잘 안 열릴 수 있어요. 느리면 VPN을 끄고 다시 해 보세요.';
     }
   } else if (n.state === 'local') {
-    text = '같은 네트워크만 (시험용 --local-only)';
+    text = '같은 네트워크만 (시험용)';
   } else if (n.state === 'no-relay') {
-    text = '중계 서버에 못 붙었어요 · 같은 네트워크끼리만 될 수 있어요';
+    text = netMode() === 'relay-only' ? '중계 서버에 못 붙었어요 · "중계 서버만"이라 보낼 수 없어요' : '중계 서버에 못 붙었어요 · 같은 네트워크끼리만 될 수 있어요';
     chip.title = '인터넷 연결이나 학교·회사 방화벽을 확인해 주세요.';
   } else if (n.state === 'error') {
     text = '네트워크를 열지 못했어요';
@@ -1209,6 +1215,7 @@ function wire() {
     t.addEventListener('click', () => showSendTab(t.dataset.stab));
   }
   $('set-discover').addEventListener('change', changeDiscover);
+  $('dev-chip').addEventListener('click', () => { if (openSettings()) showTab('xfer'); });
   $('disc-chip').addEventListener('click', () => { if (openSettings()) showTab('nearby'); });
 
   // 신뢰하는 기기
@@ -1592,11 +1599,44 @@ function compressLabel(x) {
   return x.compress === false ? '압축 끔' : `압축 ${CODEC_LABEL[x.codec] || '자동'}`;
 }
 
+const NET_LABEL = { normal: '보통', 'relay-only': '중계 서버만', 'local-only': '같은 네트워크만' };
+
 const FINISH_LABEL = { end: '끝에서 한꺼번에', early: '받는 즉시' };
 const MOTW_LABEL = { create: '만들 때', done: '다 받았을 때' };
 
 function xferLabel(x) {
   return `${CC_LABEL[x.cc] || x.cc} · ${WIN_LABEL[x.window] || x.window} · ${x.limitMbps ? `상한 ${x.limitMbps} Mbps` : '상한 없음'} · ${compressLabel(x)} · 마무리 ${FINISH_LABEL[x.finish || 'end']} · 출처 표시 ${MOTW_LABEL[x.motw || 'create']}`;
+}
+
+/// 켜 둔 시험 설정 이름들 (v0.6.3-1). 압축 끄기·속도 상한·통계 기록은 평소에도 쓰는 설정이라 세지 않는다.
+function devActive(x) {
+  const v = [];
+  if (netMode() !== 'normal') v.push(`연결 ${NET_LABEL[netMode()]}`);
+  if (x.lanXz) v.push('LAN_XZ');
+  if (x.noBcj) v.push('NO_BCJ');
+  if (x.noFastSwitch) v.push('NO_FAST_SWITCH');
+  if (x.compress !== false && x.codec && x.codec !== 'auto') v.push(`압축 ${CODEC_LABEL[x.codec] || x.codec}`);
+  if (x.cc !== 'cubic') v.push(CC_LABEL[x.cc] || x.cc);
+  if (x.window !== 'default') v.push(WIN_LABEL[x.window] || x.window);
+  if ((x.finish || 'end') !== 'end') v.push(`마무리 ${FINISH_LABEL[x.finish]}`);
+  if ((x.motw || 'create') !== 'create') v.push(`출처 표시 ${MOTW_LABEL[x.motw]}`);
+  return v;
+}
+
+function renderDev(x) {
+  $('pf-net').value = x.net || 'normal';
+  $('pf-lan-xz').checked = !!x.lanXz;
+  $('pf-no-bcj').checked = !!x.noBcj;
+  $('pf-no-fast').checked = !!x.noFastSwitch;
+  // --local-only 인자로 켠 시험용 실행은 설정과 상관없이 같은 네트워크만
+  const forced = !!(S.info && S.info.netForced);
+  const pending = !forced && (x.net || 'normal') !== netMode();
+  $('pf-net').disabled = forced;
+  $('pf-net-restart').hidden = !pending;
+  $('pf-net-note').textContent = pending ? `지금은 "${NET_LABEL[netMode()]}"이에요. 다시 시작하면 "${NET_LABEL[x.net || 'normal']}"(으)로 바뀌어요.` : '';
+  const on = devActive(x);
+  $('dev-chip').hidden = !on.length;
+  $('dev-chip').title = on.length ? `${on.join(' · ')}\n설정 → 개발자 옵션에서 끌 수 있어요` : '';
 }
 
 /// 걸린 시간을 둘로 나눈 글 (v0.5.3): 받는 쪽 "데이터 받기 · 저장", 보내는 쪽 "데이터 보내기 · 도착·받는 쪽 저장"(v0.5.4에서 이름 바꿈:
@@ -1658,7 +1698,9 @@ function renderPrefs() {
   $('pf-motw').value = p.xfer.motw || 'create';
   $('pf-codec').disabled = p.xfer.compress === false;
   $('pf-codec-row').classList.toggle('off', p.xfer.compress === false);
-  $('w-pc-xfer').textContent = xferLabel(p.xfer);
+  renderDev(p.xfer);
+  const sw = devActive(p.xfer).filter((t) => /^(연결|LAN_XZ|NO_)/.test(t));
+  $('w-pc-xfer').textContent = [xferLabel(p.xfer), ...sw].join(' · ');
   const tr = S.trusted.filter((t) => t.expires > nowSec()).length;
   $('w-pc-trusted').textContent = tr ? `${tr}대` : '없음';
 }
@@ -1686,9 +1728,22 @@ function wirePrefs() {
   $('pf-codec').addEventListener('change', () => xfer({ codec: $('pf-codec').value }));
   $('pf-finish').addEventListener('change', () => xfer({ finish: $('pf-finish').value }));
   $('pf-motw').addEventListener('change', () => xfer({ motw: $('pf-motw').value }));
+  $('pf-net').addEventListener('change', () => xfer({ net: $('pf-net').value }));
+  $('pf-lan-xz').addEventListener('change', () => xfer({ lanXz: $('pf-lan-xz').checked }));
+  $('pf-no-bcj').addEventListener('change', () => xfer({ noBcj: $('pf-no-bcj').checked }));
+  $('pf-no-fast').addEventListener('change', () => xfer({ noFastSwitch: $('pf-no-fast').checked }));
+  $('pf-restart').addEventListener('click', async () => {
+    $('pf-restart').disabled = true;
+    try {
+      await invoke('restart_app');
+    } catch (e) {
+      $('pf-restart').disabled = false;
+      toast(errText(e), 6000);
+    }
+  });
   $('pf-xfer-reset').addEventListener('click', async () => {
-    await xfer({ cc: 'cubic', window: 'default', limitMbps: 0, quicLog: true, compress: true, codec: 'auto', finish: 'end', motw: 'create' });
-    toast('전송 방식을 기본값으로 돌렸어요.');
+    await xfer({ cc: 'cubic', window: 'default', limitMbps: 0, quicLog: true, compress: true, codec: 'auto', finish: 'end', motw: 'create', net: 'normal', lanXz: false, noBcj: false, noFastSwitch: false });
+    toast(netMode() !== 'normal' && !S.info.netForced ? '기본값으로 돌렸어요. 연결 방식은 다시 시작하면 돌아와요.' : '개발자 옵션을 기본값으로 돌렸어요.');
   });
 }
 
@@ -1700,7 +1755,7 @@ const WIDGETS = { send: '파일 보내기', recv: '파일 받기', recent: '최�
 const PRESETS = [
   { id: 'basic', name: '기본', desc: '보내기·받기 + 최근 전송', w: [['send', 0], ['recv', 0], ['recent', 1]] },
   { id: 'quick', name: '빠른 보내기', desc: '주변·신뢰하는 기기에서 바로', w: [['nearby', 0], ['trusted', 0], ['send', 0], ['recv', 0], ['recent', 1]] },
-  { id: 'receiver', name: '받는 PC', desc: '부스 받는 쪽: 받기·이 PC·기록', w: [['recv', 0], ['thispc', 0], ['recent', 1]] },
+  { id: 'receiver', name: '받는 PC', desc: '받기 전용 PC: 받기·이 PC·기록', w: [['recv', 0], ['thispc', 0], ['recent', 1]] },
   { id: 'simple', name: '간단', desc: '보내기·받기만', w: [['send', 0], ['recv', 0]] },
   { id: 'all', name: '전부', desc: '모든 칸', w: [['send', 0], ['recv', 0], ['nearby', 0], ['trusted', 0], ['thispc', 0], ['recent', 1]] },
   { id: 'wide', name: '넓은 화면', desc: '양옆에 기기 목록·이 PC (최대화용)', w: [['send', 0], ['recv', 0], ['recent', 1], ['trusted', 'L'], ['nearby', 'L'], ['thispc', 'R']] },
@@ -2033,13 +2088,14 @@ async function init() {
   S.deviceFull = i.deviceFull;
   $('device-id').textContent = i.handle;
   $('w-pc-handle').textContent = i.handle;
-  $('footer-right').textContent = `v${i.version} · 부스 테스트 빌드 · 서명 없음${i.tempKey ? ' · 임시 키' : ''}`;
+  $('footer-right').textContent = `v${i.version} · 테스트 빌드 · 서명 없음${i.tempKey ? ' · 임시 키' : ''}`;
   renderOutDir();
   setRecords(i);
   S.trusted = i.trusted || [];
   S.nearby = i.nearby || [];
   S.prefs = i.prefs;
   S.bench = i.bench || [];
+  renderPrefs();
   applyLayout();
   setDiscover(i.discover || { mode: 'off', remaining: null });
   setInterval(() => { if (S.discover.mode === 'ten-minutes') renderDiscover(); }, 15000);

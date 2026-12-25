@@ -16,7 +16,7 @@ use iroh::address_lookup::{AddressLookup, EndpointData, UserData};
 use iroh::{Endpoint, EndpointId, TransportAddr, Watcher};
 use iroh_mdns_address_lookup::{DiscoveryEvent, MdnsAddressLookup};
 use n0_future::StreamExt;
-use p2ps_core::net::{self, NetMode};
+use p2ps_core::net;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager};
 
@@ -87,12 +87,12 @@ fn ten_minutes() -> Duration {
 }
 
 /// 알려도 되는 주소: 같은 LAN 주소만 (시험용 `--local-only`는 루프백만 빼고 다).
-fn publishable(addr: &SocketAddr, local_only: bool) -> bool {
+fn publishable(addr: &SocketAddr, test_local: bool) -> bool {
     let ip = addr.ip();
     if ip.is_loopback() || ip.is_unspecified() {
         return false;
     }
-    local_only || net::is_lan_ip(ip)
+    test_local || net::is_lan_ip(ip)
 }
 
 fn user_data(name: &str) -> Option<UserData> {
@@ -214,8 +214,8 @@ pub fn publish(app: &AppHandle, ep: &Endpoint) {
     let st = app.state::<App>();
     let guard = st.nearby.adv.lock().expect("adv");
     let Some(adv) = guard.as_ref() else { return };
-    let local_only = st.mode == NetMode::LocalOnly;
-    let addrs: Vec<TransportAddr> = ep.addr().ip_addrs().filter(|a| publishable(a, local_only)).map(|a| TransportAddr::Ip(*a)).collect();
+    let test_local = st.test_local;
+    let addrs: Vec<TransportAddr> = ep.addr().ip_addrs().filter(|a| publishable(a, test_local)).map(|a| TransportAddr::Ip(*a)).collect();
     let mut data = EndpointData::new(addrs);
     data.set_user_data(user_data(&st.nickname()));
     adv.publish(&data);

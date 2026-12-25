@@ -23,7 +23,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use iroh::SecretKey;
 use p2ps_core::device_key;
-use p2ps_core::net::NetMode;
 use serde::Serialize;
 use tauri::image::Image;
 use tauri::{AppHandle, DragDropEvent, Emitter, Manager, Theme, WindowEvent};
@@ -73,6 +72,10 @@ struct AppInfo {
     out_dir: String,
     log_dir: String,
     net: NetStatus,
+    /// 이번 실행에 적용된 연결 방식 (v0.6.3-1). 설정 값과 다르면 다시 시작해야 한다.
+    net_mode: prefs::NetPref,
+    /// `--local-only` 인자로 켜서 설정의 연결 방식을 쓰지 않음.
+    net_forced: bool,
 }
 
 struct KeyNote(Option<String>);
@@ -113,6 +116,8 @@ fn app_info(app: AppHandle) -> AppInfo {
         out_dir: ui.out_dir.unwrap_or_else(|| default_out_dir(&app).display().to_string()),
         log_dir: st.log_dir().display().to_string(),
         net: st.net.lock().expect("net").clone(),
+        net_mode: prefs::NetPref::from_mode(st.mode),
+        net_forced: st.test_local,
     }
 }
 
@@ -494,6 +499,16 @@ fn keep_open() {
     CLOSE_ASKED.store(false, Ordering::Relaxed);
 }
 
+/// 연결 방식을 바꾼 뒤 다시 켜기 (v0.6.3-1). 주고받는 중이면 거절한다.
+#[tauri::command]
+fn restart_app(app: AppHandle) -> Result<(), String> {
+    if app.state::<App>().current().is_some() || bench::busy() {
+        return Err("주고받는 중이거나 속도 시험 중이에요. 끝난 뒤에 다시 시작해 주세요.".into());
+    }
+    tauri::async_runtime::spawn(engine::restart(app));
+    Ok(())
+}
+
 #[tauri::command]
 fn quit_app(app: AppHandle) {
     tauri::async_runtime::spawn(engine::shutdown(app));
@@ -527,7 +542,7 @@ fn load_key(temp: bool) -> (SecretKey, PathBuf, Option<String>) {
 fn main() {
     let temp_key = std::env::args().any(|a| a == "--temp-key");
     // 개발·시험용: 인터넷(중계 서버) 없이 같은 네트워크만. CLI의 --local-only와 같다.
-    let mode = if std::env::args().any(|a| a == "--local-only") { NetMode::LocalOnly } else { NetMode::Normal };
+    let test_local = std::env::args().any(|a| a == "--local-only");
     let (key, data_dir, key_note) = load_key(temp_key);
 
     let mut builder = tauri::Builder::default();
@@ -543,7 +558,7 @@ fn main() {
     }
     builder
         .plugin(tauri_plugin_dialog::init())
-        .manage(App::new(key, temp_key, mode, data_dir))
+        .manage(App::new(key, temp_key, test_local, data_dir))
         .manage(KeyNote(key_note))
         .invoke_handler(tauri::generate_handler![
             app_info,
@@ -579,6 +594,7 @@ fn main() {
             notify_test,
             keep_open,
             quit_app,
+            restart_app,
         ])
         .setup(move |app| {
             // HELLO로 알릴 앱 이름·별명
@@ -591,7 +607,7 @@ fn main() {
                 eprintln!("{e}");
             }
             if let Some(w) = app.get_webview_window("main") {
-                if temp_key || mode == NetMode::LocalOnly {
+                if temp_key || test_local {
                     let _ = w.set_title("P2PS (시험용 실행)");
                 }
                 if let Some(img) = w.theme().ok().and_then(theme_icon) {

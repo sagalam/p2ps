@@ -526,7 +526,7 @@ pub fn prepare_files(paths: &[PathBuf]) -> Result<Vec<LocalFile>> {
     for (i, p) in paths.iter().enumerate() {
         let meta = std::fs::metadata(p).with_context(|| format!("파일을 찾을 수 없어요: {}", p.display()))?;
         if meta.is_dir() {
-            bail!("폴더는 아직 보낼 수 없어요(부스 빌드). 압축해서 보내 주세요: {}", p.display());
+            bail!("폴더는 아직 보낼 수 없어요. 압축해서 보내 주세요: {}", p.display());
         }
         let name = p
             .file_name()
@@ -1230,6 +1230,8 @@ static PROBE_CACHE: Mutex<Option<(u64, compress::Probe)>> = Mutex::new(None);
 fn probe_key(files: &[LocalFile]) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
+    // x86 필터를 끄고 켜면 재기 결과가 다르다 (v0.6.3-1: 앱에서 켜고 끌 수 있음).
+    bcj::test_disabled().hash(&mut h);
     for f in files {
         f.path.hash(&mut h);
         f.entry.size.hash(&mut h);

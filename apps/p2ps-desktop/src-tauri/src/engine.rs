@@ -24,7 +24,7 @@ pub async fn ensure_endpoint(app: &AppHandle) -> Result<Endpoint, String> {
             st.set_net(NetStatus { state: "starting".into(), ..NetStatus::off() });
             let _ = app.emit("net-status", st.net.lock().expect("net").clone());
             let relays = if st.mode == NetMode::LocalOnly {
-                relays::RelayChoice::Builtin { why: "--local-only: 릴레이 사용 안 함".into() }
+                relays::RelayChoice::Builtin { why: "같은 네트워크만: 릴레이 사용 안 함".into() }
             } else {
                 relays::fetch(Duration::from_secs(3)).await
             };
@@ -212,8 +212,20 @@ async fn watch_status(app: AppHandle, ep: Endpoint) {
     }
 }
 
+/// 개발자 옵션의 [지금 다시 시작] (v0.6.3-1): 엔드포인트를 닫고 같은 인자로 다시 켠다.
+pub async fn restart(app: AppHandle) {
+    close_network(&app).await;
+    // 이벤트 루프가 끝난 뒤 다시 켜야 "앱은 하나만" 잠금이 먼저 풀린다.
+    app.request_restart();
+}
+
 /// 창을 닫을 때: 진행 중인 전송을 그만두고(상대에게 알림, 받다 만 파일 정리), 엔드포인트를 닫고, 끝낸다.
 pub async fn shutdown(app: AppHandle) {
+    close_network(&app).await;
+    app.exit(0);
+}
+
+async fn close_network(app: &AppHandle) {
     let st = app.state::<App>();
     if st.cancel_current() {
         // 세션 작업이 상대에게 알리고 .p2ps-part를 지울 시간을 조금 준다.
@@ -225,7 +237,6 @@ pub async fn shutdown(app: AppHandle) {
     if let Some(ep) = st.ep.get() {
         let _ = tokio::time::timeout(Duration::from_secs(2), ep.close()).await;
     }
-    app.exit(0);
 }
 
 #[cfg(test)]

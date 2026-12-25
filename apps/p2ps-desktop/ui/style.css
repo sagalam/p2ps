@@ -146,6 +146,11 @@ h2 { font-size: 18px; font-weight: 700; }
 .chip[data-state="no-relay"] .dot, .chip[data-state="vpn"] .dot { background: var(--warn-fg); }
 .chip[data-state="error"] { background: var(--danger-soft); color: var(--danger-fg); border-color: transparent; }
 .chip[data-state="error"] .dot { background: var(--danger-fg); }
+/* v0.6.3-1: 시험 설정(개발자 옵션)이 켜져 있음 */
+.dev-chip { background: var(--warn-soft); color: var(--warn-fg); border-color: transparent; cursor: pointer; white-space: nowrap; font-family: inherit; }
+.dev-chip .dot { background: var(--warn-fg); }
+.restart-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding: 10px 12px; margin: 0 0 12px; border-radius: 10px; background: var(--warn-soft); color: var(--warn-fg); }
+.mono-tag { font-family: Consolas, monospace; }
 @keyframes pulse { 50% { opacity: 0.3; } }
 
 .icon-btn {

@@ -7,6 +7,7 @@ use iroh::EndpointAddr;
 use iroh::endpoint::{ConnectError, ConnectOptions, Connection, Endpoint, QuicTransportConfig, ServerConfig, VarInt};
 use noq_proto::congestion::{Bbr3Config, ControllerFactory, CubicConfig, NewRenoConfig};
 use p2ps_core::compress::{Codec, Mode as CompressMode};
+use p2ps_core::net::NetMode;
 use p2ps_core::transfer::{FinishMode, MotwWhen};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager};
@@ -180,7 +181,38 @@ impl MotwPref {
     }
 }
 
-/// 전송 방식 (실험): 압축(v0.5.0), 혼잡 제어, QUIC 창, 보내는 속도 상한, QUIC 통계 기록, 받은 파일 마무리(v0.5.3).
+/// 연결 방식 (v0.6.3-1, 개발자 옵션). CLI의 `--force-relay`·`--local-only`와 같다. 엔드포인트를 앱을 켤 때 한 번 만들어서
+/// **다시 시작해야** 적용된다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum NetPref {
+    #[default]
+    Normal,
+    /// 중계 서버 경유만
+    RelayOnly,
+    /// 중계 서버·주소 조회 없이 같은 네트워크만
+    LocalOnly,
+}
+
+impl NetPref {
+    pub fn mode(self) -> NetMode {
+        match self {
+            NetPref::Normal => NetMode::Normal,
+            NetPref::RelayOnly => NetMode::ForceRelay,
+            NetPref::LocalOnly => NetMode::LocalOnly,
+        }
+    }
+    pub fn from_mode(m: NetMode) -> Self {
+        match m {
+            NetMode::Normal => NetPref::Normal,
+            NetMode::ForceRelay => NetPref::RelayOnly,
+            NetMode::LocalOnly => NetPref::LocalOnly,
+        }
+    }
+}
+
+/// 개발자 옵션 (v0.6.3까지 "전송 방식"): 압축(v0.5.0), 혼잡 제어, QUIC 창, 보내는 속도 상한, QUIC 통계 기록,
+/// 받은 파일 마무리(v0.5.3), 연결 방식·시험 스위치(v0.6.3-1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Xfer {
@@ -198,6 +230,12 @@ pub struct Xfer {
     pub finish: FinishPref,
     /// 출처 표시 시점 (v0.5.3). 기본 만들 때.
     pub motw: MotwPref,
+    /// 연결 방식 (v0.6.3-1). 다시 시작해야 적용된다.
+    pub net: NetPref,
+    /// 시험 스위치 (v0.6.3-1). 이 PC가 보낼 때, 다음 전송부터.
+    pub lan_xz: bool,
+    pub no_bcj: bool,
+    pub no_fast_switch: bool,
 }
 
 impl Default for Xfer {
@@ -211,6 +249,10 @@ impl Default for Xfer {
             codec: CodecPref::Auto,
             finish: FinishPref::End,
             motw: MotwPref::Create,
+            net: NetPref::Normal,
+            lan_xz: false,
+            no_bcj: false,
+            no_fast_switch: false,
         }
     }
 }
@@ -227,6 +269,14 @@ impl Xfer {
             self.finish.mode().label(),
             self.motw.when().label()
         )
+    }
+
+    /// 켜 둔 시험 스위치 이름 ([`p2ps_core::testsw::APP_NAMES`]).
+    pub fn switches(&self) -> Vec<&'static str> {
+        [(self.lan_xz, "LAN_XZ"), (self.no_bcj, "NO_BCJ"), (self.no_fast_switch, "NO_FAST_SWITCH")]
+            .into_iter()
+            .filter_map(|(on, n)| on.then_some(n))
+            .collect()
     }
 
     pub fn compress_mode(&self) -> CompressMode {
@@ -260,6 +310,24 @@ pub fn xfer(app: &AppHandle) -> Xfer {
     app.state::<App>().ui.lock().expect("ui").prefs.xfer
 }
 
+/// 기록·로그에 남길 전송 방식 한 줄: [`Xfer::label`] + 보통이 아닌 연결 방식(**지금 실행에 적용된 것**) + 시험 스위치.
+pub fn method(app: &AppHandle) -> String {
+    method_text(&xfer(app), app.state::<App>().mode, p2ps_core::testsw::describe())
+}
+
+fn method_text(x: &Xfer, net: NetMode, switches: Option<String>) -> String {
+    let mut t = x.label();
+    match net {
+        NetMode::Normal => {}
+        NetMode::ForceRelay => t.push_str(" · 연결 중계 서버만"),
+        NetMode::LocalOnly => t.push_str(" · 연결 같은 네트워크만"),
+    }
+    if let Some(s) = switches {
+        t.push_str(&format!(" · {s}"));
+    }
+    t
+}
+
 /// 이 앱이 받는 ALPN 전부 (끌어 받기·밀어 받기·신뢰·속도 시험).
 pub fn alpns() -> Vec<Vec<u8>> {
     vec![p2ps_core::ALPN.to_vec(), p2ps_core::ALPN_PUSH.to_vec(), p2ps_core::ALPN_TRUST.to_vec(), p2ps_core::ALPN_BENCH.to_vec()]
@@ -287,6 +355,7 @@ pub fn apply_xfer(x: &Xfer) {
     p2ps_core::compress::set_mode(x.compress_mode());
     p2ps_core::transfer::set_finish_mode(x.finish.mode());
     p2ps_core::transfer::set_motw_when(x.motw.when());
+    p2ps_core::testsw::set_from_app(x.switches());
 }
 
 /// 화면에서 받은 값을 정리한다 (잘못된 값은 기본값으로).
@@ -332,6 +401,27 @@ mod tests {
         assert_eq!((q.xfer.finish, q.xfer.motw), (FinishPref::End, MotwPref::Create));
         let r: Prefs = serde_json::from_str(r#"{"xfer":{"finish":"early","motw":"done"}}"#).unwrap();
         assert_eq!((r.xfer.finish.mode(), r.xfer.motw.when()), (FinishMode::Early, MotwWhen::Done));
+        // v0.6.3 설정 파일(연결 방식·시험 스위치 칸 없음) → 보통, 모두 꺼짐
+        assert_eq!((r.xfer.net, r.xfer.switches().len()), (NetPref::Normal, 0));
+    }
+
+    /// (v0.6.3-1) 화면(app.js)이 보내는 글자 그대로 읽고, 보통이 아닐 때만 전송 방식 줄에 붙는다.
+    #[test]
+    fn developer_options() {
+        let p: Prefs = serde_json::from_str(r#"{"xfer":{"net":"relay-only","lanXz":true,"noFastSwitch":true}}"#).unwrap();
+        assert_eq!(p.xfer.net.mode(), NetMode::ForceRelay);
+        assert_eq!(p.xfer.switches(), ["LAN_XZ", "NO_FAST_SWITCH"]);
+        assert!(p.xfer.switches().iter().all(|n| p2ps_core::testsw::APP_NAMES.contains(n)));
+        assert_eq!(serde_json::to_string(&NetPref::LocalOnly).unwrap(), r#""local-only""#);
+        for n in [NetPref::Normal, NetPref::RelayOnly, NetPref::LocalOnly] {
+            assert_eq!(NetPref::from_mode(n.mode()), n);
+        }
+        let x = Xfer::default();
+        assert_eq!(method_text(&x, NetMode::Normal, None), x.label());
+        assert_eq!(
+            method_text(&x, NetMode::ForceRelay, Some("시험 스위치: LAN_XZ".into())),
+            format!("{} · 연결 중계 서버만 · 시험 스위치: LAN_XZ", x.label())
+        );
     }
 
     #[test]

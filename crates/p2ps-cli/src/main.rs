@@ -50,7 +50,7 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
 const CONNECT_NOTICE_EVERY: Duration = Duration::from_secs(10);
 
 #[derive(Parser)]
-#[command(name = "p2ps", version, about = "P2PS — PC끼리 파일을 바로 주고받는 도구 (부스 테스트 빌드)")]
+#[command(name = "p2ps", version, about = "P2PS — PC끼리 파일을 바로 주고받는 도구 (테스트 빌드)")]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
@@ -219,7 +219,7 @@ async fn run(cli: Cli) -> Result<i32> {
 
 fn banner() {
     println!("P2PS {} · iroh 1.6.0", p2ps_core::VERSION);
-    println!("※ 부스 테스트 빌드예요. 서명이 없고, 이후 버전과 호환되지 않아요.");
+    println!("※ 테스트 빌드예요. 서명이 없고, 이후 버전과 호환되지 않아요.");
     // D29: iroh가 소켓을 열기 전에 방화벽 창을 먼저 설명한다.
     #[cfg(windows)]
     println!(

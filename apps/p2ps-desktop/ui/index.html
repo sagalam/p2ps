@@ -18,6 +18,7 @@
     </div>
   </button>
   <div class="top-right">
+    <button type="button" class="chip dev-chip" id="dev-chip" hidden><span class="dot"></span><span>시험 설정 켜짐</span></button>
     <button type="button" class="chip disc-chip" id="disc-chip" hidden title="설정 → 주변 기기에서 끌 수 있어요"><span class="dot"></span><span id="disc-text">주변에 보이는 중</span></button>
     <div class="chip" id="net-chip" data-state="off"><span class="dot"></span><span id="net-text">시작 전</span></div>
     <button type="button" class="icon-btn" id="settings-btn" aria-label="설정" title="설정">
@@ -364,7 +365,7 @@
         <button type="button" role="tab" class="tab nav-item" data-tab="nearby" aria-selected="false"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="2"/><path d="M7.8 7.8a6 6 0 0 0 0 8.4M16.2 7.8a6 6 0 0 1 0 8.4M4.9 4.9a10 10 0 0 0 0 14.2M19.1 4.9a10 10 0 0 1 0 14.2"/></svg><span>주변 기기</span></button>
         <button type="button" role="tab" class="tab nav-item" data-tab="trusted" aria-selected="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l7 3v6c0 4.5-3 7.5-7 9-4-1.5-7-4.5-7-9V6z"/><path d="M9 12l2 2 4-4"/></svg><span>신뢰하는 기기</span></button>
         <div class="nav-group">고급</div>
-        <button type="button" role="tab" class="tab nav-item" data-tab="xfer" aria-selected="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 17h12M13 13l4 4-4 4"/><path d="M20 7H8M11 3L7 7l4 4"/></svg><span>전송 방식</span></button>
+        <button type="button" role="tab" class="tab nav-item" data-tab="xfer" aria-selected="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 17h12M13 13l4 4-4 4"/><path d="M20 7H8M11 3L7 7l4 4"/></svg><span>개발자 옵션</span></button>
         <button type="button" role="tab" class="tab nav-item" data-tab="about" aria-selected="false"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v6M12 7.5v.5"/></svg><span>정보</span></button>
         <div class="nav-spacer"></div>
         <button type="button" class="nav-back" id="settings-close">← 돌아가기</button>
@@ -388,7 +389,7 @@
             <div class="set-value"><button type="button" class="btn ghost sm" id="set-open-logs">로그 폴더 열기</button></div>
           </div>
           <div class="set-row">
-            <div class="set-label"><strong>최근 전송 기록</strong><span class="muted small">성공·실패 각각 20개까지 남아요. 부스 PC는 끝나고 지워 주세요</span></div>
+            <div class="set-label"><strong>최근 전송 기록</strong><span class="muted small">성공·실패 각각 20개까지 남아요. 공용 PC는 끝나고 지워 주세요</span></div>
             <div class="set-value"><button type="button" class="btn ghost sm" id="set-clear-ok">성공 기록 지우기</button><button type="button" class="btn ghost sm" id="set-clear-fail">실패 기록 지우기</button></div>
           </div>
         </section>
@@ -484,7 +485,33 @@
         </section>
 
         <section class="settings-panel" data-panel="xfer" hidden>
-          <div class="warn-box small">실험 기능이에요. 부스·평소에는 기본값(압축 자동 · CUBIC · 창 기본 · 상한 없음 · 마무리 끝에서 한꺼번에 · 출처 표시 만들 때)을 그대로 두세요. 바꾸면 <b>다음 연결부터</b> 적용되고, 전송 기록에 어떤 방식이었는지 남아요.</div>
+          <div class="warn-box small">시험용 설정이에요. 평소에는 기본값(연결 보통 · 시험 스위치 꺼짐 · 압축 자동 · CUBIC · 창 기본 · 상한 없음 · 마무리 끝에서 한꺼번에 · 출처 표시 만들 때)을 그대로 두세요. 바꾸면 <b>다음 연결부터</b> 적용되고(연결 방식만 다시 시작해야 함), 전송 기록에 어떤 방식이었는지 남아요.</div>
+          <div class="set-row">
+            <div class="set-label"><strong>연결 방식</strong><span class="muted small"><b>중계 서버만</b>은 같은 공유기에 있어도 공용 중계 서버로만 주고받아요(느려요). <b>같은 네트워크만</b>은 중계 서버·인터넷을 쓰지 않아서 다른 네트워크의 기기와는 연결되지 않아요. 두 PC 중 한쪽만 바꿔도 돼요</span></div>
+            <div class="set-value">
+              <select id="pf-net" aria-label="연결 방식">
+                <option value="normal">보통 (기본)</option>
+                <option value="relay-only">중계 서버만</option>
+                <option value="local-only">같은 네트워크만</option>
+              </select>
+            </div>
+          </div>
+          <div class="restart-row" id="pf-net-restart" hidden>
+            <span class="small" id="pf-net-note"></span>
+            <button type="button" class="btn primary sm" id="pf-restart">지금 다시 시작</button>
+          </div>
+          <div class="set-row">
+            <div class="set-label"><strong>LAN에서도 xz 쓰기</strong><span class="muted small mono-tag">LAN_XZ</span><span class="muted small">원래는 회선이 30 Mbps보다 빠르면 xz를 쓰지 않아요. 켜면 빠른 회선에서도 후보에 넣어요</span></div>
+            <div class="set-value"><label class="switch"><input type="checkbox" id="pf-lan-xz" aria-label="LAN에서도 xz 쓰기"><span></span></label></div>
+          </div>
+          <div class="set-row">
+            <div class="set-label"><strong>실행 파일 필터 끄기</strong><span class="muted small mono-tag">NO_BCJ</span><span class="muted small">exe·dll을 더 잘 줄이는 x86 필터를 쓰지 않아요</span></div>
+            <div class="set-value"><label class="switch"><input type="checkbox" id="pf-no-bcj" aria-label="실행 파일 필터 끄기"><span></span></label></div>
+          </div>
+          <div class="set-row">
+            <div class="set-label"><strong>압축 레벨 천천히 바꾸기</strong><span class="muted small mono-tag">NO_FAST_SWITCH</span><span class="muted small">레벨을 바로 바꾸지 않고 v0.6.0처럼 두 번 확인한 뒤 바꿔요</span></div>
+            <div class="set-value"><label class="switch"><input type="checkbox" id="pf-no-fast" aria-label="압축 레벨 천천히 바꾸기"><span></span></label></div>
+          </div>
           <div class="set-row">
             <div class="set-label"><strong>압축</strong><span class="muted small">문서·코드처럼 잘 줄어드는 파일을 줄여서 보내요. 자동이면 회선 속도와 이 PC의 CPU를 재서 lz4·zstd 중 가장 빠른 쪽을 골라요. 사진·영상·ZIP처럼 안 줄어드는 파일은 원본 그대로 보내요. 끄면 <b>보내지도 받지도 않아요</b>. 상대가 v0.4.0 이하이거나 압축을 껐으면 원본으로 보내요</span></div>
             <div class="set-value"><label class="switch"><input type="checkbox" id="pf-compress"><span></span></label></div>
@@ -603,7 +630,7 @@
             <span class="muted">전체 기기 ID</span><span class="id-line"><span class="mono small break" id="about-id"></span><button type="button" class="btn ghost sm" id="about-copy-id">복사</button></span>
             <span class="muted">기기 키 파일</span><span class="small break" id="about-key"></span>
             <span class="muted">로그 폴더</span><span class="small break" id="about-logs"></span>
-            <span class="muted">빌드</span><span>부스 테스트 빌드 · 서명 없음 · MIT OR Apache-2.0</span>
+            <span class="muted">빌드</span><span>테스트 빌드 · 서명 없음 · MIT OR Apache-2.0</span>
           </div>
         </section>
       </div>
@@ -635,7 +662,7 @@
 
 <footer class="footer">
   <span>이 PC <span class="mono text-2" id="device-id">-</span></span>
-  <span id="footer-right">부스 테스트 빌드 · 서명 없음</span>
+  <span id="footer-right">테스트 빌드 · 서명 없음</span>
 </footer>
 
 <!-- 승인 창 (보내는 PC) -->

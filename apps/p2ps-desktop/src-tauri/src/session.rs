@@ -885,7 +885,7 @@ pub async fn send_body(
             .map(|f| RecFile { name: f.entry.rel_path.clone(), size: f.entry.size, ok: false, saved_as: None, src: Some(f.path.display().to_string()) })
             .collect();
         let total: u64 = files.iter().map(|f| f.entry.size).sum();
-        let method = crate::prefs::xfer(&app).label();
+        let method = crate::prefs::method(&app);
         log.line(&format!("전송 방식: {method}"));
         st.with(id, |s| {
             s.draft.started = Some(records::now_full());
@@ -1187,7 +1187,7 @@ async fn receive_on(app: AppHandle, id: u64, ep: Endpoint, conn: Connection, sta
                 st.with(id, |s| s.offer = None);
                 match answer {
                     Some(true) => {
-                        let method = crate::prefs::xfer(&app).label();
+                        let method = crate::prefs::method(&app);
                         st.with(id, |s| {
                             s.busy = true;
                             s.draft.started = Some(records::now_full());

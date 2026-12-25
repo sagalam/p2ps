@@ -127,8 +127,7 @@ pub fn file_is_x86_pe(path: &std::path::Path) -> bool {
 
 /// 시험 전용 스위치 `P2PS_TEST_NO_BCJ=1`: 보내는 쪽이 x86 필터를 쓰지 않는다 (같은 빌드로 필터 켬·끔 비교용).
 pub fn test_disabled() -> bool {
-    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *OFF.get_or_init(|| crate::testsw::on("NO_BCJ"))
+    crate::testsw::on("NO_BCJ")
 }
 
 #[cfg(test)]

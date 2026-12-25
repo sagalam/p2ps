@@ -100,7 +100,7 @@ pub fn command_fix_hint(args: &[String]) -> Option<(&'static str, String)> {
 /// 탐색기에서 더블클릭했을 때(인자 없음) 보여 주는 안내.
 pub fn print_double_click_help() {
     let exe = exe_cmd();
-    println!("P2PS {} — 부스 테스트 빌드\n", p2ps_core::VERSION);
+    println!("P2PS {} — 테스트 빌드\n", p2ps_core::VERSION);
     println!("이 프로그램은 PowerShell이나 명령 프롬프트에서 실행해요.\n");
     println!("  보내기:  {exe} send 파일이름");
     println!("  받기  :  보내는 PC 화면에 나온 \"{exe} receive …\" 한 줄을 통째로 붙여 넣기");
