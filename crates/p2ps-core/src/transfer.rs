@@ -966,7 +966,7 @@ async fn send_inner(conn: &Connection, files: Arc<Vec<LocalFile>>, progress: Arc
                     let tp = Instant::now();
                     let mut gate_wait = Duration::ZERO;
                     if peer_confirms {
-                        gate_wait = relay_gate(&peer_prog, &path_now, &queued, start).await;
+                        gate_wait = relay_gate(&peer_prog, &path_now, &queued, start, || conn.close_reason().is_some()).await;
                         gate_us.fetch_add(gate_wait.as_micros() as u64, Ordering::Relaxed);
                     }
                     pacer.wait(wire as u64).await;
@@ -1098,6 +1098,8 @@ fn make_runs(jobs: &[(usize, u64, u64)], target: u64) -> VecDeque<Vec<(usize, u6
 #[derive(Default)]
 struct PeerProg {
     wire: AtomicU64,
+    /// 받는 쪽 시계로 데이터 시작부터 지난 시간 (ms). `wire`와 나누면 처음부터의 평균 속도 — 알림이 몰려 와도 안 튄다.
+    ms: AtomicU64,
     /// (받은 시각, 받는 쪽 회선 바이트) 최근 약 2.5초.
     hist: Mutex<VecDeque<(Instant, u64)>>,
     notify: tokio::sync::Notify,
@@ -1106,14 +1108,19 @@ struct PeerProg {
 /// (v0.6.0, C29) 중계에서 날아가는 양 상한: 최소 512 KiB, 또는 받는 쪽 처리량 × 1초.
 const GATE_MIN_BYTES: f64 = 512.0 * 1024.0;
 const GATE_SECS: f64 = 1.0;
-/// 받는 쪽 확인이 이만큼 안 오면 상한을 푼다(막혀서 영영 못 보내는 일이 없게).
+/// 받는 쪽 확인이 이만큼 안 오면 받는 쪽 속도를 모르는 것으로 본다. 상한을 푸는 때는 [`gate_patience`].
 const GATE_STALE: Duration = Duration::from_secs(3);
+/// 확인이 아무리 안 와도 이만큼 지나면 상한을 푼다(막혀서 영영 못 보내는 일이 없게).
+const GATE_PATIENCE_MAX: Duration = Duration::from_secs(30);
+/// 첫 확인이 오기 전에 기다리는 시간. 0.4 Mbps에서 512 KiB가 도착하는 데 약 11초.
+const GATE_PATIENCE_FIRST: Duration = Duration::from_secs(15);
 /// 받는 쪽 처리량을 재는 구간.
 const GATE_RATE_WINDOW: Duration = Duration::from_secs(2);
 
 impl PeerProg {
     fn update(&self, m: proto::ProgressMsg) {
         self.wire.store(m.wire, Ordering::Relaxed);
+        self.ms.store(m.ms as u64, Ordering::Relaxed);
         let now = Instant::now();
         let mut h = self.hist.lock().expect("peer prog");
         h.push_back((now, m.wire));
@@ -1136,24 +1143,40 @@ impl PeerProg {
         };
         (last, rate)
     }
+
+    /// 데이터 시작부터의 평균 받는 속도 (바이트/초, 받는 쪽 시계). 아직 모르면 `None`.
+    fn average(&self) -> Option<f64> {
+        let (wire, ms) = (self.wire.load(Ordering::Relaxed), self.ms.load(Ordering::Relaxed));
+        (wire > 0 && ms >= 500).then(|| wire as f64 / (ms as f64 / 1000.0))
+    }
+}
+
+/// (v0.6.3-1) 받는 쪽 확인을 얼마나 기다린 뒤 상한을 풀지: 날아가는 양이 도착할 시간의 두 배 (3~30초).
+///
+/// v0.6.3까지는 늘 3초였다. 0.4 Mbps 중계에서는 512 KiB가 도착하는 데만 11초라 확인이 3초 넘게 밀리는 게 정상인데, 그때마다
+/// 상한이 풀려 데이터가 더 쌓이고 → 왕복 시간이 길어지고 → 확인이 더 밀렸다. 대기열이 깊은 390 kbit 흉내에서 보냄이 확인보다
+/// 약 20 MB 앞서 나가고 보내는 쪽 화면이 1분 넘게 멈췄다.
+fn gate_patience(in_flight: u64, average: Option<f64>) -> Duration {
+    match average {
+        Some(r) => Duration::from_secs_f64((in_flight as f64 / r.max(1.0) * 2.0).min(GATE_PATIENCE_MAX.as_secs_f64())).max(GATE_STALE),
+        None => GATE_PATIENCE_FIRST,
+    }
 }
 
 /// (v0.6.0, C29) 중계 경로일 때만: 보낸 회선 바이트 − 받는 쪽이 받은 회선 바이트가 상한 아래가 될 때까지 기다린다.
 /// 중계 앞에 몇 MB가 줄을 서면(실측 RTT 7.6초, 100% 뒤 31~36초 기다림) 회선 추정·[그만두기]가 늦어지기 때문.
-/// 직통·LAN이면 바로 돌아온다. 받는 쪽 확인이 3초 넘게 안 오면 상한을 푼다. 기다린 시간을 돌려준다.
-async fn relay_gate(pp: &PeerProg, path_now: &AtomicU8, queued: &AtomicU64, data_start: Instant) -> Duration {
+/// 직통·LAN이거나 연결이 닫혔으면(`closed` — 상대가 그만둠) 바로 돌아온다. 받는 쪽 확인이 [`gate_patience`]보다 오래 안 오면
+/// 상한을 푼다. 기다린 시간을 돌려준다.
+async fn relay_gate(pp: &PeerProg, path_now: &AtomicU8, queued: &AtomicU64, data_start: Instant, closed: impl Fn() -> bool) -> Duration {
     let t = Instant::now();
     loop {
-        if path_now.load(Ordering::Relaxed) != PATH_RELAY {
+        if path_now.load(Ordering::Relaxed) != PATH_RELAY || closed() {
             break;
         }
         let (last, rate) = pp.view();
-        if last.unwrap_or(data_start).elapsed() > GATE_STALE {
-            break;
-        }
         let cap = rate.map_or(GATE_MIN_BYTES, |r| (r * GATE_SECS).max(GATE_MIN_BYTES));
         let in_flight = queued.load(Ordering::Relaxed).saturating_sub(pp.wire.load(Ordering::Relaxed));
-        if (in_flight as f64) <= cap {
+        if (in_flight as f64) <= cap || last.unwrap_or(data_start).elapsed() > gate_patience(in_flight, pp.average()) {
             break;
         }
         let _ = tokio::time::timeout(Duration::from_millis(100), pp.notify.notified()).await;
@@ -3192,11 +3215,11 @@ mod write_tests {
         let path = AtomicU8::new(PATH_DIRECT);
         let t0 = Instant::now();
         // 직통이면 10 MB가 날아가는 중이어도 바로
-        assert!(relay_gate(&pp, &path, &queued, t0).await < Duration::from_millis(50));
+        assert!(relay_gate(&pp, &path, &queued, t0, || false).await < Duration::from_millis(50));
         // 중계 + 512 KiB 아래면 바로
         path.store(PATH_RELAY, Ordering::Relaxed);
         queued.store(400 << 10, Ordering::Relaxed);
-        assert!(relay_gate(&pp, &path, &queued, Instant::now()).await < Duration::from_millis(50));
+        assert!(relay_gate(&pp, &path, &queued, Instant::now(), || false).await < Duration::from_millis(50));
         // 중계 + 많이 날아가는 중 → 받는 쪽이 따라잡을 때까지 기다림
         queued.store(4 << 20, Ordering::Relaxed);
         let pp = Arc::new(pp);
@@ -3205,12 +3228,31 @@ mod write_tests {
             tokio::time::sleep(Duration::from_millis(300)).await;
             pp2.update(proto::ProgressMsg { written: 0, wire: 4 << 20, ms: 300 });
         });
-        let w = relay_gate(&pp, &path, &queued, Instant::now()).await;
+        let w = relay_gate(&pp, &path, &queued, Instant::now(), || false).await;
         assert!(w >= Duration::from_millis(250) && w < Duration::from_secs(1), "{w:?}");
-        // 받는 쪽 확인이 3초 넘게 안 오면 상한을 푼다(막힘 방지)
+        // 첫 확인이 한참 안 오면 상한을 푼다(막힘 방지)
         queued.store(40 << 20, Ordering::Relaxed);
-        let old = Instant::now() - Duration::from_secs(4);
+        let old = Instant::now() - GATE_PATIENCE_FIRST - Duration::from_secs(1);
         let fresh_pp = PeerProg::default();
-        assert!(relay_gate(&fresh_pp, &path, &queued, old).await < Duration::from_millis(50));
+        assert!(relay_gate(&fresh_pp, &path, &queued, old, || false).await < Duration::from_millis(50));
+        // 기다리는 중에 상대가 그만두면(연결이 닫힘) 바로 돌아온다
+        let t = Instant::now();
+        relay_gate(&fresh_pp, &path, &queued, t, || t.elapsed() > Duration::from_millis(200)).await;
+        assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
+    }
+
+    /// (v0.6.3-1) 느린 중계에서는 확인이 3초 넘게 밀려도 상한을 풀지 않는다. 빠르면 예전처럼 3초, 아무리 느려도 30초.
+    #[test]
+    fn gate_patience_follows_the_link() {
+        let kbps = |k: f64| Some(k * 1000.0 / 8.0);
+        assert_eq!(gate_patience(512 << 10, None), GATE_PATIENCE_FIRST);
+        assert_eq!(gate_patience(512 << 10, kbps(20_000.0)), GATE_STALE);
+        let slow = gate_patience(512 << 10, kbps(390.0));
+        assert!(slow > Duration::from_secs(20) && slow < Duration::from_secs(23), "{slow:?}");
+        assert_eq!(gate_patience(20 << 20, kbps(390.0)), GATE_PATIENCE_MAX);
+        let pp = PeerProg::default();
+        assert_eq!(pp.average(), None);
+        pp.update(proto::ProgressMsg { written: 0, wire: 487_500, ms: 10_000 });
+        assert_eq!(pp.average(), Some(48_750.0));
     }
 }
