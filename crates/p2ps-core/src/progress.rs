@@ -3,6 +3,7 @@
 //! - [`Progress`]: 전송 코드가 쓰고 UI가 0.5초마다 읽는 공유 카운터 + 단계([`Phase`])
 //! - [`SpeedMeter`]: 최근 몇 초의 **이동 평균** 속도. 청크(최대 16 MiB) 단위로 늘어나는 카운터를
 //!   0.5초 간격으로 그대로 나누면 4.2 / 8.4 / 12.6 MB/s처럼 계단으로 출렁여서(실측 L8), 창을 넓혀 고르게 만든다.
+//! - [`EtaMeter`]: 남은 시간. 남은 **회선** 바이트(파일별 예상 비율 [`PlanItem`]) ÷ 회선 속도 (v0.6.3).
 //! - [`eta`], [`human_duration`], [`human_bytes`]: 화면 표시용
 
 use std::collections::VecDeque;
@@ -56,9 +57,35 @@ pub struct Progress {
     pub confirming: AtomicBool,
     pub confirmed: AtomicU64,
     pub confirmed_wire: AtomicU64,
+    /// (v0.6.3, ①) 보내는 순서대로 파일별 (크기, 예상 회선 비율). 비어 있으면 모름 → 원본 기준으로 남은 시간을 잰다.
+    plan: std::sync::Mutex<std::sync::Arc<Vec<PlanItem>>>,
 }
 
+/// (v0.6.3, ①) 남은 시간 계산용: 파일 하나의 크기와 예상 회선 비율.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlanItem {
+    pub size: u64,
+    /// 회선 바이트 ÷ 원본 바이트의 천분율 (1~1000). 1000이면 안 줄어드는 파일(원본으로 감).
+    pub est: u16,
+}
+
+/// 줄어들지 않는 파일의 예상 비율 ([`PlanItem::est`]).
+pub const EST_RAW: u16 = 1000;
+
 impl Progress {
+    /// (v0.6.3, ①) 파일별 예상 비율을 넣는다. 하나라도 모르면(`est` 0) 쓰지 않는다 — 남은 시간은 v0.6.2처럼 원본 기준.
+    pub fn set_plan(&self, items: Vec<PlanItem>) {
+        let known = items.iter().all(|i| i.est > 0 || i.size == 0);
+        let items = if known { items.into_iter().map(|i| PlanItem { est: i.est.clamp(1, EST_RAW), ..i }).collect() } else { vec![] };
+        if let Ok(mut p) = self.plan.lock() {
+            *p = std::sync::Arc::new(items);
+        }
+    }
+
+    pub fn plan(&self) -> std::sync::Arc<Vec<PlanItem>> {
+        self.plan.lock().map(|p| p.clone()).unwrap_or_default()
+    }
+
     pub fn phase(&self) -> Phase {
         Phase::from_u8(self.phase.load(Ordering::Relaxed))
     }
@@ -125,83 +152,136 @@ pub enum Eta {
     Unknown,
 }
 
-/// 남은 시간 평균 폭의 최소. 짧은 폭(3초)은 1 MiB 청크가 띄엄띄엄 확인될 때마다 튄다 (중계 세트 2: 1분 16초 ↔ 5분 36초).
-/// 실제 폭은 max(10초, 시작부터 지난 시간의 절반) — 긴 전송일수록 넓게 봐서 고르게.
-pub const ETA_WINDOW: Duration = Duration::from_secs(10);
+/// 회선 속도 평균 폭의 최소. 실제 폭은 max(20초, 시작부터 지난 시간의 절반) — 긴 전송일수록 넓게 봐서 고르게.
+/// 중계 0.4 Mbps에서 1 MiB 청크 하나가 확인되는 데 5초 넘게 걸려서 v0.6.2의 10초로는 짧았다 (12/25 실측).
+pub const ETA_WINDOW: Duration = Duration::from_secs(20);
 const ETA_WINDOW_SHARE: f64 = 0.5;
-/// 처음 늘어난 때부터 이만큼은 "계산 중".
+/// 처음 늘어난 때부터 이만큼, 그리고 이 횟수만큼 늘 때까지는 "계산 중".
+/// (v0.6.2는 두 번째 확인 하나로 속도를 내서 실제 5분 전송에 "22분 6초"가 떴다.)
 const ETA_WARMUP: Duration = Duration::from_secs(10);
+const ETA_MIN_STEPS: u32 = 3;
 /// 빠르고 고른 전송(LAN): 늘어난 횟수가 이만큼이고 이만큼 지났으면 일찍 보여 준다.
 const ETA_FAST_STEPS: u32 = 8;
 const ETA_FAST_SPAN: Duration = Duration::from_secs(2);
 /// 한 번에 바뀌는 폭 상한 (초당 비율). 0.5초마다 부르면 한 번에 ±15%, 1초면 ±30%.
 const ETA_STEP_PER_SEC: f64 = 0.3;
+/// 예상 비율 보정값(실제 회선 바이트 ÷ 예상)의 범위.
+const ETA_FIX: (f64, f64) = (0.2, 1.5);
 
-/// (v0.6.2, ④) 남은 시간 계산기: 이동 평균 속도(폭 = max(10초, 지난 시간의 절반)) + 처음 10초 "계산 중" +
-/// 한 번에 바뀌는 폭 제한.
+/// [`EtaMeter::update`]에 넣는 지금 상태.
+#[derive(Debug, Clone, Copy)]
+pub struct EtaInput<'a> {
+    /// 화면 진행률과 같은 값([`Progress::snapshot`]).
+    pub done: u64,
+    pub total: u64,
+    /// 회선 바이트 ([`Progress::wire`]).
+    pub wire: u64,
+    /// 파일별 예상 비율 ([`Progress::plan`]). 비어 있으면 원본 기준으로 잰다.
+    pub plan: &'a [PlanItem],
+    /// 지금 경로가 중계인지 (모르면 `None`). 중계 ↔ 직통이 바뀌면 속도 평균을 새로 시작한다.
+    pub relay: Option<bool>,
+}
+
+/// 앞에서부터 `done`만큼 끝났다고 보고 남은 **회선** 바이트를 낸다 (v0.6.3, ①).
 ///
-/// 원본 기준 속도로 나누므로 압축률(남은 원본 ÷ 압축률 ÷ 회선 속도)이 저절로 들어간다.
+/// 작업자 4개가 섞여 보내므로 "앞에서부터"는 근삿값이다. 예상 비율(zstd 3 조각)과 실제(zstd 19·xz·문맥)의 차이는
+/// 지금까지 실제로 오간 회선 바이트로 맞춘다.
+fn wire_left(plan: &[PlanItem], done: u64, wire: u64) -> f64 {
+    let (mut done_c, mut done_raw, mut left_c, mut left_raw) = (0f64, 0f64, 0f64, 0f64);
+    let mut left = done;
+    for it in plan {
+        let d = left.min(it.size);
+        left -= d;
+        let rest = (it.size - d) as f64;
+        if it.est >= EST_RAW {
+            done_raw += d as f64;
+            left_raw += rest;
+        } else {
+            let w = it.est as f64 / EST_RAW as f64;
+            done_c += d as f64 * w;
+            left_c += rest * w;
+        }
+    }
+    let real = wire as f64 - done_raw;
+    let fix = if done_c > 0.0 && real > 0.0 { (real / done_c).clamp(ETA_FIX.0, ETA_FIX.1) } else { 1.0 };
+    left_c * fix + left_raw
+}
+
+/// 남은 시간 계산기 (v0.6.2 ④, v0.6.3 ①): **남은 회선 바이트 ÷ 회선 속도**.
+///
+/// v0.6.2는 남은 원본 바이트를 원본 속도로 나눠서, 파일마다 줄어드는 정도가 다르면 크게 틀렸다(12/25 중계 실측:
+/// 잘 안 줄어드는 파일이 뒤에 오면 실제의 1/3, 잘 줄어드는 파일이 뒤에 오면 2배 넘게). 지금은 파일별 예상 비율로 남은 회선
+/// 바이트를 구한다. 예상 비율을 모르면(옛 보내는 쪽) 원본 기준 그대로.
+///
 /// 보여 준 값은 시간이 지나는 만큼 줄어든 값을 기준으로 위아래 폭을 제한한다 → 새 추정이 튀어도 천천히 따라간다.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct EtaMeter {
+    /// (때, 바이트). 처음 하나는 재기 시작한 때, 그 뒤는 **늘어난 순간**만.
     samples: VecDeque<(Instant, u64)>,
+    begin: Option<Instant>,
     first: Option<Instant>,
     steps: u32,
     last_done: u64,
     shown: Option<(Instant, f64)>,
-}
-
-impl Default for EtaMeter {
-    fn default() -> Self {
-        Self::new()
-    }
+    relay: Option<bool>,
 }
 
 impl EtaMeter {
     pub fn new() -> Self {
-        Self { samples: VecDeque::new(), first: None, steps: 0, last_done: 0, shown: None }
+        Self::default()
     }
 
-    /// 0.5초쯤마다 부른다. `done`·`total`은 화면 진행률과 같은 값([`Progress::snapshot`]).
-    pub fn update(&mut self, now: Instant, done: u64, total: u64) -> Eta {
-        if done < self.last_done {
+    /// 0.5초쯤마다 부른다 (데이터를 보내기 시작한 때부터 — 첫 확인 전에도).
+    pub fn update(&mut self, now: Instant, x: EtaInput<'_>) -> Eta {
+        // 새 전송이거나, 중계 ↔ 직통이 바뀌었으면 처음부터 다시 잰다 (느린 중계 속도가 직통에 섞이지 않게).
+        let switched = matches!((self.relay, x.relay), (Some(a), Some(b)) if a != b);
+        if x.done < self.last_done || switched {
             *self = Self::new();
+            self.last_done = x.done;
         }
-        if done > self.last_done {
+        self.relay = x.relay.or(self.relay);
+        let by_wire = !x.plan.is_empty();
+        let bytes = if by_wire { x.wire } else { x.done };
+        if self.samples.is_empty() {
+            self.samples.push_back((now, bytes));
+        }
+        if x.done > self.last_done {
             self.first.get_or_insert(now);
             self.steps = self.steps.saturating_add(1);
         }
-        self.last_done = done;
+        self.last_done = x.done;
+        let begin = *self.begin.get_or_insert(now);
+        if self.samples.back().is_none_or(|&(_, b)| bytes > b) {
+            self.samples.push_back((now, bytes));
+        }
         let Some(first) = self.first else { return Eta::Calculating };
         let span = now.saturating_duration_since(first);
-        // 이동 평균: 폭 = max(10초, 지난 시간의 절반). 표본은 **늘어난 순간**만 둔다 — 0.5초마다 재면 청크가
-        // 띄엄띄엄 확인될 때 "마지막 확인 뒤 지난 시간"만큼 속도가 톱니처럼 내려갔다 올라간다. 다만 10초 넘게
-        // 안 늘면(멈춤) 지금까지 기다린 시간도 넣는다.
-        if self.samples.back().is_none_or(|&(_, d)| done > d) {
-            self.samples.push_back((now, done));
-        }
-        let window = ETA_WINDOW.max(span.mul_f64(ETA_WINDOW_SHARE));
+        let window = ETA_WINDOW.max(now.saturating_duration_since(begin).mul_f64(ETA_WINDOW_SHARE));
         while self.samples.len() >= 3 && now.saturating_duration_since(self.samples[1].0) >= window {
             self.samples.pop_front();
         }
+        let ready = (self.steps >= ETA_MIN_STEPS && span >= ETA_WARMUP) || (self.steps >= ETA_FAST_STEPS && span >= ETA_FAST_SPAN);
+        if !ready {
+            return Eta::Calculating;
+        }
         let rate = match (self.samples.front(), self.samples.back()) {
             (Some(&(t0, b0)), Some(&(t1, b1))) => {
-                let end = if now.saturating_duration_since(t1) > ETA_WINDOW { now } else { t1 };
-                let dt = end.saturating_duration_since(t0);
+                // 확인이 오래 안 와도 기다린 시간을 넣지 않는다 → 멈춘 동안에는 값이 그대로 있다. 느린 중계에서는 데이터는
+                // 잘 가는데 확인만 수십 초 밀릴 때가 있어서, 넣으면 실제 2분을 "17분"으로 보여 줬다(390 kbit 흉내).
+                // 다음 확인이 오면 그 간격은 저절로 평균에 들어간다.
+                let dt = t1.saturating_duration_since(t0);
                 (dt >= MIN_SPAN).then(|| b1.saturating_sub(b0) as f64 / dt.as_secs_f64())
             }
             _ => None,
         };
-        if span < ETA_WARMUP && !(self.steps >= ETA_FAST_STEPS && span >= ETA_FAST_SPAN) {
-            return Eta::Calculating;
-        }
         let Some(r) = rate.filter(|r| *r >= 1.0) else {
             return match self.shown {
                 Some((t, v)) => Eta::Left(Duration::from_secs_f64((v - now.saturating_duration_since(t).as_secs_f64()).max(0.0))),
                 None => Eta::Calculating,
             };
         };
-        let raw = total.saturating_sub(done) as f64 / r;
+        let left = if by_wire { wire_left(x.plan, x.done, x.wire) } else { x.total.saturating_sub(x.done) as f64 };
+        let raw = left / r;
         if raw > 100.0 * 3600.0 {
             self.shown = None;
             return Eta::Unknown;
@@ -222,23 +302,33 @@ impl EtaMeter {
 }
 
 /// 이동 평균 속도계. 일정한 간격(예: 0.5초)으로 [`SpeedMeter::sample`]을 부른다.
+///
+/// (v0.6.3, ②) 표본은 **늘어난 순간**만 두고, 폭 안에 늘어난 게 [`SPEED_MIN_STEPS`]번이 안 되면 [`SPEED_WINDOW_MAX`]까지
+/// 넓힌다. 중계 0.4 Mbps에서는 1 MiB 청크 확인이 3초보다 띄엄띄엄 와서 "0.0 MB/s"가 절반 넘게 떴다(12/25 실측).
+/// LAN처럼 자주 늘면 예전과 같은 폭이다.
 #[derive(Debug, Clone)]
 pub struct SpeedMeter {
     window: Duration,
     samples: VecDeque<(Instant, u64)>,
 }
 
+/// 속도 이동 평균의 기본 폭 (CLI·앱 공용).
+pub const SPEED_WINDOW: Duration = Duration::from_secs(3);
+/// 띄엄띄엄 늘 때 넓히는 상한. 이만큼 안 늘면 정말 멈춘 것으로 보고 0.
+pub const SPEED_WINDOW_MAX: Duration = Duration::from_secs(20);
+const SPEED_MIN_STEPS: usize = 3;
+
 /// 속도를 보여 주기 시작하는 최소 관측 시간.
 const MIN_SPAN: Duration = Duration::from_secs(1);
 
 impl SpeedMeter {
-    /// `window`: 평균을 낼 시간 폭 (CLI는 3초).
+    /// `window`: 평균을 낼 기본 시간 폭 (보통 [`SPEED_WINDOW`]).
     pub fn new(window: Duration) -> Self {
         Self { window, samples: VecDeque::new() }
     }
 
-    /// 지금 바이트 수를 넣고, 최근 `window` 동안의 속도(바이트/초)를 돌려준다.
-    /// 관측이 1초 미만이면 `None` (처음 몇 번은 숫자를 보여 주지 않는다).
+    /// 지금 바이트 수를 넣고 최근 속도(바이트/초)를 돌려준다.
+    /// 아직 한 번도 안 늘었거나 관측이 1초 미만이면 `None` (숫자를 보여 주지 않는다).
     pub fn sample(&mut self, now: Instant, done: u64) -> Option<f64> {
         if let Some(&(_, last)) = self.samples.back()
             && done < last
@@ -246,21 +336,87 @@ impl SpeedMeter {
             // 카운터가 줄었다 = 새 전송. 처음부터 다시 잰다.
             self.samples.clear();
         }
-        self.samples.push_back((now, done));
-        // 창 밖 표본은 버리되, 창 경계 바로 바깥 하나는 남긴다(창 전체 폭을 쓰려고).
-        while self.samples.len() >= 2 && now.saturating_duration_since(self.samples[1].0) >= self.window {
-            self.samples.pop_front();
+        if self.samples.back().is_none_or(|&(_, b)| done > b) {
+            self.samples.push_back((now, done));
         }
+        let age = |t: Instant| now.saturating_duration_since(t);
+        // 창 밖 표본은 버리되 창 경계 바로 바깥 하나는 남긴다. 남은 표본이 적으면 상한까지 넓혀 둔다.
+        while self.samples.len() >= 2 {
+            let next = age(self.samples[1].0);
+            let enough = self.samples.len() - 1 > SPEED_MIN_STEPS;
+            if next >= SPEED_WINDOW_MAX.max(self.window) || (next >= self.window && enough) {
+                self.samples.pop_front();
+            } else {
+                break;
+            }
+        }
+        let &(t1, b1) = self.samples.back()?;
         let &(t0, b0) = self.samples.front()?;
-        let span = now.saturating_duration_since(t0);
+        if self.samples.len() < 2 {
+            // 기준점 하나뿐: 처음이면 모름, 오래 안 늘어 다 버렸으면 멈춘 것.
+            return (b1 > 0 && age(t1) >= SPEED_WINDOW_MAX).then_some(0.0);
+        }
+        // 평소 간격보다 오래 안 늘면 기다린 시간도 넣어 천천히 내려가게.
+        let gap = t1.saturating_duration_since(t0) / (self.samples.len() - 1) as u32;
+        let end = if age(t1) > self.window.max(gap * 2) { now } else { t1 };
+        let span = end.saturating_duration_since(t0);
         if span < MIN_SPAN {
             return None;
         }
-        Some(done.saturating_sub(b0) as f64 / span.as_secs_f64())
+        Some(b1.saturating_sub(b0) as f64 / span.as_secs_f64())
     }
 
     pub fn reset(&mut self) {
         self.samples.clear();
+    }
+}
+
+/// Mbps 숫자 (v0.6.3, ②): 1 아래는 소수 둘째, 10 아래는 첫째 자리, 그 위는 정수 — `0.39 Mbps`, `3.1 Mbps`, `93 Mbps`.
+/// 앱 화면의 `app.js::fmtMbps`와 같은 규칙.
+pub fn human_mbps(mbps: f64) -> String {
+    let v = if mbps.is_finite() { mbps.max(0.0) } else { 0.0 };
+    if v == 0.0 {
+        "0 Mbps".into()
+    } else if v < 0.995 {
+        format!("{v:.2} Mbps")
+    } else if v < 9.95 {
+        format!("{v:.1} Mbps")
+    } else {
+        format!("{v:.0} Mbps")
+    }
+}
+
+/// 바이트/초 → `0.05 MB/s`(1 아래는 소수 둘째 자리), `11.6 MB/s` (v0.6.3, ②). `app.js::fmtMBps`와 같은 규칙.
+pub fn human_mbytes_per_s(bytes_per_sec: f64) -> String {
+    let v = if bytes_per_sec.is_finite() { bytes_per_sec.max(0.0) / 1e6 } else { 0.0 };
+    if v > 0.0 && v < 0.995 { format!("{v:.2} MB/s") } else { format!("{v:.1} MB/s") }
+}
+
+/// 보내는·받는 중 진행 줄의 뒷부분 (CLI 화면·로그, 앱 로그가 같이 쓴다).
+///
+/// - `speed`·`wire_speed`: [`SpeedMeter`] 값 (원본 기준 = 체감, 회선)
+/// - `pre_confirm`: [`Progress::wire_before_confirm`], `sent`: [`Progress::sent_and_confirmed`]
+pub fn moving_text(speed: Option<f64>, wire_speed: Option<f64>, left: Eta, pre_confirm: Option<u64>, sent: Option<(u64, u64)>) -> String {
+    // (v0.6.2, ④) 받는 쪽 첫 확인 전: 0%로 멈춰 보이지 않게 보낸 회선 바이트를 보여 준다.
+    if let Some(w) = pre_confirm {
+        return format!("보내는 중 · 회선 {}", human_bytes(w));
+    }
+    let Some(r) = speed else { return "속도 재는 중...".to_string() };
+    let mut tail = match left {
+        Eta::Left(d) => format!(" · 남은 약 {}", human_duration(d)),
+        Eta::Calculating => " · 남은 시간 계산 중".to_string(),
+        Eta::Unknown => String::new(),
+    };
+    // (v0.6.0) 받는 쪽 확인 기준일 때, 보낸 양이 1초어치 넘게 앞서 있으면 같이 보여 준다.
+    if let Some((sent, ok)) = sent
+        && sent.saturating_sub(ok) as f64 > r.max(1.0)
+    {
+        tail.push_str(&format!(" · 보냄 {}", human_bytes(sent)));
+    }
+    // 압축으로 회선보다 빨라 보이면 둘 다 보여 준다 (체감 = 원본 기준, 회선 = 실제로 오간 바이트).
+    match wire_speed {
+        Some(w) if w > 0.0 && r > w * 1.05 => format!("체감 {:>9} · 회선 {}{tail}", human_mbytes_per_s(r), human_mbytes_per_s(w)),
+        _ => format!("{:>9}{tail}", human_mbytes_per_s(r)),
     }
 }
 
@@ -309,8 +465,161 @@ mod tests {
 
     const MIB: u64 = 1024 * 1024;
 
-    /// 중계 세트 2 흉내: 1 MiB 청크가 들쭉날쭉(0.4~2.6초 간격)으로 확인된다. 3초 평균 남은 시간은 크게 튀고,
-    /// [`EtaMeter`]는 처음 "계산 중" 뒤 최대/최소 비가 훨씬 작다.
+    const TICK: f64 = 0.5;
+
+    /// 파일들을 차례로 보내는 흉내: 회선 `bps`(바이트/초), 청크 1 MiB(작은 파일은 파일 하나), 확인은 청크가 다 온 뒤.
+    /// 파일 = (크기, 실제 회선 비율, 예상 천분율). 돌려주는 값 = (지난 시간, 표시, 실제 남은 시간).
+    fn simulate(files: &[(u64, f64, u16)], bps: f64, with_plan: bool) -> (Vec<(f64, Eta, f64)>, f64) {
+        let mut ev = vec![]; // (때, 원본, 회선)
+        let (mut t, mut raw, mut wire) = (0.0, 0u64, 0f64);
+        for &(size, ratio, _) in files {
+            let mut left = size;
+            while left > 0 {
+                let c = left.min(MIB);
+                t += c as f64 * ratio / bps;
+                raw += c;
+                wire += c as f64 * ratio;
+                left -= c;
+                ev.push((t, raw, wire as u64));
+            }
+        }
+        let (end, total) = (t, raw);
+        let plan: Vec<PlanItem> =
+            if with_plan { files.iter().map(|&(size, _, est)| PlanItem { size, est }).collect() } else { vec![] };
+        let (t0, mut m, mut out, mut k, mut now) = (Instant::now(), EtaMeter::new(), vec![], 0, 0.0);
+        while now < end {
+            while k < ev.len() && ev[k].0 <= now {
+                k += 1;
+            }
+            let (done, w) = if k == 0 { (0, 0) } else { (ev[k - 1].1, ev[k - 1].2) };
+            let e = m.update(t0 + Duration::from_secs_f64(now), EtaInput { done, total, wire: w, plan: &plan, relay: Some(true) });
+            out.push((now, e, end - now));
+            now += TICK;
+        }
+        (out, end)
+    }
+
+    /// "계산 중"이 끝난 뒤 ~ 끝 10초 전의 표시 ÷ 실제: (오차 가운데값, 2배 넘게 틀린 비율, 표본 수)
+    fn eta_error(out: &[(f64, Eta, f64)]) -> (f64, f64, usize) {
+        let mut v: Vec<f64> = out
+            .iter()
+            .filter(|(_, _, left)| *left > 10.0)
+            .filter_map(|(_, e, left)| if let Eta::Left(d) = e { Some(d.as_secs_f64() / left) } else { None })
+            .collect();
+        let bad = v.iter().filter(|x| **x > 2.0 || **x < 0.5).count() as f64 / v.len().max(1) as f64;
+        v.iter_mut().for_each(|x| *x = (*x - 1.0).abs());
+        v.sort_by(|a, b| a.total_cmp(b));
+        (v[v.len() / 2], bad, v.len())
+    }
+
+    /// (v0.6.3, ①) 12/25 중계 exe 묶음 모양: 줄어드는 파일(3.7배) 뒤에 안 줄어드는 파일. 원본 기준은 너무 짧게 나왔다.
+    #[test]
+    fn eta_shrinking_then_raw_file() {
+        let files = [(27 * MIB, 0.25, 300), (7 * MIB, 1.0, EST_RAW)];
+        let (new, _) = simulate(&files, 48_000.0, true);
+        let (med, bad, n) = eta_error(&new);
+        assert!(n > 100 && med < 0.2 && bad < 0.05, "가운데 {med:.2} · 2배 넘게 {bad:.2}");
+        let (old_med, _, _) = eta_error(&simulate(&files, 48_000.0, false).0);
+        assert!(old_med > 0.3 && med < old_med / 2.0, "원본 기준 {old_med:.2} vs {med:.2}");
+    }
+
+    /// 반대로 뒤쪽 파일이 훨씬 잘 줄어드는 경우. 세트 2의 크기·예상 비율(3.8·3.5·4.1·10.6·10.2배)과, 전체가 예상보다 35% 더
+    /// 줄어든 12/25 결과(8.14배)에 파일마다 ±15% 차이를 준 값. 원본 기준은 너무 길게 나왔다.
+    #[test]
+    fn eta_better_shrinking_file_last() {
+        let files = [(35 * MIB, 0.18, 264), (4 * MIB, 0.16, 282), (28 * MIB, 0.17, 246), (22 * MIB, 0.054, 94), (28 * MIB, 0.056, 98)];
+        let (med, bad, _) = eta_error(&simulate(&files, 48_000.0, true).0);
+        assert!(med < 0.2 && bad < 0.05, "가운데 {med:.2} · 2배 넘게 {bad:.2}");
+        let (old_med, old_bad, _) = eta_error(&simulate(&files, 48_000.0, false).0);
+        assert!(old_med > med * 2.0, "원본 기준 {old_med:.2}({old_bad:.2}) vs {med:.2}");
+    }
+
+    /// 작은 파일 289개 (세트 1 모양): 확인이 잦고 고르다.
+    #[test]
+    fn eta_many_small_files() {
+        let files: Vec<(u64, f64, u16)> = (0..289).map(|i| (100_000 + (i * 7919) % 240_000, 0.13, 180 + (i % 40) as u16)).collect();
+        let (med, bad, _) = eta_error(&simulate(&files, 48_000.0, true).0);
+        assert!(med < 0.1 && bad == 0.0, "가운데 {med:.2} · 2배 넘게 {bad:.2}");
+    }
+
+    /// 확인이 세 번 늘고 10초가 지나기 전에는 숫자를 내지 않는다 (v0.6.2: 두 번째 확인 하나로 "22분 6초").
+    #[test]
+    fn eta_waits_for_three_confirms() {
+        let t0 = Instant::now();
+        let mut m = EtaMeter::new();
+        let plan = [PlanItem { size: 100 * MIB, est: 250 }];
+        let mut at = |s: f64, chunks: u64| {
+            let done = chunks * MIB;
+            m.update(t0 + Duration::from_secs_f64(s), EtaInput { done, total: 100 * MIB, wire: done / 4, plan: &plan, relay: None })
+        };
+        assert_eq!(at(0.0, 0), Eta::Calculating);
+        assert_eq!(at(12.0, 1), Eta::Calculating);
+        assert_eq!(at(30.0, 1), Eta::Calculating, "확인 하나만 온 상태");
+        assert_eq!(at(31.0, 2), Eta::Calculating);
+        assert!(matches!(at(33.0, 3), Eta::Left(_)));
+    }
+
+    /// 확인만 한참 밀리면(데이터는 가는 중) 남은 시간을 부풀리지 않고 그대로 둔다.
+    #[test]
+    fn eta_holds_while_confirms_are_late() {
+        let t0 = Instant::now();
+        let mut m = EtaMeter::new();
+        let total = 40 * MIB;
+        let plan = [PlanItem { size: total, est: EST_RAW }];
+        let mut at = |s: u64, chunks: u64| {
+            let done = chunks * MIB;
+            m.update(t0 + Duration::from_secs(s), EtaInput { done, total, wire: done, plan: &plan, relay: Some(true) })
+        };
+        let mut before = Eta::Unknown;
+        for s in 0..=100 {
+            before = at(s, s / 5);
+        }
+        let Eta::Left(a) = before else { panic!("{before:?}") };
+        for s in 101..160 {
+            let Eta::Left(b) = at(s, 20) else { panic!() };
+            assert!(b <= a + Duration::from_secs(1) && b.as_secs_f64() > a.as_secs_f64() * 0.8, "{s}초: {a:?} → {b:?}");
+        }
+    }
+
+    /// 중계 → 직통으로 바뀌면 느린 중계 속도를 버리고 새로 잰다.
+    #[test]
+    fn eta_restarts_when_the_path_changes() {
+        let t0 = Instant::now();
+        let mut m = EtaMeter::new();
+        let total = 2000 * MIB;
+        let plan = [PlanItem { size: total, est: EST_RAW }];
+        let mut done = 0;
+        let mut now = 0.0;
+        for _ in 0..200 {
+            now += TICK;
+            done += 25_000; // 50 KB/s
+            m.update(t0 + Duration::from_secs_f64(now), EtaInput { done, total, wire: done, plan: &plan, relay: Some(true) });
+        }
+        let mut last = Eta::Unknown;
+        for i in 0..12 {
+            now += TICK;
+            done += 5_000_000; // 10 MB/s
+            last = m.update(t0 + Duration::from_secs_f64(now), EtaInput { done, total, wire: done, plan: &plan, relay: Some(false) });
+            if i == 0 {
+                assert_eq!(last, Eta::Calculating, "바뀐 직후에는 다시 계산 중");
+            }
+        }
+        let Eta::Left(d) = last else { panic!("{last:?}") };
+        let real = (total - done) as f64 / 10e6;
+        assert!((d.as_secs_f64() / real - 1.0).abs() < 0.2, "{d:?} vs {real:.0}초");
+    }
+
+    /// 예상 비율이 하나라도 없으면(옛 보내는 쪽) 계획을 쓰지 않는다. 범위 밖 값은 1~1000으로.
+    #[test]
+    fn plan_needs_every_estimate() {
+        let p = Progress::default();
+        p.set_plan(vec![PlanItem { size: 10, est: 300 }, PlanItem { size: 10, est: 0 }]);
+        assert!(p.plan().is_empty());
+        p.set_plan(vec![PlanItem { size: 10, est: 300 }, PlanItem { size: 0, est: 0 }, PlanItem { size: 5, est: u16::MAX }]);
+        assert_eq!(p.plan().iter().map(|i| i.est).collect::<Vec<_>>(), vec![300, 1, EST_RAW]);
+    }
+
+    /// 중계 세트 2 흉내: 1 MiB 청크가 들쭉날쭉(0.4~2.6초 간격)으로 확인돼도 끝나는 예상 시각이 거의 안 흔들린다.
     #[test]
     fn eta_meter_is_calm_on_bursty_confirms() {
         let t0 = Instant::now();
@@ -323,40 +632,25 @@ mod tests {
             d = (d + MIB).min(total);
             events.push((t, d));
         }
-        let mut old = SpeedMeter::new(Duration::from_secs(3));
         let mut em = EtaMeter::new();
-        let (mut old_v, mut new_v) = (vec![], vec![]);
-        let mut calc_seen = false;
-        let mut k = 0;
-        let mut now = 0.0;
+        let (mut v, mut calc_seen, mut k, mut now) = (vec![], false, 0, 0.0);
         let end = events.last().unwrap().0;
         while now < end {
-            now += 0.5;
+            now += TICK;
             while k < events.len() && events[k].0 <= now {
                 k += 1;
             }
             let done = if k == 0 { 0 } else { events[k - 1].1 };
             let at = t0 + Duration::from_secs_f64(now);
-            if let Some(r) = old.sample(at, done)
-                && let Some(e) = eta(total - done, r)
-                && now > 20.0
-                && now < end - 20.0
-            {
-                old_v.push(e.as_secs_f64() + now);
-            }
-            match em.update(at, done, total) {
+            match em.update(at, EtaInput { done, total, wire: done, plan: &[], relay: None }) {
                 Eta::Calculating => calc_seen = true,
-                Eta::Left(e) if now > 20.0 && now < end - 20.0 => new_v.push(e.as_secs_f64() + now),
+                Eta::Left(e) if now > 30.0 && now < end - 20.0 => v.push(e.as_secs_f64() + now),
                 _ => {}
             }
         }
         assert!(calc_seen);
-        // 끝나는 예상 시각(지금 + 남은 시간)이 얼마나 흔들리나: 최대 ÷ 최소
-        let spread = |v: &[f64]| v.iter().cloned().fold(0.0, f64::max) / v.iter().cloned().fold(f64::INFINITY, f64::min);
-        let (so, sn) = (spread(&old_v), spread(&new_v));
-        assert!(sn < so, "새 {sn:.3} vs 3초 평균 {so:.3}");
-        // 샌드박스 값(12/20): 새 1.154 · 3초 평균 2.598
-        assert!(sn < 1.2 && (sn - 1.0) < (so - 1.0) / 2.0, "끝나는 예상 시각 흔들림 새 {sn:.3} · 3초 평균 {so:.3}");
+        let spread = v.iter().cloned().fold(0.0, f64::max) / v.iter().cloned().fold(f64::INFINITY, f64::min);
+        assert!(spread < 1.2, "끝나는 예상 시각 흔들림 {spread:.3}");
     }
 
     /// LAN처럼 빠르고 고르면 2초쯤에 바로 보여 준다.
@@ -365,9 +659,10 @@ mod tests {
         let t0 = Instant::now();
         let mut em = EtaMeter::new();
         let mut got = None;
-        for i in 1..=10u64 {
+        for i in 0..=10u64 {
             let at = t0 + Duration::from_millis(250 * i);
-            if let Eta::Left(e) = em.update(at, i * 10 * MIB, 1000 * MIB) {
+            let done = i * 10 * MIB;
+            if let Eta::Left(e) = em.update(at, EtaInput { done, total: 1000 * MIB, wire: done, plan: &[], relay: Some(false) }) {
                 got = Some((i, e));
                 break;
             }
@@ -375,6 +670,42 @@ mod tests {
         let (i, e) = got.expect("빠른 전송은 일찍 보여 줌");
         assert!(i <= 9, "{i}");
         assert!((e.as_secs_f64() - 22.5).abs() < 3.0, "{e:?}");
+    }
+
+    /// (v0.6.3, ②) 확인이 6초마다 와도 속도가 0으로 떨어지지 않고, 정말 멈추면 20초 뒤 0.
+    #[test]
+    fn slow_confirms_do_not_read_as_zero() {
+        let t0 = Instant::now();
+        let mut m = SpeedMeter::new(SPEED_WINDOW);
+        let (mut zeros, mut seen) = (0, vec![]);
+        for i in 0..240u64 {
+            let s = i as f64 * TICK;
+            let done = (s / 6.0) as u64 * 300_000; // 6초마다 300 KB = 0.4 Mbps
+            if let Some(r) = m.sample(t0 + Duration::from_secs_f64(s), done) {
+                zeros += (r < 1.0) as u32;
+                seen.push(r);
+            }
+        }
+        assert_eq!(zeros, 0);
+        let (lo, hi) = seen.iter().fold((f64::MAX, 0f64), |(a, b), &r| (a.min(r), b.max(r)));
+        assert!(lo > 40_000.0 && hi < 60_000.0, "{lo:.0}~{hi:.0}");
+        let last = seen[seen.len() - 1];
+        let mid = m.sample(t0 + Duration::from_secs(120 + 9), 19 * 300_000).unwrap();
+        assert!(mid > 0.0 && mid < last, "멈추면 천천히 내려감: {mid:.0}");
+        assert_eq!(m.sample(t0 + Duration::from_secs(120 + 40), 19 * 300_000), Some(0.0));
+    }
+
+    #[test]
+    fn small_speeds_keep_decimals() {
+        assert_eq!(human_mbps(0.0), "0 Mbps");
+        assert_eq!(human_mbps(0.392), "0.39 Mbps");
+        assert_eq!(human_mbps(0.997), "1.0 Mbps");
+        assert_eq!(human_mbps(3.12), "3.1 Mbps");
+        assert_eq!(human_mbps(9.96), "10 Mbps");
+        assert_eq!(human_mbps(93.4), "93 Mbps");
+        assert_eq!(human_mbytes_per_s(48_000.0), "0.05 MB/s");
+        assert_eq!(human_mbytes_per_s(11_640_000.0), "11.6 MB/s");
+        assert_eq!(human_mbytes_per_s(0.0), "0.0 MB/s");
     }
 
     #[test]
@@ -421,7 +752,7 @@ mod tests {
     #[test]
     fn smooths_chunky_counter() {
         let t0 = Instant::now();
-        let mut m = SpeedMeter::new(Duration::from_secs(3));
+        let mut m = SpeedMeter::new(SPEED_WINDOW);
         // 0.5초마다 청크 수: 평균 2.5개 = 초당 5개 = 10.49 MB/s
         let pattern = [2u64, 3, 2, 3, 4, 1, 3, 2, 2, 3, 0, 5, 2, 3, 3, 2, 2, 3, 3, 2];
         let mut done = 0;
@@ -445,7 +776,7 @@ mod tests {
     #[test]
     fn restarts_on_new_transfer() {
         let t0 = Instant::now();
-        let mut m = SpeedMeter::new(Duration::from_secs(3));
+        let mut m = SpeedMeter::new(SPEED_WINDOW);
         m.sample(t0, 100 * MIB);
         assert!(m.sample(t0 + Duration::from_secs(2), 0).is_none());
     }

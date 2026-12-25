@@ -15,7 +15,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use iroh::endpoint::{Connection, ConnectionError};
 use iroh::{Endpoint, EndpointAddr};
 use p2ps_core::net::{self, PathChange, PathKind};
-use p2ps_core::progress::{self, Eta, EtaMeter, Phase, Progress, SpeedMeter};
+use p2ps_core::progress::{self, Eta, EtaInput, EtaMeter, Phase, Progress, SPEED_WINDOW, SpeedMeter};
 use p2ps_core::transfer::{self, OfferView, Report};
 use p2ps_core::{ALPN, chunk, confirm};
 use serde::Serialize;
@@ -30,7 +30,6 @@ use crate::sys;
 /// 받는 PC가 보내는 PC에 연결을 시도하는 최대 시간 (CLI와 같음, L9).
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
 const CONNECT_NOTICE_EVERY: Duration = Duration::from_secs(10);
-const SPEED_WINDOW: Duration = Duration::from_secs(3);
 
 fn emit<S: Serialize + Clone>(app: &AppHandle, event: &str, payload: S) {
     let _ = app.emit(event, payload);
@@ -148,9 +147,9 @@ struct ProgressEv {
     done: u64,
     total: u64,
     phase: &'static str,
-    /// 최근 3초 평균 (바이트/초, 원본 기준 = 체감). 아직 모르면 None.
+    /// 최근 평균 (바이트/초, 원본 기준 = 체감). 아직 모르면 None.
     speed: Option<f64>,
-    /// 최근 3초 평균 회선 속도 (바이트/초, 실제로 오간 데이터, v0.5.0~). 압축하면 `speed`보다 작다.
+    /// 최근 평균 회선 속도 (바이트/초, 실제로 오간 데이터, v0.5.0~). 압축하면 `speed`보다 작다.
     wire_speed: Option<f64>,
     eta: Option<f64>,
     elapsed: Option<f64>,
@@ -294,6 +293,9 @@ pub fn log_header(app: &AppHandle, log: &SessionLog, role: Role) {
     let st = app.state::<App>();
     log.line(&format!("P2PS 앱 {} / iroh 1.6.0 / {} / {}", p2ps_core::VERSION, std::env::consts::OS, std::env::consts::ARCH));
     log.line(&format!("역할: {}", role.as_str()));
+    if let Some(t) = p2ps_core::testsw::describe() {
+        log.line(&t);
+    }
     log.line(&format!("기기 ID: {}{}", st.key.public(), if st.temp_key { " (임시 키)" } else { "" }));
     log.line(&format!("릴레이 목록: {}", st.relays_desc.lock().expect("relays")));
 }
@@ -324,8 +326,8 @@ fn track_paths(app: &AppHandle, id: u64, conn: &Connection, start: Instant, log:
     Tracker { current, history }
 }
 
-/// 0.5초마다 진행률. 속도는 최근 3초 이동 평균, 남은 시간은 [`EtaMeter`](10초 평균 · 처음 "계산 중" · 변화 폭 제한,
-/// v0.6.2 ④) — CLI와 같은 계산.
+/// 0.5초마다 진행률. 속도는 최근 평균([`SpeedMeter`], 보통 3초·느린 회선은 20초까지), 남은 시간은
+/// 남은 회선 바이트 ÷ 회선 속도([`EtaMeter`], v0.6.3 ①) — CLI와 같은 계산.
 fn spawn_ticker(
     app: AppHandle,
     id: u64,
@@ -368,13 +370,15 @@ fn spawn_ticker(
             // 2초마다 압축 상태 (보내는 쪽: 고른 코덱·회선 추정, 지금까지의 압축률)
             if tick.is_multiple_of(4) && progress.phase() == Phase::Transferring {
                 let live = progress.live();
-                let (done, wire) = (progress.done.load(std::sync::atomic::Ordering::Relaxed), progress.wire());
+                // (v0.6.3) 원본·회선 모두 "받는 쪽이 확인한 양" 기준 (v0.6.2까지는 보낸 원본 ÷ 확인된 회선이라 부풀었다).
+                let (done, wire) = (progress.snapshot().0, progress.wire());
                 if live.active && wire > 0 {
                     log.line(&format!(
-                        "압축: 지금 {} · 회선 추정 {} · 지금까지 {:.2}배{}",
+                        "압축: 지금 {} · 회선 추정 {} · 지금까지 {:.2}배 · 회선 {}{}",
                         live.codec,
-                        live.link_mbps.map(|m| format!("{m:.0} Mbps")).unwrap_or_else(|| "재는 중".into()),
+                        live.link_mbps.map(progress::human_mbps).unwrap_or_else(|| "재는 중".into()),
                         done as f64 / wire as f64,
+                        progress::human_bytes(wire),
                         live.bottleneck.map(|b| format!(" · 병목 {b}")).unwrap_or_default()
                     ));
                 }
@@ -390,7 +394,7 @@ fn spawn_ticker(
                         "notice",
                         NoticeEv {
                             id,
-                            message: "중계 서버가 '속도 제한 중'이라고 알려 왔어요. 공용 중계 서버는 느려요(실측 약 1 Mbps). 직통이 열리면 빨라져요."
+                            message: "중계 서버가 '속도 제한 중'이라고 알려 왔어요. 공용 중계 서버는 느리고, 속도는 때에 따라 달라요. 직통이 열리면 빨라져요."
                                 .into(),
                         },
                     );
@@ -412,11 +416,26 @@ fn spawn_ticker(
                 _ => None,
             };
             let (eta, eta_calc) = match phase {
-                Phase::Transferring if total >= 1_000_000 => match eta_meter.update(now, done, total) {
-                    Eta::Left(d) => (Some(d.as_secs_f64()), false),
-                    Eta::Calculating => (None, true),
-                    Eta::Unknown => (None, false),
-                },
+                Phase::Transferring if total >= 1_000_000 => {
+                    let relay = path.map(|k| k == PathKind::Relay);
+                    let left = eta_meter.update(now, EtaInput { done, total, wire: progress.wire(), plan: &progress.plan(), relay });
+                    // (v0.6.3, ⑤) 2초마다 진행 줄을 로그에도 남긴다 (CLI와 같은 모양). 앱 로그에는 진행률·남은 시간이
+                    // 하나도 없어서 받는 쪽 화면의 남은 시간이 맞았는지 나중에 볼 수 없었다.
+                    if tick.is_multiple_of(4) {
+                        log.line(&format!(
+                            "{:.1}%  {} / {}  {}",
+                            done as f64 * 100.0 / total as f64,
+                            progress::human_bytes(done),
+                            progress::human_bytes(total),
+                            progress::moving_text(speed, wire_speed, left, progress.wire_before_confirm(), progress.sent_and_confirmed())
+                        ));
+                    }
+                    match left {
+                        Eta::Left(d) => (Some(d.as_secs_f64()), false),
+                        Eta::Calculating => (None, true),
+                        Eta::Unknown => (None, false),
+                    }
+                }
                 _ => (None, false),
             };
             let wire_sent = progress.wire_before_confirm();
@@ -496,7 +515,7 @@ fn finish_report(app: &AppHandle, id: u64, role: Role, report: &Report, tracker:
             "전송량 {} · {secs:.2}초{} · {}",
             progress::human_bytes(report.bytes),
             if role == Role::Send { "(받는 쪽 확인까지)" } else { "(저장까지)" },
-            mb_per_s.map(|m| format!("{m:.1} MB/s ({:.0} Mbps)", m * 8.0)).unwrap_or_else(|| "작은 파일이라 속도 생략".into())
+            mb_per_s.map(|m| format!("{} ({})", progress::human_mbytes_per_s(m * 1e6), progress::human_mbps(m * 8.0))).unwrap_or_else(|| "작은 파일이라 속도 생략".into())
         ));
         if let Some(t) = report.breakdown_text() {
             lines.push(format!("나눠 보면: {t}"));
@@ -523,6 +542,8 @@ fn finish_report(app: &AppHandle, id: u64, role: Role, report: &Report, tracker:
     let compress_text = report.compress.as_ref().filter(|_| !report.declined).map(|c| c.describe(mb_per_s.map(|m| m * 8.0), role == Role::Send));
     if let Some(t) = &compress_text {
         lines.push(t.clone());
+        // (v0.6.3, ⑤) 코덱 재기 결과·바꾼 이유는 로그 파일에만.
+        lines.extend(report.compress.iter().flat_map(|c| c.log.iter().cloned()));
     }
     let compress_ratio = report.compress.as_ref().filter(|c| c.negotiated && c.wire_bytes > 0).map(|c| c.ratio());
 

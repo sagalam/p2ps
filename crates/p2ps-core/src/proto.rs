@@ -97,6 +97,14 @@ pub struct FileEntry {
     pub size: u64,
     pub mtime_ns: i64,
     pub chunk_size: u32,
+    /// (v0.6.3) 예상 회선 비율 (천분율, 1000 = 안 줄어듦, 0 = 모름 → 칸을 쓰지 않아 v0.6.2와 바이트까지 같음).
+    /// 받는 쪽 **화면의 남은 시간 계산에만** 쓴다. 코덱 선택·검증에는 쓰지 않는다. 옛 받는 쪽은 모르는 칸이라 무시한다.
+    #[serde(default, skip_serializing_if = "is_zero_u16")]
+    pub est: u16,
+}
+
+fn is_zero_u16(v: &u16) -> bool {
+    *v == 0
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -355,7 +363,7 @@ mod tests {
         let mut buf = Vec::new();
         let offer = Offer {
             transfer_id: [7; 16],
-            files: vec![FileEntry { file_id: 1, rel_path: "a/b.txt".into(), size: 10, mtime_ns: 5, chunk_size: 131072 }],
+            files: vec![FileEntry { file_id: 1, rel_path: "a/b.txt".into(), size: 10, mtime_ns: 5, chunk_size: 131072, est: 0 }],
             data_streams: 4,
         };
         write_msg(&mut buf, FrameType::Offer, &offer).await.unwrap();
@@ -383,6 +391,26 @@ mod tests {
         let bytes = encode(&HelloV1 { minor: 3, caps: vec![], app: "x".into(), future_field: 42 }).unwrap();
         let h: Hello = ciborium::from_reader(bytes.as_slice()).unwrap();
         assert_eq!(h.minor, 3);
+    }
+
+    /// (v0.6.3) 파일 칸 `est`: 0이면 v0.6.2와 바이트까지 같고, 옛 받는 쪽은 모르는 칸이라 무시한다.
+    #[test]
+    fn file_entry_est_is_backward_compatible() {
+        #[derive(Serialize, Deserialize, PartialEq, Debug)]
+        struct Old {
+            file_id: u32,
+            rel_path: String,
+            size: u64,
+            mtime_ns: i64,
+            chunk_size: u32,
+        }
+        let old = Old { file_id: 1, rel_path: "a.txt".into(), size: 10, mtime_ns: 5, chunk_size: 131072 };
+        let new = FileEntry { file_id: 1, rel_path: "a.txt".into(), size: 10, mtime_ns: 5, chunk_size: 131072, est: 0 };
+        assert_eq!(encode(&new).unwrap(), encode(&old).unwrap());
+        let with = FileEntry { est: 265, ..new };
+        assert_eq!(ciborium::from_reader::<Old, _>(encode(&with).unwrap().as_slice()).unwrap(), old);
+        assert_eq!(ciborium::from_reader::<FileEntry, _>(encode(&with).unwrap().as_slice()).unwrap().est, 265);
+        assert_eq!(ciborium::from_reader::<FileEntry, _>(encode(&old).unwrap().as_slice()).unwrap().est, 0);
     }
 
     /// v0.5.0 압축: 원본 청크 헤더는 옛 버전과 바이트까지 같고, 압축 청크 헤더도 옛 버전이 읽을 수는 있다

@@ -24,6 +24,7 @@ pub mod progress;
 pub mod proto;
 pub mod relays;
 pub mod sanitize;
+pub mod testsw;
 pub mod transfer;
 
 /// 전송 프로토콜의 ALPN. major 버전이 들어간다. (§9.3)

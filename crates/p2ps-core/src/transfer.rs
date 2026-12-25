@@ -38,6 +38,7 @@ use crate::bcj;
 use crate::chunk::{self, chunk_count, chunk_hash, chunk_len, root_hash};
 use crate::compress::{self, Codec, Ctrl, Mode};
 use crate::net::explain_close;
+use crate::progress::{self, PlanItem};
 pub use crate::progress::{Phase, Progress};
 use crate::proto::{
     self, Accept, ChunkHeader, Done, ERR_FILE_CHANGED, ErrorMsg, FileEntry, FrameType, Hello, Offer, Verified,
@@ -541,6 +542,7 @@ pub fn prepare_files(paths: &[PathBuf]) -> Result<Vec<LocalFile>> {
                 size,
                 mtime_ns: mtime_ns(&meta),
                 chunk_size: chunk::chunk_size(size),
+                est: 0,
             },
         });
     }
@@ -611,6 +613,11 @@ async fn send_inner(conn: &Connection, files: Arc<Vec<LocalFile>>, progress: Arc
         tokio::task::spawn_blocking(move || widen_plan(&files))
     });
 
+    // (v0.6.3, ①) 남은 시간용 파일별 예상 비율. 보통은 파일을 고를 때(`prewarm_probe`) 이미 재 두었다.
+    if mode != Mode::Off {
+        start_estimates(files.clone(), key);
+    }
+
     let (mut ctl_tx, mut ctl_rx) = conn.open_bi().await.map_err(|e| anyhow::anyhow!(explain_close(&e)))?;
     proto::write_msg(&mut ctl_tx, FrameType::Hello, &hello()).await?;
     let peer: Hello = proto::expect(&mut ctl_rx, FrameType::Hello).await?;
@@ -636,9 +643,14 @@ async fn send_inner(conn: &Connection, files: Arc<Vec<LocalFile>>, progress: Arc
         files = Arc::new(v);
     }
 
+    // (v0.6.3, ①) 예상 비율은 화면의 남은 시간에만 쓴다. 덜 쟀어도 오래 기다리지 않는다(전송 시작이 늦어지지 않게).
+    if !ladder.is_empty() {
+        wait_estimates(&files, key).await;
+    }
+    let offer_est = estimates(&files, key, !ladder.is_empty());
     let offer = Offer {
         transfer_id: random_id(),
-        files: files.iter().map(|f| f.entry.clone()).collect(),
+        files: files.iter().zip(&offer_est).map(|(f, &est)| FileEntry { est, ..f.entry.clone() }).collect(),
         data_streams: DEFAULT_DATA_STREAMS,
     };
     proto::write_msg(&mut ctl_tx, FrameType::Offer, &offer).await?;
@@ -659,6 +671,11 @@ async fn send_inner(conn: &Connection, files: Arc<Vec<LocalFile>>, progress: Arc
     }
     let total: u64 = accepted.iter().map(|&i| files[i].entry.size).sum();
     progress.total.store(total, Ordering::Relaxed);
+    {
+        // 받는 쪽이 답하는 동안 더 쟀을 수 있으니 다시 꺼낸다.
+        let est = estimates(&files, key, !ladder.is_empty());
+        progress.set_plan(accepted.iter().map(|&i| PlanItem { size: files[i].entry.size, est: est[i] }).collect());
+    }
     progress.set_phase(Phase::Transferring);
     report.bytes = total;
 
@@ -1147,14 +1164,14 @@ async fn relay_gate(pp: &PeerProg, path_now: &AtomicU8, queued: &AtomicU64, data
 /// 시험 전용 스위치 `P2PS_TEST_CORRUPT_COMPRESSED=1`: 파일마다 두 번째 청크가 압축됐으면 한 바이트를 뒤집어 보낸다.
 fn test_corrupt_compressed() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("P2PS_TEST_CORRUPT_COMPRESSED").is_ok_and(|v| v == "1"))
+    *ON.get_or_init(|| crate::testsw::on("CORRUPT_COMPRESSED"))
 }
 
 /// 시험 전용 스위치 `P2PS_TEST_PRETEND_RELAY=1` (v0.6.0): 보내는 쪽이 경로를 "중계"로 보고 C28(처음 1.5 Mbps)·
 /// C29(날아가는 양 상한)를 켠다. 실제 중계 서버에 닿지 않는 시험 환경(루프백 + 속도 제한)에서 확인하려고.
 fn test_pretend_relay() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("P2PS_TEST_PRETEND_RELAY").is_ok_and(|v| v == "1"))
+    *ON.get_or_init(|| crate::testsw::on("PRETEND_RELAY"))
 }
 
 /// 보내는 쪽이 판단에 쓰는 지금 경로 종류 (시험 스위치 포함).
@@ -1224,22 +1241,151 @@ fn run_probe(files: &[LocalFile], key: u64) -> Option<compress::Probe> {
 
 /// 보낼 파일을 고른 직후에 부른다: 상대가 연결·수락하기를 기다리는 동안 코덱 속도를 미리 잰다 (문서 C1).
 /// 압축이 자동이 아니거나 작은 전송이면 아무것도 하지 않는다. 결과는 `send`가 꺼내 쓴다.
+///
+/// (v0.6.3, ①) 이어서 파일별 예상 비율도 잰다. 속도 재기가 흔들리지 않게 그다음에 — 압축이 켜져 있으면 고정 방식이어도.
 pub fn prewarm_probe(files: Arc<Vec<LocalFile>>) {
-    if compress::mode() != Mode::Auto || !needs_probe(&files) {
+    if compress::mode() == Mode::Off || !needs_probe(&files) {
         return;
     }
     let key = probe_key(&files);
-    if cached_probe(key).is_some() || probe_pending(key) {
+    if compress::mode() != Mode::Auto || cached_probe(key).is_some() || probe_pending(key) {
+        start_estimates(files, key);
         return;
     }
     *PROBE_PENDING.lock().expect("probe pending") = Some(key);
     std::thread::spawn(move || {
         let _ = run_probe(&files, key);
-        let mut p = PROBE_PENDING.lock().expect("probe pending");
-        if *p == Some(key) {
-            *p = None;
+        {
+            let mut p = PROBE_PENDING.lock().expect("probe pending");
+            if *p == Some(key) {
+                *p = None;
+            }
+        }
+        start_estimates(files, key);
+    });
+}
+
+// ───────────────────────── 예상 회선 비율 (v0.6.3, ①) ─────────────────────────
+
+/// 파일별 예상 회선 비율(천분율, 0 = 아직 모름). 가장 최근에 고른 파일 목록 하나만 둔다.
+struct Estimates {
+    key: u64,
+    est: Vec<u16>,
+    done: bool,
+}
+
+static ESTIMATES: Mutex<Option<Estimates>> = Mutex::new(None);
+/// 재는 시간 상한 (파일이 아주 많을 때). 못 잰 파일은 비슷한 파일들의 평균으로 채운다.
+const EST_BUDGET: Duration = Duration::from_secs(2);
+/// OFFER를 보내기 전에 기다리는 상한. 파일을 고를 때 미리 쟀으면 0.
+const EST_WAIT: Duration = Duration::from_millis(100);
+/// 이보다 덜 줄면 안 줄어드는 파일로 본다 (보낼 때도 95% 규칙으로 원본이 나간다).
+const EST_MIN_GAIN: f64 = 1.05;
+
+/// 백그라운드에서 재기 시작한다. 같은 목록을 이미 쟀거나 재는 중이면 아무것도 하지 않는다.
+fn start_estimates(files: Arc<Vec<LocalFile>>, key: u64) {
+    if !needs_probe(&files) {
+        return;
+    }
+    {
+        let mut g = ESTIMATES.lock().expect("estimates");
+        if g.as_ref().is_some_and(|e| e.key == key) {
+            return;
+        }
+        *g = Some(Estimates { key, est: vec![0; files.len()], done: false });
+    }
+    std::thread::spawn(move || {
+        let t = Instant::now();
+        // 큰 파일부터: 시간이 모자라도 바이트로는 대부분을 잰다.
+        let mut order: Vec<usize> = (0..files.len()).filter(|&i| files[i].entry.size > 0).collect();
+        order.sort_by_key(|&i| std::cmp::Reverse(files[i].entry.size));
+        for i in order {
+            if t.elapsed() > EST_BUDGET {
+                break;
+            }
+            let v = estimate_file(&files[i]).unwrap_or(0);
+            let mut g = ESTIMATES.lock().expect("estimates");
+            match g.as_mut() {
+                Some(e) if e.key == key => e.est[i] = v,
+                _ => return, // 다른 파일을 골랐다
+            }
+        }
+        if let Some(e) = ESTIMATES.lock().expect("estimates").as_mut().filter(|e| e.key == key) {
+            e.done = true;
         }
     });
+}
+
+/// 파일 하나: 처음·1/3·2/3에서 128 KiB씩 zstd 3으로 줄여 본다.
+fn estimate_file(lf: &LocalFile) -> Option<u16> {
+    let (size, spot) = (lf.entry.size, compress::PROBE_BYTES as u64);
+    let mut f = File::open(&lf.path).ok()?;
+    let (mut orig, mut packed) = (0usize, 0usize);
+    for k in 0..compress::PROBE_SPOTS as u64 {
+        let off = (size * k / compress::PROBE_SPOTS as u64).min(size.saturating_sub(spot));
+        let mut buf = vec![0u8; spot.min(size - off) as usize];
+        f.seek(SeekFrom::Start(off)).ok()?;
+        f.read_exact(&mut buf).ok()?;
+        orig += buf.len();
+        packed += Codec::Zstd(3).compress(&buf).len();
+        if size <= spot {
+            break;
+        }
+    }
+    if packed == 0 || (orig as f64) < packed as f64 * EST_MIN_GAIN {
+        return Some(progress::EST_RAW);
+    }
+    Some(((packed * progress::EST_RAW as usize) / orig).clamp(1, progress::EST_RAW as usize - 1) as u16)
+}
+
+/// 다 쟀거나 바이트로 80% 넘게 쟀으면 바로, 아니면 [`EST_WAIT`]까지만 기다린다.
+async fn wait_estimates(files: &[LocalFile], key: u64) {
+    let total: u64 = files.iter().map(|f| f.entry.size).sum();
+    let t = Instant::now();
+    while t.elapsed() < EST_WAIT {
+        let enough = ESTIMATES.lock().expect("estimates").as_ref().is_none_or(|e| {
+            let seen: u64 = files.iter().zip(&e.est).filter(|(_, v)| **v > 0).map(|(f, _)| f.entry.size).sum();
+            e.key != key || e.done || seen as f64 >= total as f64 * 0.8
+        });
+        if enough {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// 지금까지 잰 예상 비율. 못 잰 파일은 확장자가 같은 파일들의 평균, 그것도 없으면 전체 평균으로 채운다.
+/// 하나도 못 쟀으면 모두 0(모름). 압축하지 않는 전송이면 모두 [`progress::EST_RAW`].
+fn estimates(files: &[LocalFile], key: u64, compressing: bool) -> Vec<u16> {
+    if !compressing {
+        return vec![progress::EST_RAW; files.len()];
+    }
+    let est = match ESTIMATES.lock().expect("estimates").as_ref() {
+        Some(e) if e.key == key && e.est.len() == files.len() => e.est.clone(),
+        _ => vec![0; files.len()],
+    };
+    fill_estimates(files, est)
+}
+
+fn fill_estimates(files: &[LocalFile], mut est: Vec<u16>) -> Vec<u16> {
+    let ext = |f: &LocalFile| f.path.extension().map(|e| e.to_ascii_lowercase());
+    // 확장자 → (예상 회선 바이트 합, 원본 바이트 합). `None` 열쇠는 전체.
+    let mut sums: HashMap<Option<std::ffi::OsString>, (f64, f64)> = HashMap::new();
+    let mut all = (0f64, 0f64);
+    for (f, &v) in files.iter().zip(&est).filter(|(_, v)| **v > 0) {
+        let (w, s) = (v as f64 * f.entry.size as f64, f.entry.size as f64);
+        let e = sums.entry(ext(f)).or_default();
+        *e = (e.0 + w, e.1 + s);
+        all = (all.0 + w, all.1 + s);
+    }
+    if all.1 <= 0.0 {
+        return est;
+    }
+    for (f, v) in files.iter().zip(est.iter_mut()).filter(|(_, v)| **v == 0) {
+        let (w, s) = sums.get(&ext(f)).copied().unwrap_or(all);
+        *v = (w / s).round().clamp(1.0, progress::EST_RAW as f64) as u16;
+    }
+    est
 }
 
 /// 코덱 속도 재기용 조각 (파일 처음·1/3·2/3, 각 128 KiB). 못 읽으면 `None` (재지 않고 zstd 3으로 시작).
@@ -1294,7 +1440,7 @@ fn path_short(kind: crate::net::PathKind) -> &'static str {
     }
 }
 
-/// (v0.6.0, C28) 중계로 시작할 때 처음 회선 추정 1.5 Mbps (n0 공용 중계 실측 약 1 Mbps).
+/// (v0.6.0, C28) 중계로 시작할 때 처음 회선 추정 1.5 Mbps (n0 공용 중계 실측 약 1 Mbps, 12/25에는 약 0.39 Mbps).
 /// v0.5.x는 중계에서도 100 Mbps로 시작해서 처음 몇 MB를 가벼운 코덱으로 보냈다(세트 1 zstd 19가 657청크 중 88개).
 pub const RELAY_START_BPS: f64 = 1.5e6 / 8.0;
 
@@ -2169,6 +2315,7 @@ where
     };
     let total: u64 = offer.files.iter().map(|f| f.size).sum();
     progress.total.store(total, Ordering::Relaxed);
+    progress.set_plan(offer.files.iter().map(|f| PlanItem { size: f.size, est: f.est }).collect());
     progress.set_phase(Phase::Transferring);
     report.bytes = total;
     let accepted_ids: Vec<u32> = offer.files.iter().map(|f| f.file_id).collect();
@@ -2542,13 +2689,42 @@ mod write_tests {
         std::fs::rename(&path, dir.path().join("x.bin")).unwrap();
     }
 
+    /// (v0.6.3, ①) 파일별 예상 비율: 텍스트는 줄고 무작위는 안 줄어듦. 못 잰 파일은 확장자 평균 → 전체 평균.
+    #[test]
+    fn estimates_per_file() {
+        use crate::progress::EST_RAW;
+        let dir = tempfile::tempdir().unwrap();
+        let text: Vec<u8> = (0..60_000).flat_map(|i| format!("줄 {} 값 {}\n", i % 977, i % 13).into_bytes()).collect();
+        let mut x = 1u64;
+        let noise: Vec<u8> = (0..400_000)
+            .map(|_| {
+                x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                (x >> 56) as u8
+            })
+            .collect();
+        for (n, d) in [("a.txt", &text), ("b.zip", &noise), ("c.txt", &text), ("d.bin", &noise)] {
+            std::fs::write(dir.path().join(n), d).unwrap();
+        }
+        std::fs::write(dir.path().join("e.txt"), b"").unwrap();
+        let paths: Vec<PathBuf> = ["a.txt", "b.zip", "c.txt", "d.bin", "e.txt"].iter().map(|n| dir.path().join(n)).collect();
+        let files = prepare_files(&paths).unwrap();
+        let (a, b) = (estimate_file(&files[0]).unwrap(), estimate_file(&files[1]).unwrap());
+        assert!(a > 0 && a < 500, "{a}");
+        assert_eq!(b, EST_RAW);
+        let v = fill_estimates(&files, vec![a, b, 0, 0, 0]);
+        assert_eq!((v[0], v[1], v[2]), (a, b, a), "c.txt는 확장자가 같은 a.txt 값");
+        assert!(v[3] > a && v[3] < EST_RAW, "d.bin은 전체 평균: {}", v[3]);
+        assert_eq!(fill_estimates(&files, vec![0; 5]), vec![0; 5], "하나도 못 쟀으면 모름");
+        assert_eq!(estimates(&files, 0, false), vec![EST_RAW; 5], "압축 안 하는 전송");
+    }
+
     fn recv_file(dir: &Path, idx: usize, name: &str, size: u64) -> Arc<RecvFile> {
         let target = dir.join("sub").join(name);
         let cs = chunk::chunk_size(size);
         let n = chunk_count(size, cs);
         Arc::new(RecvFile {
             idx,
-            entry: FileEntry { file_id: idx as u32, rel_path: name.into(), size, mtime_ns: 0, chunk_size: cs },
+            entry: FileEntry { file_id: idx as u32, rel_path: name.into(), size, mtime_ns: 0, chunk_size: cs, est: 0 },
             part: sanitize::part_path(&target),
             target,
             hashes: Mutex::new(vec![None; n as usize]),

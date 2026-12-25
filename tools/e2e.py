@@ -8,7 +8,7 @@
 - 보내는 쪽 출력은 줄바꿈 없는 승인 질문("허용할까요? [y/N]: ") 때문에 os.read로 조각째 읽는다.
 - 받는 쪽 출력은 스레드로 읽는다(파일이 많으면 파이프가 차서 받는 쪽이 멈추던 문제).
 - 결과: 파일 수 · SHA-256 비교 · .p2ps-part 수 · 보내는 쪽 시간 · 압축 줄 · 2초 "압축: 지금" 줄 ·
-  (v0.6.2) 보내는 쪽 진행 줄 표본(--progress-samples).
+  (v0.6.2) 진행 줄 표본(--progress-samples, v0.6.3부터 받는 쪽도 `rprogress`).
 """
 import argparse
 import hashlib
@@ -43,7 +43,7 @@ def main():
     ap.add_argument('--keep-logs', action='store_true')
     ap.add_argument('--expect-fail', action='store_true')
     ap.add_argument('--timeout', type=float, default=900)
-    ap.add_argument('--progress-samples', action='store_true', help='보내는 쪽 화면 진행 줄을 (초, 줄)로 모아 둔다')
+    ap.add_argument('--progress-samples', action='store_true', help='양쪽 화면 진행 줄을 (초, 줄)로 모아 둔다')
     a = ap.parse_args()
 
     files = sorted(os.path.join(a.set, f) for f in os.listdir(a.set) if os.path.isfile(os.path.join(a.set, f)))
@@ -110,9 +110,20 @@ def main():
         rcmd += ['--compress', a.rcompress]
     t0 = time.time()
     t_start[0] = t0
-    rp = subprocess.Popen(rcmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=renv, text=True)
-    rbuf = []
-    threading.Thread(target=lambda: rbuf.append(rp.stdout.read()), daemon=True).start()
+    rp = subprocess.Popen(rcmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=renv)
+    rsamples = []
+
+    def rreader():
+        while True:
+            b = os.read(rp.stdout.fileno(), 65536)
+            if not b:
+                break
+            if a.progress_samples:
+                for part in re.split(r'[\r\n]', b.decode('utf-8', 'replace')):
+                    if '%' in part and '/' in part:
+                        rsamples.append((round(time.time() - t0, 2), part.strip()))
+
+    threading.Thread(target=rreader, daemon=True).start()
     deadline = t0 + a.timeout
     first_done = None
     while time.time() < deadline:
@@ -158,6 +169,7 @@ def main():
     }
     if a.progress_samples:
         res['progress'] = samples
+        res['rprogress'] = rsamples
     if a.expect_fail:
         res['ok'] = not res['ok'] and not parts
     print(json.dumps(res, ensure_ascii=False))

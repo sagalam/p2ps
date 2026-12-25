@@ -32,7 +32,9 @@ use clap::{Args, Parser, Subcommand};
 use iroh::endpoint::{Connection, ConnectionError};
 use iroh::{Endpoint, EndpointAddr, SecretKey};
 use p2ps_core::net::{self, NetMode, PathChange, PathKind};
-use p2ps_core::progress::{Eta, EtaMeter, Phase, Progress, SpeedMeter, human_bytes, human_duration};
+use p2ps_core::progress::{
+    EtaInput, EtaMeter, Phase, Progress, SPEED_WINDOW, SpeedMeter, human_bytes, human_mbps, human_mbytes_per_s, moving_text,
+};
 use p2ps_core::relays::{self, RelayChoice};
 use p2ps_core::transfer::{self, FinishMode, LocalFile, MotwWhen, OfferView, Report};
 use p2ps_core::compress::{self, Mode as CompressMode};
@@ -46,8 +48,6 @@ use crate::ui::{ask_yes_no, exe_cmd};
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
 /// 연결 중 안내 간격.
 const CONNECT_NOTICE_EVERY: Duration = Duration::from_secs(10);
-/// 진행률 속도 이동 평균 폭.
-const SPEED_WINDOW: Duration = Duration::from_secs(3);
 
 #[derive(Parser)]
 #[command(name = "p2ps", version, about = "P2PS — PC끼리 파일을 바로 주고받는 도구 (부스 테스트 빌드)")]
@@ -282,6 +282,9 @@ async fn setup(role: &str, c: &Common, listen: bool) -> Result<(Endpoint, Log)> 
     transfer::set_motw_when(c.motw);
     log.say(&format!("연결 방식: {}", mode_label(mode)));
     log.header(&format!("압축 설정: {}", c.compress.label()));
+    if let Some(t) = p2ps_core::testsw::describe() {
+        log.header(&t);
+    }
     if role == "receive" {
         log.header(&format!("받은 파일 마무리: {} · 출처 표시: {}", c.finish.label(), c.motw.label()));
     }
@@ -352,8 +355,8 @@ fn track_paths(conn: &Connection, start: Instant, log: &Log) -> PathTracker {
     PathTracker { current, history }
 }
 
-/// 0.5초마다 진행률 한 줄. 속도는 최근 3초 이동 평균, 남은 시간은 10초 평균 + 처음 "계산 중" + 변화 폭 제한
-/// ([`EtaMeter`], v0.6.2 ④).
+/// 0.5초마다 진행률 한 줄. 속도는 최근 평균([`SpeedMeter`], 보통 3초·느린 회선은 20초까지), 남은 시간은
+/// 남은 회선 바이트 ÷ 회선 속도([`EtaMeter`], v0.6.3 ①).
 fn spawn_progress(
     progress: Arc<Progress>,
     current: Arc<Mutex<Option<PathKind>>>,
@@ -376,13 +379,16 @@ fn spawn_progress(
             // 중계 세트처럼 레벨이 언제 바뀌었는지 CLI 로그로도 볼 수 있다.
             if sending && tick.is_multiple_of(4) && progress.phase() == Phase::Transferring {
                 let live = progress.live();
-                let (done, wire) = (progress.done.load(std::sync::atomic::Ordering::Relaxed), progress.wire());
+                // (v0.6.3) 원본·회선 모두 "받는 쪽이 확인한 양" 기준. v0.6.2까지는 보낸 원본 ÷ 확인된 회선이라 부풀었다
+                // (LAN 세트 2: 끝나면 6.43배인데 중간에 21.64배).
+                let (done, wire) = (progress.snapshot().0, progress.wire());
                 if live.active && wire > 0 {
                     log.header(&format!(
-                        "압축: 지금 {} · 회선 추정 {} · 지금까지 {:.2}배{} [{}]",
+                        "압축: 지금 {} · 회선 추정 {} · 지금까지 {:.2}배 · 회선 {}{} [{}]",
                         live.codec,
-                        live.link_mbps.map(|m| format!("{m:.1} Mbps")).unwrap_or_else(|| "재는 중".into()),
+                        live.link_mbps.map(human_mbps).unwrap_or_else(|| "재는 중".into()),
                         done as f64 / wire as f64,
+                        human_bytes(wire),
                         live.bottleneck.map(|b| format!(" · 병목 {b}")).unwrap_or_default(),
                         path.map(|k| k.label()).unwrap_or("확인 중")
                     ));
@@ -395,7 +401,7 @@ fn spawn_progress(
                 rate_limit_seen = rl;
                 if path == Some(PathKind::Relay) {
                     log.say_clear(
-                        "※ 중계 서버가 '속도 제한 중'이라고 알려 왔어요. 공용 중계 서버는 느려요(실측 약 1 Mbps).\n   \
+                        "※ 중계 서버가 '속도 제한 중'이라고 알려 왔어요. 공용 중계 서버는 느리고, 속도는 때에 따라 달라요.\n   \
                          직통이 열리면 빨라져요.",
                     );
                 } else {
@@ -407,40 +413,17 @@ fn spawn_progress(
             if total == 0 || phase == Phase::Waiting {
                 continue;
             }
-            let pre_confirm = progress.wire_before_confirm();
             let tail = match phase {
                 Phase::Finishing if sending => "받는 쪽 확인 기다리는 중...".to_string(),
                 Phase::Finishing => "해시 확인·저장 중...".to_string(),
                 _ if total < 1_000_000 => String::new(),
-                // (v0.6.2, ④) 받는 쪽 첫 확인 전: 0%로 멈춰 보이지 않게 보낸 회선 바이트를 보여 준다.
-                _ if pre_confirm.is_some() => format!("보내는 중 · 회선 {}", human_bytes(pre_confirm.unwrap_or(0))),
                 _ => {
-                    let now = Instant::now();
-                    let wire = wire_meter.sample(now, progress.wire());
-                    let left = eta_meter.update(now, done, total);
-                    match meter.sample(now, done) {
-                        Some(r) => {
-                            let mut eta = match left {
-                                Eta::Left(d) => format!(" · 남은 약 {}", human_duration(d)),
-                                Eta::Calculating => " · 남은 시간 계산 중".to_string(),
-                                Eta::Unknown => String::new(),
-                            };
-                            // (v0.6.0) 받는 쪽 확인 기준일 때, 보낸 양이 1초어치 넘게 앞서 있으면 같이 보여 준다.
-                            if let Some((sent, ok)) = progress.sent_and_confirmed()
-                                && sent.saturating_sub(ok) as f64 > r.max(1.0)
-                            {
-                                eta.push_str(&format!(" · 보냄 {}", human_bytes(sent)));
-                            }
-                            // 압축으로 회선보다 빨라 보이면 둘 다 보여 준다 (체감 = 원본 기준, 회선 = 실제로 오간 바이트).
-                            match wire {
-                                Some(w) if w > 0.0 && r > w * 1.05 => {
-                                    format!("체감 {:>6.1} MB/s · 회선 {:.1} MB/s{eta}", r / 1e6, w / 1e6)
-                                }
-                                _ => format!("{:>6.1} MB/s{eta}", r / 1e6),
-                            }
-                        }
-                        None => "속도 재는 중...".to_string(),
-                    }
+                    // 첫 확인 전에도 재기 시작한다 (속도는 "보내기 시작한 때"부터의 평균이 바탕).
+                    let (now, wire) = (Instant::now(), progress.wire());
+                    let relay = path.map(|k| k == PathKind::Relay);
+                    let left = eta_meter.update(now, EtaInput { done, total, wire, plan: &progress.plan(), relay });
+                    let (speed, wire_speed) = (meter.sample(now, done), wire_meter.sample(now, wire));
+                    moving_text(speed, wire_speed, left, progress.wire_before_confirm(), progress.sent_and_confirmed())
                 }
             };
             let path = path.map(|k| k.label()).unwrap_or("확인 중");
@@ -479,11 +462,11 @@ fn summarize(log: &Log, report: &Report, tracker: &PathTracker, sending: bool) -
     let note = if sending { "(받는 쪽 확인까지)" } else { "(저장까지)" };
     if report.speed_meaningful() {
         log.say(&format!(
-            "전송량 {} · {:.2}초{note} · {:.1} MB/s ({:.0} Mbps)",
+            "전송량 {} · {:.2}초{note} · {} ({})",
             human_bytes(report.bytes),
             secs,
-            report.mb_per_s(),
-            report.mb_per_s() * 8.0
+            human_mbytes_per_s(report.mb_per_s() * 1e6),
+            human_mbps(report.mb_per_s() * 8.0)
         ));
     } else {
         log.say(&format!("전송량 {} · {:.2}초{note} (작은 파일이라 속도는 생략)", human_bytes(report.bytes), secs));
@@ -500,6 +483,10 @@ fn summarize(log: &Log, report: &Report, tracker: &PathTracker, sending: bool) -
     if let Some(cs) = &report.compress {
         let eff = report.speed_meaningful().then(|| report.mb_per_s() * 8.0);
         log.say(&cs.describe(eff, sending));
+        // (v0.6.3, ⑤) 코덱 재기 결과·바꾼 이유는 로그 파일에만.
+        for l in &cs.log {
+            log.header(l);
+        }
     }
     let hist = tracker.history.lock().expect("lock");
     if let Some(last) = hist.last() {

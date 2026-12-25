@@ -8,6 +8,7 @@
 | `e2e.py` | CLI ↔ CLI 왕복 한 번(같은 PC, `--local-only --temp-key`) → JSON 한 줄(해시 비교·시간·압축 줄) |
 | `relaysim.sh` | `tc`로 루프백을 1 Mbit(중계 흉내)·93 Mbit(LAN 흉내) 등으로 묶고 세트를 보냄 (root 필요) |
 | `sumsim.py` | `relaysim.sh` 출력 요약 한 줄씩 |
+| `etacheck.py` | (v0.6.3) 남은 시간 표시 ÷ 실제, 0으로 보인 속도 줄 수 (흉내 결과·CLI 로그·앱 로그) |
 | `probesim.py` | 코덱 재기 조각 세 군데의 zstd 19 · xz 6 압축률 (v0.6.2 xz 보정 값 포함) |
 | `bcj.c` | x86 필터 C 참고 구현(LZMA SDK `Bra86.c` 방식, 퍼블릭 도메인). Rust `p2ps-core::bcj`와 같은 출력인지 비교용 |
 

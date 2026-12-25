@@ -57,6 +57,15 @@ const KIND_APP = { desktop: '데스크톱 앱', cli: 'CLI', unknown: '알 수 �
 
 // ───────────── 글자 만들기 ─────────────
 
+// 속도 숫자 (v0.6.3): 코어 progress::human_mbps · human_mbytes_per_s와 같은 규칙. 느린 중계에서 0으로 보이지 않게.
+function fmtMbps(m) {
+  const v = Number.isFinite(m) ? Math.max(0, m) : 0;
+  return `${v === 0 ? '0' : v < 0.995 ? v.toFixed(2) : v < 9.95 ? v.toFixed(1) : v.toFixed(0)} Mbps`;
+}
+function fmtMBps(m) {
+  const v = Number.isFinite(m) ? Math.max(0, m) : 0;
+  return `${v > 0 && v < 0.995 ? v.toFixed(2) : v.toFixed(1)} MB/s`;
+}
 function hb(n) {
   const U = ['B', 'KB', 'MB', 'GB', 'TB'];
   let v = n, i = 0;
@@ -352,7 +361,7 @@ function openRecord(r) {
   if (r.secs != null) kvRow(g, '걸린 시간', r.secs < 10 ? `${r.secs.toFixed(1)}초` : hd(r.secs));
   if (r.split) kvRow(g, '나눠 보면', splitText(r.split, send));
   const squeezed = r.compress && r.compress.negotiated && r.compress.wireBytes && r.compress.origBytes / r.compress.wireBytes > 1.05;
-  if (r.mbps != null) kvRow(g, '평균 속도', `${(r.mbps / 8).toFixed(1)} MB/s · ${squeezed ? '체감 ' : ''}${Math.round(r.mbps)} Mbps${send ? ' (받는 쪽 확인까지)' : ''}`);
+  if (r.mbps != null) kvRow(g, '평균 속도', `${fmtMBps(r.mbps / 8)} · ${squeezed ? '체감 ' : ''}${fmtMbps(r.mbps)}${send ? ' (받는 쪽 확인까지)' : ''}`);
   else if (r.ok && !r.legacy) kvRow(g, '평균 속도', '작은 파일이라 생략');
   kvRow(g, r.ok ? '양' : '주고받은 양', r.ok ? hb(r.bytes) : `${hb(r.doneBytes || 0)} / ${hb(r.bytes)}`);
   if (r.paths && r.paths.length) {
@@ -904,7 +913,7 @@ function drawSpark() {
   vals.forEach((y, i) => pts.push(`${((i / (n - 1)) * 300).toFixed(1)},${(54 - (y / max) * 50).toFixed(1)}`));
   line.setAttribute('points', pts.join(' '));
   const lo = Math.min(...vals) * 8 / 1e6, hi = Math.max(...vals) * 8 / 1e6;
-  $('xfer-spark').setAttribute('aria-label', `시작부터 지금까지의 속도 그래프, ${Math.round(lo)}에서 ${Math.round(hi)} Mbps 사이`);
+  $('xfer-spark').setAttribute('aria-label', `시작부터 지금까지의 속도 그래프, ${fmtMbps(lo)}에서 ${fmtMbps(hi)} 사이`);
 }
 
 on('progress', (p) => {
@@ -919,12 +928,12 @@ on('progress', (p) => {
   $('xfer-fill').style.width = `${pct.toFixed(2)}%`;
   $('xfer-bar').setAttribute('aria-valuenow', String(Math.round(pct)));
   if (p.speed != null) {
-    $('xfer-speed').textContent = `${(p.speed / 1e6).toFixed(1)} MB/s`;
+    $('xfer-speed').textContent = fmtMBps(p.speed / 1e6);
     // 압축으로 회선보다 빨라 보이면 체감·회선을 둘 다 (체감 = 원본 기준, 회선 = 실제로 오간 데이터)
     const squeezed = p.wireSpeed != null && p.wireSpeed > 0 && p.speed > p.wireSpeed * 1.05;
-    $('xfer-mbps').textContent = squeezed ? `체감 ${Math.round((p.speed * 8) / 1e6)} Mbps` : `${Math.round((p.speed * 8) / 1e6)} Mbps`;
+    $('xfer-mbps').textContent = `${squeezed ? '체감 ' : ''}${fmtMbps((p.speed * 8) / 1e6)}`;
     $('xfer-wire').hidden = !squeezed;
-    if (squeezed) $('xfer-wire').textContent = `회선 ${Math.round((p.wireSpeed * 8) / 1e6)} Mbps · 압축 ${(p.speed / p.wireSpeed).toFixed(1)}배`;
+    if (squeezed) $('xfer-wire').textContent = `회선 ${fmtMbps((p.wireSpeed * 8) / 1e6)} · 압축 ${(p.speed / p.wireSpeed).toFixed(1)}배`;
     S.speeds.push(p.speed);
     drawSpark();
   } else if (p.phase === 'transferring') {
@@ -932,7 +941,7 @@ on('progress', (p) => {
     $('xfer-mbps').textContent = '';
     $('xfer-wire').hidden = true;
   }
-  // v0.6.2: 남은 시간은 10초 평균. 처음 몇 초는 '계산 중'.
+  // v0.6.3: 남은 시간은 남은 회선 바이트 ÷ 회선 속도. 처음 몇 초는 '계산 중'.
   $('xfer-eta').textContent = p.phase === 'transferring' && p.eta != null ? `약 ${hd(p.eta)}`
     : p.phase === 'transferring' && (p.etaCalc || p.wireSent != null) ? '계산 중'
     : p.phase === 'finishing' ? '곧 끝나요' : '-';
@@ -1015,14 +1024,14 @@ on('done', (p) => {
   $('done-split').textContent = splitText(p.split, send);
   const ratio = p.compressRatio != null && p.compressRatio > 1.05 ? p.compressRatio : null;
   if (p.mbPerS != null) {
-    $('done-speed').textContent = `${p.mbPerS.toFixed(1)} MB/s`;
-    $('done-mbps').textContent = `${ratio ? '체감 ' : ''}${Math.round(p.mbPerS * 8)} Mbps${send ? ' · 받는 쪽 확인까지' : ''}`;
+    $('done-speed').textContent = fmtMBps(p.mbPerS);
+    $('done-mbps').textContent = `${ratio ? '체감 ' : ''}${fmtMbps(p.mbPerS * 8)}${send ? ' · 받는 쪽 확인까지' : ''}`;
   } else {
     $('done-speed').textContent = '-';
     $('done-mbps').textContent = '작은 파일이라 생략';
   }
   $('done-wire').hidden = !ratio;
-  if (ratio) $('done-wire').textContent = p.mbPerS != null ? `회선 ${Math.round((p.mbPerS * 8) / ratio)} Mbps · 압축 ${ratio.toFixed(1)}배` : `압축 ${ratio.toFixed(1)}배`;
+  if (ratio) $('done-wire').textContent = p.mbPerS != null ? `회선 ${fmtMbps((p.mbPerS * 8) / ratio)} · 압축 ${ratio.toFixed(1)}배` : `압축 ${ratio.toFixed(1)}배`;
   $('done-path').replaceChildren(pathsNode(p.paths, p.directFrom));
   const ul = $('done-files');
   ul.replaceChildren();
@@ -1607,9 +1616,9 @@ function compressText(c, mbps) {
   const ratio = c.wireBytes ? c.origBytes / c.wireBytes : 1;
   const chunks = Object.entries(c.chunks || {}).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).map(([k, n]) => `${k} ${n}`).join(' · ');
   let t = `${c.mode.replace(/^압축 /, '')} · ${ratio.toFixed(2)}배 (원본 ${hb(c.origBytes)} → 회선 ${hb(c.wireBytes)})`;
-  if (mbps) t += ` · 회선 ${Math.round(mbps / ratio)} Mbps · 체감 ${Math.round(mbps)} Mbps`;
+  if (mbps) t += ` · 회선 ${fmtMbps(mbps / ratio)} · 체감 ${fmtMbps(mbps)}`;
   if (chunks) t += ` · 청크: ${chunks}`;
-  if (c.linkMbps != null) t += ` · 마지막 회선 추정 ${Math.round(c.linkMbps)} Mbps`;
+  if (c.linkMbps != null) t += ` · 마지막 회선 추정 ${fmtMbps(c.linkMbps)}`;
   if (c.probeMs != null) t += ` · 코덱 속도 재기 ${Math.round(c.probeMs)} ms`;
   return t;
 }

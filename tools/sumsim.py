@@ -15,7 +15,7 @@ for line in open(sys.argv[1], encoding='utf-8'):
         continue
     c = d.get('compress') or ''
     ratio = re.search(r'([0-9.]+)배', c)
-    chunks = re.search(r'체감 \d+ Mbps · (.*?) · 마지막', c)
+    chunks = re.search(r'체감 [0-9.]+ Mbps · (.*?) · 마지막', c)
     comp = re.search(r'압축 계산 (\d+(?:\(중계 판단 \d+\))?)', c)
     filt = re.search(r'x86 필터 (\d+)청크', c)
     print(

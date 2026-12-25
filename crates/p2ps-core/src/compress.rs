@@ -23,6 +23,8 @@ use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
+use crate::progress::human_mbps;
+
 /// HELLO caps 이름.
 pub const CAP_LZ4: &str = "lz4-block";
 pub const CAP_ZSTD: &str = "zstd";
@@ -856,7 +858,13 @@ pub struct Stats {
     pub peer_cores: Option<u32>,
     /// (v0.6.2) x86 필터를 씌워 보낸(받은) 청크 수 (PE 실행 파일, 압축한 청크만).
     pub filter_chunks: u64,
+    /// (v0.6.3, ⑤) **로그 파일에만** 쓰는 자세한 줄: 코덱 재기 결과, 코덱을 바꾼 때와 이유. 화면·기록(JSON)에는 없다.
+    #[serde(skip)]
+    pub log: Vec<String>,
 }
+
+/// 코덱을 바꾼 기록([`Stats::log`])의 상한. LAN은 1~2초에 20번쯤, 긴 전송도 이만큼이면 처음 흐름이 보인다.
+const SWITCH_LOG_MAX: u32 = 60;
 
 impl Stats {
     pub fn ratio(&self) -> f64 {
@@ -884,13 +892,13 @@ impl Stats {
             crate::progress::human_bytes(self.wire_bytes)
         )];
         if let Some(eff) = eff_mbps {
-            parts.push(format!("회선 {:.0} Mbps · 체감 {:.0} Mbps", eff / ratio, eff));
+            parts.push(format!("회선 {} · 체감 {}", human_mbps(eff / ratio), human_mbps(eff)));
         }
         if !self.chunks.is_empty() {
             parts.push(self.chunks_text());
         }
         if let Some(l) = self.link_mbps {
-            parts.push(format!("마지막 회선 추정 {l:.0} Mbps"));
+            parts.push(format!("마지막 회선 추정 {}", human_mbps(l)));
         }
         if self.win_link + self.win_peer + self.win_compute + self.win_read > 0 {
             let read = if self.win_read > 0 { format!(" · 파일 읽기 {}", self.win_read) } else { String::new() };
@@ -903,7 +911,7 @@ impl Stats {
         if self.link_remembered
             && let Some(l) = self.link_start_mbps
         {
-            parts.push(format!("처음 회선 추정 {l:.0} Mbps(지난 전송에서 기억)"));
+            parts.push(format!("처음 회선 추정 {}(지난 전송에서 기억)", human_mbps(l)));
         }
         if self.wide_files > 0 {
             parts.push(format!("큰 파일 {}개는 청크 1 MiB", self.wide_files));
@@ -942,7 +950,7 @@ impl Stats {
 /// (v0.6.2) 시험 스위치 `P2PS_TEST_NO_FAST_SWITCH=1`: 스트림 레벨 "바로 바꾸기"(v0.6.1 B)를 끈다 ([`Ctrl::settle`]).
 fn test_no_fast_switch() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("P2PS_TEST_NO_FAST_SWITCH").is_ok_and(|v| v == "1"))
+    *ON.get_or_init(|| crate::testsw::on("NO_FAST_SWITCH"))
 }
 
 /// 계산형 조절기. 보내기 작업자들이 `Mutex`로 같이 쓴다.
@@ -990,6 +998,9 @@ pub struct Ctrl {
     pending: Option<usize>,
     /// (v0.6.1, C10) 받는 쪽 풀기 속도(코덱 이름 → MB/s, 코어 1개)와 코어 수. 있으면 탐색의 풀기 칸 대신 쓴다.
     peer_dec: Option<(BTreeMap<String, u32>, u32)>,
+    /// (v0.6.3, ⑤) 데이터 시작 때와 코덱을 바꾼 횟수 (로그용).
+    born: Instant,
+    switches: u32,
 }
 
 /// 회선 추정 기억용으로 모아 두는 구간 수 상한 (아주 긴 전송).
@@ -1038,7 +1049,38 @@ impl Ctrl {
             peer_rate: None,
             pending: None,
             peer_dec: None,
+            born: Instant::now(),
+            switches: 0,
         }
+    }
+
+    /// (v0.6.3, ⑤) 고른 칸을 `to`로 바꾸고, 왜 바꿨는지 다시 계산할 수 있게 로그 줄을 남긴다.
+    fn move_to(&mut self, to: usize, why: &str) {
+        let from = std::mem::replace(&mut self.lv, to);
+        if from == to {
+            return;
+        }
+        self.switches += 1;
+        if self.switches > SWITCH_LOG_MAX {
+            return;
+        }
+        let mut line = format!(
+            "코덱 바꿈 +{:.2}초 {} → {} ({why}) · 회선 추정 {}",
+            self.born.elapsed().as_secs_f64(),
+            self.ladder[from].label(),
+            self.ladder[to].label(),
+            human_mbps(self.link * 8.0 / 1e6)
+        );
+        if self.probe.is_some() {
+            let est = |j: usize| format!("{:.0} MB/s({:.2}배, 압축 {:.0})", self.score(j, self.link) / 1e6, self.ratio_est(j), self.comp_speed(j) / 1e6);
+            line.push_str(&format!(" · 예상 {} → {} · CPU {:.2}", est(from), est(to), self.cpu_f));
+        }
+        self.stats.log.push(line);
+    }
+
+    /// 칸 `j`의 압축 속도 (원본 바이트/초, 작업자 합).
+    fn comp_speed(&self, j: usize) -> f64 {
+        self.probe.as_ref().map_or(0.0, |p| p.sp_c[j] * self.par * self.cpu_f)
     }
 
     /// (v0.6.1, C10) 받는 쪽이 HELLO로 알린 풀기 속도. 탐색보다 먼저 와도 되고 나중에 와도 된다.
@@ -1094,8 +1136,8 @@ impl Ctrl {
 
     /// 칸 `j`의 압축 속도로 낼 수 있는 회선 바이트/초 (탐색 전이면 `None`).
     fn wire_cap(&self, j: usize) -> Option<f64> {
-        let p = self.probe.as_ref()?;
-        Some(p.sp_c[j] * self.par * self.cpu_f / self.ratio_est(j).max(1.0))
+        self.probe.as_ref()?;
+        Some(self.comp_speed(j) / self.ratio_est(j).max(1.0))
     }
 
     /// (v0.6.1, B) 칸 `j`의 문맥 보너스 추정.
@@ -1138,7 +1180,7 @@ impl Ctrl {
         self.trusted.clear();
         self.pending = None;
         self.stats.path_changes += 1;
-        self.lv = self.best(self.link);
+        self.move_to(self.best(self.link), "경로 바뀜");
         self.stats.link_mbps = Some(self.link * 8.0 / 1e6);
     }
 
@@ -1188,13 +1230,23 @@ impl Ctrl {
             self.stats.probe_ms = Some(p.millis);
             self.probe = Some(p);
             self.apply_peer_dec();
-            self.lv = self.best(self.link);
+            self.note_probe();
+            self.move_to(self.best(self.link), "재기 끝");
         }
+    }
+
+    /// (v0.6.3, ⑤) 코덱 재기 결과 한 줄 (작업자 1개 압축 속도 · 압축률). 로그만 보고 고른 이유를 다시 계산하려고.
+    fn note_probe(&mut self) {
+        let Some(p) = self.probe.as_ref() else { return };
+        let v: Vec<String> =
+            self.ladder.iter().enumerate().map(|(j, c)| format!("{} {:.0} MB/s {:.2}배", c.label(), p.sp_c[j] / 1e6, p.rat[j])).collect();
+        let line = format!("코덱 재기(작업자 1개, {}개 씀): {}", self.par, v.join(" · "));
+        self.stats.log.push(line);
     }
 
     fn score(&self, j: usize, link: f64) -> f64 {
         let p = self.probe.as_ref().expect("probe");
-        (p.sp_c[j] * self.par * self.cpu_f).min(link * self.ratio_est(j)).min(p.sp_d[j] * self.par)
+        self.comp_speed(j).min(link * self.ratio_est(j)).min(p.sp_d[j] * self.par)
     }
 
     /// 칸 `j`의 압축률 추정. 스트림 코덱은 탐색 값 × 문맥 보너스.
@@ -1357,7 +1409,7 @@ impl Ctrl {
             }
             let bw = net.and_then(|n| n.bw_est).filter(|b| *b > 0.0);
             // (v0.6.1, A) 중계의 처음 1 MiB 동안은 회선 추정을 한 구간에 2배까지만 올린다. 중계 서버·대기열이 처음 몇백 KB를
-            // 한꺼번에 받아 주면(버스트) QUIC 대역폭 추정·잰 속도가 수십 Mbps로 튀는데, 실제 중계는 약 1 Mbps다
+            // 한꺼번에 받아 주면(버스트) QUIC 대역폭 추정·잰 속도가 수십 Mbps로 튀는데, 실제 중계는 약 1 Mbps다(12/25에는 약 0.39)
             // (샌드박스 버스트 4 Mbit 흉내에서 1.5 → 92 Mbps로 튀어 zstd 스트림 9로 내려감). 내리는 건 그대로 바로.
             // 그 뒤에는 v0.6.0처럼 (빠른 중계에서 2배씩 올리면 구간이 긴 큰 청크 세트가 압축 병목에 오래 묶임 — 10 Mbps 흉내 세트 2).
             //
@@ -1410,7 +1462,8 @@ impl Ctrl {
                 self.last_limit = Some(limit);
             }
             let cand = self.best(self.link);
-            self.lv = self.settle(cand);
+            let next = self.settle(cand);
+            self.move_to(next, limit.label().unwrap_or("애매함"));
             self.stats.link_mbps = Some(self.link * 8.0 / 1e6);
             self.win_start = Instant::now();
             self.win_chunks = 0;
@@ -1434,6 +1487,9 @@ impl Ctrl {
 
     pub fn stats(&self) -> Stats {
         let mut st = self.stats.clone();
+        if self.switches > SWITCH_LOG_MAX {
+            st.log.push(format!("코덱 바꿈: 모두 {}번 (처음 {SWITCH_LOG_MAX}번만 적음)", self.switches));
+        }
         if self.ladder.iter().any(|c| c.is_stream()) {
             st.stream = true;
             st.stream_bonus = Some(self.bonus_for(self.lv.min(self.ladder.len() - 1)));

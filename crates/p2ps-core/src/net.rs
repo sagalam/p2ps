@@ -268,7 +268,7 @@ pub async fn net_report_text(ep: &Endpoint, wait: Duration) -> Option<String> {
 /// 중계 서버가 "속도 제한 중"(RateLimited)이라고 알린 적이 있는지.
 ///
 /// iroh 1.6.0은 릴레이가 보낸 `Status::RateLimited`를 연결마다 한 번 세어
-/// `relay_conns_ratelimited` 지표에 남긴다(경고 로그도 남김). n0 공용 릴레이는 속도 제한이 있다(실측 약 1 Mbps, L4).
+/// `relay_conns_ratelimited` 지표에 남긴다(경고 로그도 남김). n0 공용 릴레이는 속도 제한이 있다(실측 약 1 Mbps, L4 — 12/25에는 약 0.39 Mbps).
 pub fn relay_rate_limited(ep: &Endpoint) -> u64 {
     ep.metrics().socket.relay_conns_ratelimited.get()
 }
