@@ -2315,7 +2315,9 @@ mod tests {
         for k in ["lz4", "zstd", "xz"] {
             assert!(d.get(k).is_some_and(|v| *v > 0), "{k}: {d:?}");
         }
-        assert!(d["lz4"] > d["xz"] && d["zstd"] > d["xz"], "{d:?}");
+        assert!(d["zstd"] > d["xz"], "{d:?}");
+        // lz4는 순수 Rust라 디버그 빌드에서는 xz(C)와 비슷하게 느려서 비교하지 않는다.
+        assert!(cfg!(debug_assertions) || d["lz4"] > d["xz"], "{d:?}");
         assert_eq!(dec_speeds(), d, "한 번 재고 기억");
         assert!((1..=DEC_CORES_MAX).contains(&dec_cores()));
     }

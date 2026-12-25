@@ -644,9 +644,15 @@ async fn send_inner(conn: &Connection, files: Arc<Vec<LocalFile>>, progress: Arc
     }
 
     // (v0.6.3, ①) 예상 비율은 화면의 남은 시간에만 쓴다. 덜 쟀어도 오래 기다리지 않는다(전송 시작이 늦어지지 않게).
-    if !ladder.is_empty() {
-        wait_estimates(&files, key).await;
-    }
+    let est_note = if ladder.is_empty() {
+        None
+    } else {
+        // 연결 직후에는 경로를 아직 모를 수 있다 → LAN일 수 있으니 짧게.
+        let path = current_path(conn);
+        let slow = matches!(path, Some(crate::net::PathKind::Relay | crate::net::PathKind::Direct));
+        let note = wait_estimates(&files, key, if slow { EST_WAIT_SLOW } else { EST_WAIT }).await;
+        Some(format!("{note} · 이때 경로 {}", path.map_or("모름", |k| k.label())))
+    };
     let offer_est = estimates(&files, key, !ladder.is_empty());
     let offer = Offer {
         transfer_id: random_id(),
@@ -676,6 +682,15 @@ async fn send_inner(conn: &Connection, files: Arc<Vec<LocalFile>>, progress: Arc
         let est = estimates(&files, key, !ladder.is_empty());
         progress.set_plan(accepted.iter().map(|&i| PlanItem { size: files[i].entry.size, est: est[i] }).collect());
     }
+    // (v0.6.3-1) 그래도 덜 쟀으면 다 잰 뒤에 이 PC 화면만이라도 바로잡는다 (받는 쪽은 OFFER의 값 그대로).
+    let _late_est = (!ladder.is_empty() && !estimates_done(key)).then(|| {
+        let (files, accepted, progress) = (files.clone(), accepted.clone(), progress.clone());
+        AbortOnDrop(tokio::spawn(async move {
+            wait_estimates(&files, key, EST_BUDGET + Duration::from_secs(1)).await;
+            let est = estimates(&files, key, true);
+            progress.set_plan(accepted.iter().map(|&i| PlanItem { size: files[i].entry.size, est: est[i] }).collect());
+        }))
+    });
     progress.set_phase(Phase::Transferring);
     report.bytes = total;
 
@@ -1053,6 +1068,7 @@ async fn send_inner(conn: &Connection, files: Arc<Vec<LocalFile>>, progress: Arc
             st.wide_files = wide_files;
             st.rx_progress = peer_confirms;
             st.gate_wait_secs = gate_us.load(Ordering::Relaxed) as f64 / 1e6;
+            st.log.splice(0..0, est_note);
             report.compress = Some(st);
         }
     }
@@ -1302,8 +1318,12 @@ struct Estimates {
 static ESTIMATES: Mutex<Option<Estimates>> = Mutex::new(None);
 /// 재는 시간 상한 (파일이 아주 많을 때). 못 잰 파일은 비슷한 파일들의 평균으로 채운다.
 const EST_BUDGET: Duration = Duration::from_secs(2);
-/// OFFER를 보내기 전에 기다리는 상한. 파일을 고를 때 미리 쟀으면 0.
+/// OFFER를 보내기 전에 기다리는 상한 (LAN이거나 경로를 아직 모를 때). 파일을 고를 때 미리 쟀으면 0.
 const EST_WAIT: Duration = Duration::from_millis(100);
+/// 중계·인터넷 직통일 때의 상한 (v0.6.3-1). 오래 걸리는 전송이라 시작이 조금 늦어도 되고, 덜 잰 채로 보내면 남은 시간이 크게 틀린다:
+/// 코어 2개 샌드박스에서 코덱 재기와 겹쳐 0.1초 안에 못 잰 적이 있었고, 안 줄어드는 setup.exe를 앞 exe만큼 줄어든다고 어림해
+/// 실제의 1/3로 나왔다.
+const EST_WAIT_SLOW: Duration = Duration::from_millis(1500);
 /// 이보다 덜 줄면 안 줄어드는 파일로 본다 (보낼 때도 95% 규칙으로 원본이 나간다).
 const EST_MIN_GAIN: f64 = 1.05;
 
@@ -1363,20 +1383,20 @@ fn estimate_file(lf: &LocalFile) -> Option<u16> {
     Some(((packed * progress::EST_RAW as usize) / orig).clamp(1, progress::EST_RAW as usize - 1) as u16)
 }
 
-/// 다 쟀거나 바이트로 80% 넘게 쟀으면 바로, 아니면 [`EST_WAIT`]까지만 기다린다.
-async fn wait_estimates(files: &[LocalFile], key: u64) {
-    let total: u64 = files.iter().map(|f| f.entry.size).sum();
+/// 다 쟀는지 (다른 파일을 골랐거나 재지 않는 전송이면 기다릴 것이 없으므로 `true`).
+fn estimates_done(key: u64) -> bool {
+    ESTIMATES.lock().expect("estimates").as_ref().is_none_or(|e| e.key != key || e.done)
+}
+
+/// 다 쟀으면 바로, 아니면 `limit`까지만 기다린다. 로그에 남길 한 줄을 돌려준다.
+async fn wait_estimates(files: &[LocalFile], key: u64, limit: Duration) -> String {
     let t = Instant::now();
-    while t.elapsed() < EST_WAIT {
-        let enough = ESTIMATES.lock().expect("estimates").as_ref().is_none_or(|e| {
-            let seen: u64 = files.iter().zip(&e.est).filter(|(_, v)| **v > 0).map(|(f, _)| f.entry.size).sum();
-            e.key != key || e.done || seen as f64 >= total as f64 * 0.8
-        });
-        if enough {
-            return;
-        }
+    while !estimates_done(key) && t.elapsed() < limit {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
+    let all = files.iter().filter(|f| f.entry.size > 0).count();
+    let seen = ESTIMATES.lock().expect("estimates").as_ref().filter(|e| e.key == key).map_or(0, |e| e.est.iter().filter(|v| **v > 0).count());
+    format!("남은 시간용 예상 비율: 파일 {seen}/{all}개 잼 · 기다린 시간 {} ms", t.elapsed().as_millis())
 }
 
 /// 지금까지 잰 예상 비율. 못 잰 파일은 확장자가 같은 파일들의 평균, 그것도 없으면 전체 평균으로 채운다.
