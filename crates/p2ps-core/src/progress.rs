@@ -3,7 +3,7 @@
 //! - [`Progress`]: 전송 코드가 쓰고 UI가 0.5초마다 읽는 공유 카운터 + 단계([`Phase`])
 //! - [`SpeedMeter`]: 최근 몇 초의 **이동 평균** 속도. 청크(최대 16 MiB) 단위로 늘어나는 카운터를
 //!   0.5초 간격으로 그대로 나누면 4.2 / 8.4 / 12.6 MB/s처럼 계단으로 출렁여서(실측 L8), 창을 넓혀 고르게 만든다.
-//! - [`EtaMeter`]: 남은 시간. 남은 **회선** 바이트(파일별 예상 비율 [`PlanItem`]) ÷ 회선 속도 (v0.6.3).
+//! - [`EtaMeter`]: 남은 시간. 남은 **회선** 바이트(파일별 예상 비율과 실제로 오간 양 [`FileState`]) ÷ 회선 속도 (v0.6.3, v0.6.4).
 //! - [`eta`], [`human_duration`], [`human_bytes`]: 화면 표시용
 
 use std::collections::VecDeque;
@@ -59,6 +59,15 @@ pub struct Progress {
     pub confirmed_wire: AtomicU64,
     /// (v0.6.3, ①) 보내는 순서대로 파일별 (크기, 예상 회선 비율). 비어 있으면 모름 → 원본 기준으로 남은 시간을 잰다.
     plan: std::sync::Mutex<std::sync::Arc<Vec<PlanItem>>>,
+    /// (v0.6.4, ②) 같은 순서로 파일별 실제로 오간 양. SP는 QUIC에 넘긴 양, RP는 받은 양.
+    tally: std::sync::Mutex<std::sync::Arc<Vec<Tally>>>,
+}
+
+/// 파일 하나에서 지금까지 오간 (원본, 회선) 바이트.
+#[derive(Debug, Default)]
+struct Tally {
+    raw: AtomicU64,
+    wire: AtomicU64,
 }
 
 /// (v0.6.3, ①) 남은 시간 계산용: 파일 하나의 크기와 예상 회선 비율.
@@ -69,12 +78,30 @@ pub struct PlanItem {
     pub est: u16,
 }
 
+/// (v0.6.4, ②) 남은 시간 계산용: 파일 하나의 지금 상태 ([`Progress::files`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileState {
+    pub size: u64,
+    /// 예상 회선 비율 ([`PlanItem::est`]).
+    pub est: u16,
+    /// 지금까지 실제로 오간 원본·회선 바이트.
+    pub raw: u64,
+    pub wire: u64,
+}
+
 /// 줄어들지 않는 파일의 예상 비율 ([`PlanItem::est`]).
 pub const EST_RAW: u16 = 1000;
 
 impl Progress {
     /// (v0.6.3, ①) 파일별 예상 비율을 넣는다. 하나라도 모르면(`est` 0) 쓰지 않는다 — 남은 시간은 v0.6.2처럼 원본 기준.
+    ///
+    /// 같은 파일들의 예상을 나중에 바로잡을 때도 부르므로, 파일 수가 같으면 지금까지 센 양은 그대로 둔다.
     pub fn set_plan(&self, items: Vec<PlanItem>) {
+        if let Ok(mut t) = self.tally.lock()
+            && t.len() != items.len()
+        {
+            *t = std::sync::Arc::new(items.iter().map(|_| Tally::default()).collect());
+        }
         let known = items.iter().all(|i| i.est > 0 || i.size == 0);
         let items = if known { items.into_iter().map(|i| PlanItem { est: i.est.clamp(1, EST_RAW), ..i }).collect() } else { vec![] };
         if let Ok(mut p) = self.plan.lock() {
@@ -82,8 +109,29 @@ impl Progress {
         }
     }
 
-    pub fn plan(&self) -> std::sync::Arc<Vec<PlanItem>> {
-        self.plan.lock().map(|p| p.clone()).unwrap_or_default()
+    /// 청크 하나가 오갔다 (v0.6.4, ②). `idx` = [`Progress::set_plan`]에 넣은 순서.
+    pub fn note_file(&self, idx: usize, raw: u64, wire: u64) {
+        let Ok(t) = self.tally.lock().map(|t| t.clone()) else { return };
+        if let Some(t) = t.get(idx) {
+            t.raw.fetch_add(raw, Ordering::Relaxed);
+            t.wire.fetch_add(wire, Ordering::Relaxed);
+        }
+    }
+
+    /// 파일별 예상과 지금까지 실제로 오간 양 (v0.6.4, ②). 예상을 모르면 비어 있다.
+    pub fn files(&self) -> Vec<FileState> {
+        let plan = self.plan.lock().map(|p| p.clone()).unwrap_or_default();
+        let tally = self.tally.lock().map(|t| t.clone()).unwrap_or_default();
+        let get = |a: &AtomicU64| a.load(Ordering::Relaxed);
+        plan.iter().zip(tally.iter()).map(|(p, t)| FileState { size: p.size, est: p.est, raw: get(&t.raw).min(p.size), wire: get(&t.wire) }).collect()
+    }
+
+    /// (v0.6.4, ②) SP: QUIC에 넘겼지만 받는 쪽이 아직 확인하지 않은 회선 바이트. 확인을 안 받는 전송과 RP는 0.
+    pub fn in_flight(&self) -> u64 {
+        if !self.confirming.load(Ordering::Relaxed) {
+            return 0;
+        }
+        self.wire.load(Ordering::Relaxed).saturating_sub(self.confirmed_wire.load(Ordering::Relaxed))
     }
 
     pub fn phase(&self) -> Phase {
@@ -167,6 +215,8 @@ const ETA_FAST_SPAN: Duration = Duration::from_secs(2);
 const ETA_STEP_PER_SEC: f64 = 0.3;
 /// 예상 비율 보정값(실제 회선 바이트 ÷ 예상)의 범위.
 const ETA_FIX: (f64, f64) = (0.2, 1.5);
+/// 파일 하나에서 이만큼 오갈 때까지는 예상 쪽에 무게를 둔다 (첫 청크 하나로 비율이 튀지 않게).
+const ETA_PRIOR: f64 = 2.0 * 1024.0 * 1024.0;
 
 /// [`EtaMeter::update`]에 넣는 지금 상태.
 #[derive(Debug, Clone, Copy)]
@@ -176,35 +226,35 @@ pub struct EtaInput<'a> {
     pub total: u64,
     /// 회선 바이트 ([`Progress::wire`]).
     pub wire: u64,
-    /// 파일별 예상 비율 ([`Progress::plan`]). 비어 있으면 원본 기준으로 잰다.
-    pub plan: &'a [PlanItem],
+    /// 파일별 예상 비율과 실제로 오간 양 ([`Progress::files`]). 비어 있으면 원본 기준으로 잰다.
+    pub files: &'a [FileState],
+    /// 보냈지만 아직 확인 안 된 회선 바이트 ([`Progress::in_flight`]).
+    pub in_flight: u64,
     /// 지금 경로가 중계인지 (모르면 `None`). 중계 ↔ 직통이 바뀌면 속도 평균을 새로 시작한다.
     pub relay: Option<bool>,
 }
 
-/// 앞에서부터 `done`만큼 끝났다고 보고 남은 **회선** 바이트를 낸다 (v0.6.3, ①).
+/// 아직 안 보낸(안 받은) 원본이 회선에서 몇 바이트가 될지 (v0.6.3 ①, v0.6.4 ②).
 ///
-/// 작업자 4개가 섞여 보내므로 "앞에서부터"는 근삿값이다. 예상 비율(zstd 3 조각)과 실제(zstd 19·xz·문맥)의 차이는
-/// 지금까지 실제로 오간 회선 바이트로 맞춘다.
-fn wire_left(plan: &[PlanItem], done: u64, wire: u64) -> f64 {
-    let (mut done_c, mut done_raw, mut left_c, mut left_raw) = (0f64, 0f64, 0f64, 0f64);
-    let mut left = done;
-    for it in plan {
-        let d = left.min(it.size);
-        left -= d;
-        let rest = (it.size - d) as f64;
-        if it.est >= EST_RAW {
-            done_raw += d as f64;
-            left_raw += rest;
-        } else {
-            let w = it.est as f64 / EST_RAW as f64;
-            done_c += d as f64 * w;
-            left_c += rest * w;
-        }
-    }
-    let real = wire as f64 - done_raw;
-    let fix = if done_c > 0.0 && real > 0.0 { (real / done_c).clamp(ETA_FIX.0, ETA_FIX.1) } else { 1.0 };
-    left_c * fix + left_raw
+/// 파일별로 **실제로 오간 양**을 센다. v0.6.3은 "앞 파일부터 차례로 끝났다"고 어림했는데, 작업자 4개가 섞어 보내므로
+/// 안 줄어드는 파일이 앞, 잘 줄어드는 파일이 뒤이면 뒤 파일에 쓴 회선 양이 거의 0으로 계산돼 보정값이 바닥에 걸렸다
+/// (12/26 중계 실측: 실제 146초 남았는데 37초로 뚝 떨어짐).
+///
+/// - 예상 비율(zstd 3 조각)과 실제(zstd 19·xz·문맥)의 차이 = 줄어드는 파일 전체의 실제 ÷ 예상으로 맞춘다.
+/// - 이미 오간 게 있는 파일은 그 파일의 실제 비율에 무게를 옮긴다 ([`ETA_PRIOR`]).
+fn wire_left(files: &[FileState]) -> f64 {
+    let est = |f: &FileState| f.est as f64 / EST_RAW as f64;
+    let shrinks = || files.iter().filter(|f| f.est < EST_RAW);
+    let (real, expected) = shrinks().fold((0f64, 0f64), |(r, e), f| (r + f.wire as f64, e + f.raw as f64 * est(f)));
+    let fix = if expected > 0.0 { (real / expected).clamp(ETA_FIX.0, ETA_FIX.1) } else { 1.0 };
+    files
+        .iter()
+        .map(|f| {
+            let prior = if f.est < EST_RAW { (est(f) * fix).min(1.0) } else { 1.0 };
+            let ratio = (f.wire as f64 + prior * ETA_PRIOR) / (f.raw as f64 + ETA_PRIOR);
+            f.size.saturating_sub(f.raw) as f64 * ratio
+        })
+        .sum()
 }
 
 /// 남은 시간 계산기 (v0.6.2 ④, v0.6.3 ①): **남은 회선 바이트 ÷ 회선 속도**.
@@ -240,7 +290,7 @@ impl EtaMeter {
             self.last_done = x.done;
         }
         self.relay = x.relay.or(self.relay);
-        let by_wire = !x.plan.is_empty();
+        let by_wire = !x.files.is_empty();
         let bytes = if by_wire { x.wire } else { x.done };
         if self.samples.is_empty() {
             self.samples.push_back((now, bytes));
@@ -280,7 +330,7 @@ impl EtaMeter {
                 None => Eta::Calculating,
             };
         };
-        let left = if by_wire { wire_left(x.plan, x.done, x.wire) } else { x.total.saturating_sub(x.done) as f64 };
+        let left = if by_wire { x.in_flight as f64 + wire_left(x.files) } else { x.total.saturating_sub(x.done) as f64 };
         let raw = left / r;
         if raw > 100.0 * 3600.0 {
             self.shown = None;
@@ -467,6 +517,130 @@ mod tests {
 
     const TICK: f64 = 0.5;
 
+    /// 앞 파일부터 차례로 `done`만큼 오간 상태. 파일 = (크기, 실제 회선 비율, 예상 천분율).
+    fn in_order(files: &[(u64, f64, u16)], done: u64) -> Vec<FileState> {
+        let mut left = done;
+        files
+            .iter()
+            .map(|&(size, ratio, est)| {
+                let raw = left.min(size);
+                left -= raw;
+                FileState { size, est, raw, wire: (raw as f64 * ratio) as u64 }
+            })
+            .collect()
+    }
+
+    /// 보내는 쪽·받는 쪽을 진짜처럼 흉내: 묶음(이어진 청크 `run`개)을 작업자 4개가 큐에서 꺼내고, 네 스트림이 회선을 나눠
+    /// 쓴다. 보내는 쪽은 회선에서 `ahead`바이트 앞서 넘긴다. 돌려주는 값 = 보내는 쪽·받는 쪽 (지난 시간, 표시, 실제 남은 시간).
+    #[allow(clippy::type_complexity)]
+    fn simulate_workers(files: &[(u64, f64, u16)], run: usize, bps: f64, ahead: f64) -> [Vec<(f64, Eta, f64)>; 2] {
+        let mut queue: VecDeque<VecDeque<(usize, u64)>> = VecDeque::new();
+        for (i, &(size, _, _)) in files.iter().enumerate() {
+            let mut left = size;
+            while left > 0 {
+                let c = left.min(MIB);
+                left -= c;
+                match queue.back_mut() {
+                    Some(q) if q.len() < run => q.push_back((i, c)),
+                    _ => queue.push_back(VecDeque::from([(i, c)])),
+                }
+            }
+        }
+        // 네 스트림이 번갈아 청크 하나씩: 회선에 나가는 순서 = 도착 순서.
+        let (mut hands, mut order): ([VecDeque<(usize, u64)>; 4], Vec<(usize, u64)>) = (Default::default(), vec![]);
+        loop {
+            let mut any = false;
+            for h in &mut hands {
+                if h.is_empty() {
+                    *h = queue.pop_front().unwrap_or_default();
+                }
+                if let Some(c) = h.pop_front() {
+                    order.push(c);
+                    any = true;
+                }
+            }
+            if !any {
+                break;
+            }
+        }
+        let total: u64 = files.iter().map(|f| f.0).sum();
+        // 누적 회선 바이트가 이만큼일 때 그 청크가 끝난다.
+        let mut acc = 0.0;
+        let ends: Vec<(f64, usize, u64)> = order
+            .iter()
+            .map(|&(i, c)| {
+                acc += c as f64 * files[i].1;
+                (acc, i, c)
+            })
+            .collect();
+        let (all, end) = (acc, acc / bps);
+        let state = |upto: f64| {
+            let mut st: Vec<FileState> = files.iter().map(|&(size, _, est)| FileState { size, est, raw: 0, wire: 0 }).collect();
+            for &(_, i, c) in ends.iter().take_while(|e| e.0 <= upto + 0.5) {
+                st[i].raw += c;
+                st[i].wire += (c as f64 * files[i].1) as u64;
+            }
+            let (raw, wire) = st.iter().fold((0, 0), |(r, w), f| (r + f.raw, w + f.wire));
+            (st, raw, wire)
+        };
+        let (t0, mut now) = (Instant::now(), 0.0);
+        let (mut ms, mut mr, mut out) = (EtaMeter::new(), EtaMeter::new(), [vec![], vec![]]);
+        while now < end {
+            let at = t0 + Duration::from_secs_f64(now);
+            let (rx, raw, wire) = state(now * bps);
+            let (tx, _, sent) = state((now * bps + ahead).min(all));
+            let s = ms.update(at, EtaInput { done: raw, total, wire, files: &tx, in_flight: sent - wire, relay: Some(true) });
+            let r = mr.update(at, EtaInput { done: raw, total, wire, files: &rx, in_flight: 0, relay: Some(true) });
+            out[0].push((now, s, end - now));
+            out[1].push((now, r, end - now));
+            now += TICK;
+        }
+        out
+    }
+
+    /// (v0.6.4, ②) 12/26 중계 exe 그대로: 안 줄어드는 setup(6.97 MB)이 앞, 줄어드는 portable(27.86 MB)이 뒤, 작업자 4개.
+    /// v0.6.3은 실제 146초 남았을 때 37초로 떨어졌다(오차 27%, 2배 넘게 틀린 줄 8%). 앞뒤를 바꿔도, 묶음 크기가 달라도 맞아야 한다.
+    #[test]
+    fn eta_counts_each_file_when_workers_interleave() {
+        let (setup, portable) = ((6_974_411, 1.0, EST_RAW), (27_859_456, 0.256, 367));
+        for files in [[setup, portable], [portable, setup]] {
+            for run in [1, 2, 8] {
+                for (who, out) in ["보냄", "받음"].iter().zip(simulate_workers(&files, run, 46_000.0, 1_500_000.0)) {
+                    let (med, bad, n) = eta_error(&out);
+                    assert!(n > 100 && med < 0.2 && bad < 0.05, "{who} 묶음 {run} 첫 파일 {}: 가운데 {med:.2} · 2배 {bad:.2}", files[0].0);
+                    let worst = out.iter().filter(|o| o.2 > 60.0).filter_map(|o| if let Eta::Left(d) = o.1 { Some(d.as_secs_f64() / o.2) } else { None });
+                    let (lo, hi) = worst.fold((f64::MAX, 0f64), |(a, b), x| (a.min(x), b.max(x)));
+                    assert!(lo > 0.6 && hi < 1.7, "{who} 묶음 {run}: 표시÷실제 {lo:.2}~{hi:.2}");
+                }
+            }
+        }
+        // 작은 파일 289개를 섞어 보낼 때, 예상이 파일마다 ±20% 빗나가도.
+        let many: Vec<(u64, f64, u16)> = (0..289).map(|i| (100_000 + (i * 7919) % 240_000, 0.13, 145 + (i % 60) as u16)).collect();
+        for out in simulate_workers(&many, 8, 46_000.0, 500_000.0) {
+            let (med, bad, _) = eta_error(&out);
+            assert!(med < 0.15 && bad == 0.0, "289개: 가운데 {med:.2} · 2배 {bad:.2}");
+        }
+    }
+
+    /// 파일별로 센 양은 예상을 나중에 바로잡아도 남고, 확인을 받는 중이면 아직 확인 안 된 양을 따로 낸다.
+    #[test]
+    fn tally_survives_a_late_plan() {
+        let p = Progress::default();
+        let plan = |a, b| vec![PlanItem { size: 100, est: a }, PlanItem { size: 50, est: b }];
+        p.set_plan(plan(0, 300));
+        p.note_file(0, 40, 40);
+        p.note_file(1, 10, 4);
+        p.note_file(7, 1, 1); // 범위 밖은 무시
+        assert!(p.files().is_empty(), "예상을 모르면 비어 있음");
+        p.set_plan(plan(EST_RAW, 300));
+        assert_eq!(p.files(), vec![FileState { size: 100, est: EST_RAW, raw: 40, wire: 40 }, FileState { size: 50, est: 300, raw: 10, wire: 4 }]);
+        p.wire.store(44, Ordering::Relaxed);
+        assert_eq!(p.in_flight(), 0, "확인을 안 받는 전송");
+        p.confirming.store(true, Ordering::Relaxed);
+        p.confirmed_wire.store(30, Ordering::Relaxed);
+        assert_eq!(p.in_flight(), 14);
+    }
+
     /// 파일들을 차례로 보내는 흉내: 회선 `bps`(바이트/초), 청크 1 MiB(작은 파일은 파일 하나), 확인은 청크가 다 온 뒤.
     /// 파일 = (크기, 실제 회선 비율, 예상 천분율). 돌려주는 값 = (지난 시간, 표시, 실제 남은 시간).
     fn simulate(files: &[(u64, f64, u16)], bps: f64, with_plan: bool) -> (Vec<(f64, Eta, f64)>, f64) {
@@ -484,15 +658,14 @@ mod tests {
             }
         }
         let (end, total) = (t, raw);
-        let plan: Vec<PlanItem> =
-            if with_plan { files.iter().map(|&(size, _, est)| PlanItem { size, est }).collect() } else { vec![] };
         let (t0, mut m, mut out, mut k, mut now) = (Instant::now(), EtaMeter::new(), vec![], 0, 0.0);
         while now < end {
             while k < ev.len() && ev[k].0 <= now {
                 k += 1;
             }
             let (done, w) = if k == 0 { (0, 0) } else { (ev[k - 1].1, ev[k - 1].2) };
-            let e = m.update(t0 + Duration::from_secs_f64(now), EtaInput { done, total, wire: w, plan: &plan, relay: Some(true) });
+            let st = if with_plan { in_order(files, done) } else { vec![] };
+            let e = m.update(t0 + Duration::from_secs_f64(now), EtaInput { done, total, wire: w, files: &st, in_flight: 0, relay: Some(true) });
             out.push((now, e, end - now));
             now += TICK;
         }
@@ -547,10 +720,10 @@ mod tests {
     fn eta_waits_for_three_confirms() {
         let t0 = Instant::now();
         let mut m = EtaMeter::new();
-        let plan = [PlanItem { size: 100 * MIB, est: 250 }];
+        let files = |done| [FileState { size: 100 * MIB, est: 250, raw: done, wire: done / 4 }];
         let mut at = |s: f64, chunks: u64| {
             let done = chunks * MIB;
-            m.update(t0 + Duration::from_secs_f64(s), EtaInput { done, total: 100 * MIB, wire: done / 4, plan: &plan, relay: None })
+            m.update(t0 + Duration::from_secs_f64(s), EtaInput { done, total: 100 * MIB, wire: done / 4, files: &files(done), in_flight: 0, relay: None })
         };
         assert_eq!(at(0.0, 0), Eta::Calculating);
         assert_eq!(at(12.0, 1), Eta::Calculating);
@@ -565,10 +738,10 @@ mod tests {
         let t0 = Instant::now();
         let mut m = EtaMeter::new();
         let total = 40 * MIB;
-        let plan = [PlanItem { size: total, est: EST_RAW }];
+        let files = |done| [FileState { size: total, est: EST_RAW, raw: done, wire: done }];
         let mut at = |s: u64, chunks: u64| {
             let done = chunks * MIB;
-            m.update(t0 + Duration::from_secs(s), EtaInput { done, total, wire: done, plan: &plan, relay: Some(true) })
+            m.update(t0 + Duration::from_secs(s), EtaInput { done, total, wire: done, files: &files(done), in_flight: 0, relay: Some(true) })
         };
         let mut before = Eta::Unknown;
         for s in 0..=100 {
@@ -587,19 +760,19 @@ mod tests {
         let t0 = Instant::now();
         let mut m = EtaMeter::new();
         let total = 2000 * MIB;
-        let plan = [PlanItem { size: total, est: EST_RAW }];
+        let files = |done| [FileState { size: total, est: EST_RAW, raw: done, wire: done }];
         let mut done = 0;
         let mut now = 0.0;
         for _ in 0..200 {
             now += TICK;
             done += 25_000; // 50 KB/s
-            m.update(t0 + Duration::from_secs_f64(now), EtaInput { done, total, wire: done, plan: &plan, relay: Some(true) });
+            m.update(t0 + Duration::from_secs_f64(now), EtaInput { done, total, wire: done, files: &files(done), in_flight: 0, relay: Some(true) });
         }
         let mut last = Eta::Unknown;
         for i in 0..12 {
             now += TICK;
             done += 5_000_000; // 10 MB/s
-            last = m.update(t0 + Duration::from_secs_f64(now), EtaInput { done, total, wire: done, plan: &plan, relay: Some(false) });
+            last = m.update(t0 + Duration::from_secs_f64(now), EtaInput { done, total, wire: done, files: &files(done), in_flight: 0, relay: Some(false) });
             if i == 0 {
                 assert_eq!(last, Eta::Calculating, "바뀐 직후에는 다시 계산 중");
             }
@@ -614,9 +787,9 @@ mod tests {
     fn plan_needs_every_estimate() {
         let p = Progress::default();
         p.set_plan(vec![PlanItem { size: 10, est: 300 }, PlanItem { size: 10, est: 0 }]);
-        assert!(p.plan().is_empty());
+        assert!(p.files().is_empty());
         p.set_plan(vec![PlanItem { size: 10, est: 300 }, PlanItem { size: 0, est: 0 }, PlanItem { size: 5, est: u16::MAX }]);
-        assert_eq!(p.plan().iter().map(|i| i.est).collect::<Vec<_>>(), vec![300, 1, EST_RAW]);
+        assert_eq!(p.files().iter().map(|i| i.est).collect::<Vec<_>>(), vec![300, 1, EST_RAW]);
     }
 
     /// 중계 세트 2 흉내: 1 MiB 청크가 들쭉날쭉(0.4~2.6초 간격)으로 확인돼도 끝나는 예상 시각이 거의 안 흔들린다.
@@ -642,7 +815,7 @@ mod tests {
             }
             let done = if k == 0 { 0 } else { events[k - 1].1 };
             let at = t0 + Duration::from_secs_f64(now);
-            match em.update(at, EtaInput { done, total, wire: done, plan: &[], relay: None }) {
+            match em.update(at, EtaInput { done, total, wire: done, files: &[], in_flight: 0, relay: None }) {
                 Eta::Calculating => calc_seen = true,
                 Eta::Left(e) if now > 30.0 && now < end - 20.0 => v.push(e.as_secs_f64() + now),
                 _ => {}
@@ -662,7 +835,7 @@ mod tests {
         for i in 0..=10u64 {
             let at = t0 + Duration::from_millis(250 * i);
             let done = i * 10 * MIB;
-            if let Eta::Left(e) = em.update(at, EtaInput { done, total: 1000 * MIB, wire: done, plan: &[], relay: Some(false) }) {
+            if let Eta::Left(e) = em.update(at, EtaInput { done, total: 1000 * MIB, wire: done, files: &[], in_flight: 0, relay: Some(false) }) {
                 got = Some((i, e));
                 break;
             }

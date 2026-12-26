@@ -822,8 +822,13 @@ async fn send_inner(conn: &Connection, files: Arc<Vec<LocalFile>>, progress: Arc
     // (v0.6.0, C29) QUIC에 넘긴 회선 바이트(쓰기 직전에 더함)와 중계 상한 때문에 기다린 시간(µs).
     let queued = Arc::new(AtomicU64::new(0));
     let gate_us = Arc::new(AtomicU64::new(0));
+    // 파일 번호 → 남은 시간 계산용 순서 (`set_plan`에 넣은 = 받는 쪽이 고른 파일만).
+    let mut plan_idx = vec![usize::MAX; files.len()];
+    accepted.iter().enumerate().for_each(|(k, &i)| plan_idx[i] = k);
+    let plan_idx = Arc::new(plan_idx);
     let mut workers = JoinSet::new();
     for _ in 0..offer.data_streams {
+        let plan_idx = plan_idx.clone();
         let ctrl = ctrl.clone();
         let skip = skip.clone();
         let pacer = pacer.clone();
@@ -1009,6 +1014,7 @@ async fn send_inner(conn: &Connection, files: Arc<Vec<LocalFile>>, progress: Arc
                     }
                     progress.done.fetch_add(len, Ordering::Relaxed);
                     progress.wire.fetch_add(wire as u64, Ordering::Relaxed);
+                    progress.note_file(plan_idx[fi], len, wire as u64);
                 }
             }
             stream.finish().context("데이터 스트림을 닫지 못했어요")?;
@@ -2524,6 +2530,7 @@ where
                 }
                 progress.done.fetch_add(want, Ordering::Relaxed);
                 progress.wire.fetch_add(wire, Ordering::Relaxed);
+                progress.note_file(rf.idx, want, wire);
                 {
                     let mut st = rstats.lock().expect("stats");
                     st.add(codec_name(codec), want, wire);

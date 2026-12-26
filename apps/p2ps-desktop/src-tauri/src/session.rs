@@ -418,7 +418,7 @@ fn spawn_ticker(
             let (eta, eta_calc) = match phase {
                 Phase::Transferring if total >= 1_000_000 => {
                     let relay = path.map(|k| k == PathKind::Relay);
-                    let left = eta_meter.update(now, EtaInput { done, total, wire: progress.wire(), plan: &progress.plan(), relay });
+                    let left = eta_meter.update(now, EtaInput { done, total, wire: progress.wire(), files: &progress.files(), in_flight: progress.in_flight(), relay });
                     // (v0.6.3, ⑤) 2초마다 진행 줄을 로그에도 남긴다 (CLI와 같은 모양). 앱 로그에는 진행률·남은 시간이
                     // 하나도 없어서 받는 쪽 화면의 남은 시간이 맞았는지 나중에 볼 수 없었다.
                     if tick.is_multiple_of(4) {

@@ -421,7 +421,7 @@ fn spawn_progress(
                     // 첫 확인 전에도 재기 시작한다 (속도는 "보내기 시작한 때"부터의 평균이 바탕).
                     let (now, wire) = (Instant::now(), progress.wire());
                     let relay = path.map(|k| k == PathKind::Relay);
-                    let left = eta_meter.update(now, EtaInput { done, total, wire, plan: &progress.plan(), relay });
+                    let left = eta_meter.update(now, EtaInput { done, total, wire, files: &progress.files(), in_flight: progress.in_flight(), relay });
                     let (speed, wire_speed) = (meter.sample(now, done), wire_meter.sample(now, wire));
                     moving_text(speed, wire_speed, left, progress.wire_before_confirm(), progress.sent_and_confirmed())
                 }
