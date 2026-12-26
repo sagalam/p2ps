@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::oneshot;
 
+use crate::connect::{self, Fail};
 use crate::state::{self, App};
 
 /// 신뢰 기간 (U16).
@@ -144,8 +145,11 @@ async fn request_inner(app: &AppHandle, ep: &Endpoint, id: EndpointId, name_hint
 
     let conn = match tokio::time::timeout(CONNECT_TIMEOUT, ep.connect(peer_addr(app, id), ALPN_TRUST)).await {
         Ok(Ok(c)) => c,
-        Ok(Err(e)) => return Err(format!("상대 PC에 연결하지 못했어요. 상대 P2PS가 켜져 있는지 확인해 주세요. ({e})")),
-        Err(_) => return Err("상대 PC에 연결하지 못했어요 (25초). 상대 P2PS가 켜져 있는지 확인해 주세요.".into()),
+        Ok(Err(e)) => {
+            st.nearby.log(&format!("신뢰 신청: 연결 오류 원문: {e:#}"));
+            return Err(connect::message((&e).into(), st.mode, false));
+        }
+        Err(_) => return Err(connect::message(Fail::Timeout, st.mode, false)),
     };
     let (mut tx, mut rx) = conn.open_bi().await.map_err(|e| format!("연결이 끊겼어요: {e}"))?;
     let (_, app_name) = my_hello();

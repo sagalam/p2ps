@@ -215,6 +215,8 @@ async fn watch_status(app: AppHandle, ep: Endpoint) {
 /// 개발자 옵션의 [지금 다시 시작] (v0.6.3-1): 엔드포인트를 닫고 같은 인자로 다시 켠다.
 pub async fn restart(app: AppHandle) {
     close_network(&app).await;
+    // 다시 켜진 P2PS가 창을 맨 앞으로 부르게 표시를 남긴다 (v0.6.4).
+    crate::shell::mark_restart(&app.state::<App>().data_dir);
     // 이벤트 루프가 끝난 뒤 다시 켜야 "앱은 하나만" 잠금이 먼저 풀린다.
     app.request_restart();
 }

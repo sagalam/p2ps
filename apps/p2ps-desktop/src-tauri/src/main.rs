@@ -7,6 +7,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod bench;
+mod connect;
 mod engine;
 mod nearby;
 mod prefs;
@@ -549,11 +550,7 @@ fn main() {
     // 아이콘을 두 번 눌러도 창 하나만 (같은 기기 키로 둘이 뜨면 연결이 엉킨다). 임시 키로 켠 시험용 창은 예외.
     if !temp_key {
         builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            if let Some(w) = app.get_webview_window("main") {
-                let _ = w.unminimize();
-                let _ = w.show();
-                let _ = w.set_focus();
-            }
+            shell::show_main(app);
         }));
     }
     builder
@@ -613,6 +610,10 @@ fn main() {
                 if let Some(img) = w.theme().ok().and_then(theme_icon) {
                     let _ = w.set_icon(img);
                 }
+            }
+            // (v0.6.4) [지금 다시 시작]으로 켜졌으면 창을 맨 앞으로.
+            if shell::take_restarted(&app.state::<App>().data_dir) {
+                shell::bring_to_front(app.handle());
             }
             Ok(())
         })

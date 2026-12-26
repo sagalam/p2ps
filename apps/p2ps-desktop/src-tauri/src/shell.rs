@@ -1,6 +1,8 @@
 //! 창 밖 동작 (v0.4.0): 시스템 트레이, Windows 알림, 창 다시 띄우기.
 
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use serde::Serialize;
 use tauri::menu::{Menu, MenuItem};
@@ -20,6 +22,40 @@ pub fn show_main(app: &AppHandle) {
         let _ = w.show();
         let _ = w.set_focus();
     }
+}
+
+/// [지금 다시 시작] 표시 파일. 안에는 다시 시작한 때(유닉스 초).
+const RESTART_MARK: &str = "restarted";
+/// 이보다 오래된 표시는 무시한다 (다시 켜지지 못했다가 나중에 직접 켠 경우).
+const RESTART_FRESH_SECS: i64 = 30;
+
+/// 다시 시작하기 직전에 부른다.
+pub fn mark_restart(data_dir: &Path) {
+    let _ = std::fs::write(data_dir.join(RESTART_MARK), crate::trust::now().to_string());
+}
+
+/// 방금 [지금 다시 시작]으로 켜졌는지. 표시는 한 번 보고 지운다.
+pub fn take_restarted(data_dir: &Path) -> bool {
+    let p = data_dir.join(RESTART_MARK);
+    let Ok(s) = std::fs::read_to_string(&p) else { return false };
+    let _ = std::fs::remove_file(&p);
+    s.trim().parse::<i64>().is_ok_and(|t| (0..=RESTART_FRESH_SECS).contains(&(crate::trust::now() - t)))
+}
+
+/// 창을 맨 앞으로 (v0.6.4). Windows는 뒤에서 켜진 프로그램이 포커스를 가져가는 것을 막기도 해서, 잠깐 "항상 위"로 올렸다가
+/// 푼다 — 포커스를 못 얻어도 창은 다른 창 위에 보인다.
+pub fn bring_to_front(app: &AppHandle) {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        // 앞의 P2PS가 완전히 꺼지고 새 창이 그려진 뒤에.
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let Some(w) = app.get_webview_window("main") else { return };
+        let _ = w.set_always_on_top(true);
+        show_main(&app);
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let _ = w.set_always_on_top(false);
+        let _ = w.set_focus();
+    });
 }
 
 /// 창이 보이고 앞에 있는지 (알림을 띄울지 정할 때).
@@ -163,3 +199,24 @@ fn notify_now(app: &AppHandle, title: &str, body: &str) {
 
 #[cfg(not(windows))]
 fn notify_now(_app: &AppHandle, _title: &str, _body: &str) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restart_mark_is_used_once_and_expires() {
+        let dir = std::env::temp_dir().join(format!("p2ps-mark-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(!take_restarted(&dir), "표시 없음");
+        mark_restart(&dir);
+        assert!(take_restarted(&dir));
+        assert!(!take_restarted(&dir), "한 번만");
+        std::fs::write(dir.join(RESTART_MARK), (crate::trust::now() - 120).to_string()).unwrap();
+        assert!(!take_restarted(&dir), "오래된 표시");
+        assert!(!dir.join(RESTART_MARK).exists());
+        std::fs::write(dir.join(RESTART_MARK), "깨진 값").unwrap();
+        assert!(!take_restarted(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

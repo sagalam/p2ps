@@ -22,6 +22,7 @@ use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::{mpsc, oneshot};
 
+use crate::connect::{self, Fail};
 use crate::records::{self, PathStep, Peer, RecFile, Record};
 use crate::slog::SessionLog;
 use crate::state::{self, App, Role};
@@ -776,8 +777,11 @@ async fn push_connect(app: &AppHandle, id: u64, ep: &Endpoint, target_hex: &str,
     emit(app, "send:pushing", PushingEv { id, handle: state::handle(&name, target_hex), code, trusted: trusted.is_some() });
     match tokio::time::timeout(Duration::from_secs(25), crate::prefs::connect(app, ep, addr, p2ps_core::ALPN_PUSH)).await {
         Ok(Ok(c)) => Ok(c),
-        Ok(Err(e)) => Err(format!("상대 PC에 연결하지 못했어요. 상대 P2PS가 켜져 있는지 확인해 주세요. ({e})")),
-        Err(_) => Err("상대 PC에 연결하지 못했어요 (25초). 상대 P2PS가 켜져 있는지, 같은 네트워크인지 확인해 주세요.".into()),
+        Ok(Err(e)) => {
+            log.line(&format!("연결 오류 원문: {e:#}"));
+            Err(connect::message((&e).into(), st.mode, true))
+        }
+        Err(_) => Err(connect::message(Fail::Timeout, st.mode, true)),
     }
 }
 

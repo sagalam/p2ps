@@ -23,6 +23,7 @@ use p2ps_core::transfer::Pacer;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager};
 
+use crate::connect::{self, Fail};
 use crate::prefs::{self, Cc, Xfer};
 use crate::state::{self, App};
 
@@ -123,12 +124,12 @@ fn noise() -> Arc<Vec<u8>> {
     Arc::new(v)
 }
 
-fn friendly_connect_error(e: &str) -> String {
+fn friendly_connect_error(e: &str, why: Fail, mode: net::NetMode) -> String {
     let l = e.to_lowercase();
     if l.contains("alpn") || l.contains("application protocol") || l.contains("no_application_protocol") {
         "상대 P2PS가 속도 시험을 지원하지 않아요 (데스크톱 앱 v0.4.0 이상끼리만 돼요).".into()
     } else {
-        format!("상대 PC에 연결하지 못했어요. 상대 P2PS가 켜져 있는지 확인해 주세요. ({e})")
+        connect::message(why, mode, false)
     }
 }
 
@@ -190,8 +191,11 @@ pub async fn run(app: &AppHandle, ep: &Endpoint, peer_hex: &str, max_bytes: u64,
 
     let conn = match tokio::time::timeout(CONNECT_TIMEOUT, prefs::connect_with(ep, addr, p2ps_core::ALPN_BENCH, x)).await {
         Ok(Ok(c)) => c,
-        Ok(Err(e)) => return Err(friendly_connect_error(&e.to_string())),
-        Err(_) => return Err("상대 PC에 연결하지 못했어요 (25초). 상대 P2PS가 켜져 있는지 확인해 주세요.".into()),
+        Ok(Err(e)) => {
+            st.nearby.log(&format!("속도 시험: 연결 오류 원문: {e:#}"));
+            return Err(friendly_connect_error(&e.to_string(), (&e).into(), st.mode));
+        }
+        Err(_) => return Err(connect::message(Fail::Timeout, st.mode, false)),
     };
     let r = run_on(app, &conn, &handle, max_bytes, max_secs, x).await;
     conn.close(net::CLOSE_OK, b"bench done");
@@ -423,7 +427,7 @@ mod tests {
 
     #[test]
     fn friendly_errors() {
-        assert!(friendly_connect_error("peer doesn't support any known protocol: no application protocol").contains("v0.4.0"));
-        assert!(friendly_connect_error("timed out").contains("연결하지 못했어요"));
+        assert!(friendly_connect_error("peer doesn't support any known protocol: no application protocol", Fail::Other, net::NetMode::Normal).contains("v0.4.0"));
+        assert!(friendly_connect_error("timed out", Fail::Other, net::NetMode::Normal).contains("연결하지 못했어요"));
     }
 }
