@@ -143,6 +143,28 @@ pub fn is_lan_ip(ip: IpAddr) -> bool {
     }
 }
 
+/// 주소들 가운데 사설 LAN IPv4만, 겹치지 않게 순서대로 (v0.6.4). 루프백·VPN(100.64/10)·공인 주소는 뺀다.
+pub fn lan_v4_of(addrs: impl IntoIterator<Item = IpAddr>) -> Vec<std::net::Ipv4Addr> {
+    let mut v: Vec<std::net::Ipv4Addr> = addrs
+        .into_iter()
+        .filter_map(|ip| match ip {
+            IpAddr::V4(v4) => Some(v4),
+            IpAddr::V6(v6) => v6.to_ipv4_mapped(),
+        })
+        .filter(|v4| is_lan_ip(IpAddr::V4(*v4)) && !v4.is_loopback())
+        .collect();
+    v.sort_unstable();
+    v.dedup();
+    v
+}
+
+/// 이 PC가 LAN에 붙어 있는 IPv4 주소들 = 주변 기기 알림(mDNS)을 보내고 들을 어댑터 (v0.6.4).
+///
+/// 운영체제가 고른 어댑터 하나만 쓰면, 모바일 핫스팟을 켠 노트북은 알림이 핫스팟 쪽으로만 나가 같은 공유기의 PC가 못 본다.
+pub fn lan_v4(ep: &Endpoint) -> Vec<std::net::Ipv4Addr> {
+    lan_v4_of(ep.addr().ip_addrs().map(|a| a.ip()))
+}
+
 /// `100.64.0.0/10` (통신사 공유 주소 CGNAT). Tailscale, Cloudflare WARP(Zero Trust) 같은
 /// VPN도 이 대역을 가상 주소로 쓴다.
 pub fn is_shared_or_vpn_ip(ip: IpAddr) -> bool {
@@ -314,6 +336,16 @@ mod tests {
             assert!(!is_lan_ip(ip.parse().unwrap()), "{ip}");
         }
         assert!(is_lan_ip("::ffff:192.168.1.1".parse().unwrap()));
+    }
+
+    #[test]
+    fn lan_v4_keeps_every_lan_adapter_once() {
+        let ips = ["192.168.137.1", "127.0.0.1", "192.168.0.7", "100.101.1.2", "8.8.8.8", "fe80::1", "192.168.0.7", "10.0.0.2", "169.254.3.4"];
+        let got = lan_v4_of(ips.iter().map(|s| s.parse().unwrap()));
+        let want: Vec<std::net::Ipv4Addr> =
+            ["10.0.0.2", "169.254.3.4", "192.168.0.7", "192.168.137.1"].iter().map(|s| s.parse().unwrap()).collect();
+        assert_eq!(got, want, "핫스팟과 Wi-Fi 둘 다, 루프백·VPN·공인·IPv6는 빼고, 한 번씩");
+        assert!(lan_v4_of([]).is_empty());
     }
 
     #[test]

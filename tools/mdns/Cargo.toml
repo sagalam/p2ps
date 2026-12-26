@@ -1,0 +1,19 @@
+# 주변 기기(mDNS) 두 PC 흉내용 작은 프로그램. 워크스페이스에 들어가지 않는다 (tools/mdns/run.sh가 빌드한다).
+[package]
+name = "p2ps-mdns-sim"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+p2ps-core = { path = "../../crates/p2ps-core" }
+iroh = { version = "=1.6.0", features = ["unstable-net-report"] }
+iroh-mdns-address-lookup = "0.6.1"
+n0-future = "0.3"
+tokio = { version = "1", features = ["full"] }
+
+[patch.crates-io]
+iroh-mdns-address-lookup = { path = "../../vendor/iroh-mdns-address-lookup" }
+swarm-discovery = { path = "../../vendor/swarm-discovery" }
+
+[workspace]

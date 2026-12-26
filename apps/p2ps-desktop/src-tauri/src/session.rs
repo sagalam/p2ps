@@ -768,7 +768,11 @@ async fn push_connect(app: &AppHandle, id: u64, ep: &Endpoint, target_hex: &str,
         .or_else(|| st.known_name(target_hex))
         .unwrap_or_default();
     let code = confirm::format_code(confirm::confirm_code(ep.id().as_bytes(), target.as_bytes()));
-    log.line(&format!("밀어 보내기: {target} ({}) / 확인 코드 {code} / 주변에서 본 주소 {addrs:?}", if trusted.is_some() { "신뢰하는 기기" } else { "주변 기기" }));
+    log.line(&format!(
+        "밀어 보내기: {target} ({}) / 확인 코드 {code} / 주변에서 본 주소 {addrs:?} / 탐색 어댑터 {}개",
+        if trusted.is_some() { "신뢰하는 기기" } else { "주변 기기" },
+        st.nearby.open_interfaces()
+    ));
     emit(app, "send:pushing", PushingEv { id, handle: state::handle(&name, target_hex), code, trusted: trusted.is_some() });
     match tokio::time::timeout(Duration::from_secs(25), crate::prefs::connect(app, ep, addr, p2ps_core::ALPN_PUSH)).await {
         Ok(Ok(c)) => Ok(c),

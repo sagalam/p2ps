@@ -18,3 +18,6 @@ Thumbs.db
 
 # Tauri가 빌드할 때 만드는 스키마
 apps/p2ps-desktop/src-tauri/gen/
+
+# 두 PC 흉내(tools/mdns)는 저장소의 Cargo.lock을 복사해 쓴다
+/tools/mdns/Cargo.lock
