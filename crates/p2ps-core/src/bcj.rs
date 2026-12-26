@@ -100,6 +100,11 @@ pub fn decode(data: &mut [u8], ip: u64) {
     convert(data, ip as u32, false);
 }
 
+/// 앞부분만 보고 판정할 때 이만큼이면 된다.
+pub fn head_len() -> usize {
+    PE_HEAD_BYTES
+}
+
 /// 파일 앞부분이 x86·x64 PE(Windows 실행 파일·DLL)인지: `MZ` → `e_lfanew`(0x3C) → `PE\0\0` → machine
 /// `0x8664`(x64) 또는 `0x14c`(x86). ARM64(`0xAA64`) 등은 x86 필터로 이득이 없어 뺀다.
 pub fn is_x86_pe(head: &[u8]) -> bool {
@@ -116,8 +121,15 @@ pub fn is_x86_pe(head: &[u8]) -> bool {
 
 /// 파일을 열어 앞부분으로 [`is_x86_pe`]를 판정한다. 못 읽으면 `false`.
 pub fn file_is_x86_pe(path: &std::path::Path) -> bool {
+    crate::testsw::open_source(path).is_ok_and(open_file_is_x86_pe)
+}
+
+/// 이미 연 파일로 판정한다 (v0.6.4). 읽는 위치를 처음으로 옮긴다. 못 읽으면 `false`.
+pub fn open_file_is_x86_pe(mut f: impl std::io::Read + std::io::Seek) -> bool {
     use std::io::Read;
-    let Ok(f) = std::fs::File::open(path) else { return false };
+    if f.rewind().is_err() {
+        return false;
+    }
     let mut head = Vec::with_capacity(PE_HEAD_BYTES);
     if f.take(PE_HEAD_BYTES as u64).read_to_end(&mut head).is_err() {
         return false;

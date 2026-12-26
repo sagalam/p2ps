@@ -26,7 +26,7 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -43,7 +43,7 @@ pub use crate::progress::{Phase, Progress};
 use crate::proto::{
     self, Accept, ChunkHeader, Done, ERR_FILE_CHANGED, ErrorMsg, FileEntry, FrameType, Hello, Offer, Verified,
 };
-use crate::sanitize;
+use crate::{sanitize, testsw};
 
 /// 데이터 스트림 개수 [제안]. 2단계 벤치로 다시 정한다 (§9.2).
 pub const DEFAULT_DATA_STREAMS: u32 = 4;
@@ -800,22 +800,11 @@ async fn send_inner(conn: &Connection, files: Arc<Vec<LocalFile>>, progress: Arc
         }
     }));
     // (v0.6.2) 파일마다 x86 필터를 쓸지: 상대가 `bcj-x86`을 되돌릴 수 있고 압축하는 전송이면, PE(x86·x64) 파일만.
-    // 파일 앞 4 KiB만 읽으므로 파일이 많아도 금방 끝난다.
+    // (v0.6.4, ③) 작업자가 그 파일을 처음 읽을 때 판정한다. 전에는 보내기 전에 모든 파일을 하나씩 열어 봐서, 파일 289개를
+    // 처음 보내면 2초 넘게 아무것도 안 갔다(Windows 백신이 처음 여는 파일을 검사 — 12/26 실측 3.31초 vs 두 번째 1.26초).
     let bcj_on = compressing && peer.caps.iter().any(|c| c == bcj::CAP_BCJ_X86) && !bcj::test_disabled();
-    let pe: Arc<Vec<bool>> = Arc::new(if bcj_on {
-        let (files, accepted) = (files.clone(), accepted.clone());
-        tokio::task::spawn_blocking(move || {
-            let mut v = vec![false; files.len()];
-            for i in accepted {
-                v[i] = bcj::file_is_x86_pe(&files[i].path);
-            }
-            v
-        })
-        .await
-        .unwrap_or_default()
-    } else {
-        vec![]
-    });
+    let (pe, warmed) = take_warm(key, files.len());
+    let warm_note = bcj_on.then(|| format!("미리 열어 둔 파일 {warmed}/{}개 (나머지는 보내면서 작업자가 나눠 엶)", files.len()));
     // 파일마다: 압축해도 연달아 안 줄면(사진·영상·ZIP) 그 파일은 원본으로 보낸다.
     let skip: Arc<Vec<AtomicU8>> = Arc::new((0..files.len()).map(|_| AtomicU8::new(0)).collect());
     let sclock = Arc::new(SendClock::default());
@@ -868,13 +857,19 @@ async fn send_inner(conn: &Connection, files: Arc<Vec<LocalFile>>, progress: Arc
                         }
                     };
                     let enc_in = if tried.is_stream() { enc.take() } else { None };
-                    let filt = tried != Codec::Raw && pe.get(fi).copied().unwrap_or(false);
+                    let pe = (tried != Codec::Raw && bcj_on).then(|| pe.clone());
                     let (job, enc_back) = tokio::task::spawn_blocking(move || -> Result<(Prepared, Option<compress::StreamEnc>)> {
                         let t = Instant::now();
-                        let mut f = File::open(&path).with_context(|| format!("파일을 열 수 없어요: {}", path.display()))?;
+                        let mut f = testsw::open_source(&path).with_context(|| format!("파일을 열 수 없어요: {}", path.display()))?;
                         f.seek(SeekFrom::Start(offset))?;
                         let mut buf = vec![0u8; len as usize];
                         f.read_exact(&mut buf).context("파일을 읽는 중에 끝에 닿았어요(보내는 중에 파일이 바뀌었을 수 있어요)")?;
+                        let filt = pe.is_some_and(|pe| {
+                            *pe[fi].get_or_init(|| match offset {
+                                0 => bcj::is_x86_pe(&buf[..buf.len().min(bcj::head_len())]),
+                                _ => bcj::open_file_is_x86_pe(&f),
+                            })
+                        });
                         let read_secs = t.elapsed().as_secs_f64();
                         // 해시는 원본으로 (루트 해시·검증은 압축과 무관).
                         let t = Instant::now();
@@ -1074,7 +1069,7 @@ async fn send_inner(conn: &Connection, files: Arc<Vec<LocalFile>>, progress: Arc
             st.wide_files = wide_files;
             st.rx_progress = peer_confirms;
             st.gate_wait_secs = gate_us.load(Ordering::Relaxed) as f64 / 1e6;
-            st.log.splice(0..0, est_note);
+            st.log.splice(0..0, est_note.into_iter().chain(warm_note));
             report.compress = Some(st);
         }
     }
@@ -1296,6 +1291,7 @@ pub fn prewarm_probe(files: Arc<Vec<LocalFile>>) {
     }
     let key = probe_key(&files);
     if compress::mode() != Mode::Auto || cached_probe(key).is_some() || probe_pending(key) {
+        warm_files(files.clone(), key);
         start_estimates(files, key);
         return;
     }
@@ -1308,8 +1304,74 @@ pub fn prewarm_probe(files: Arc<Vec<LocalFile>>) {
                 *p = None;
             }
         }
+        // 코덱 재기가 끝난 뒤에 (CPU를 나눠 쓰면 속도가 낮게 재진다).
+        warm_files(files.clone(), key);
         start_estimates(files, key);
     });
+}
+
+// ───────────────────────── 미리 열어 두기 (v0.6.4, ③) ─────────────────────────
+
+/// 파일별 "x86 실행 파일인지". 비어 있으면 아직 안 봄 → 처음 읽는 작업자가 채운다.
+type PeMap = Arc<Vec<OnceLock<bool>>>;
+
+/// 파일을 고른 뒤 백그라운드에서 한 번씩 열어 본 결과. 가장 최근에 고른 목록 하나만 둔다.
+struct Warm {
+    key: u64,
+    at: Instant,
+    pe: PeMap,
+    stop: Arc<AtomicBool>,
+}
+
+static WARM: Mutex<Option<Warm>> = Mutex::new(None);
+/// 같이 여는 개수와 시간 상한.
+const WARM_THREADS: usize = 4;
+const WARM_BUDGET: Duration = Duration::from_secs(10);
+/// 같은 파일을 다시 골랐을 때, 이만큼 지났으면 다시 열어 본다 (백신이 검사 결과를 잊었을 수 있음).
+const WARM_AGAIN: Duration = Duration::from_secs(60);
+
+/// 고른 파일을 백그라운드에서 한 번씩 열어 앞부분을 읽는다. Windows에서는 처음 여는 파일마다 백신 검사로 몇 ms씩 걸려서,
+/// 받는 기기를 고르는 동안 미리 치러 둔다. 겸사겸사 실행 파일인지도 본다. 파일 내용은 바꾸지 않는다.
+fn warm_files(files: Arc<Vec<LocalFile>>, key: u64) {
+    let (pe, stop) = {
+        let mut g = WARM.lock().expect("warm");
+        let pe: PeMap = match g.as_ref() {
+            Some(w) if w.key == key && w.at.elapsed() < WARM_AGAIN => return,
+            Some(w) if w.key == key => w.pe.clone(),
+            _ => Arc::new((0..files.len()).map(|_| OnceLock::new()).collect()),
+        };
+        if let Some(old) = g.as_ref() {
+            old.stop.store(true, Ordering::Relaxed);
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        *g = Some(Warm { key, at: Instant::now(), pe: pe.clone(), stop: stop.clone() });
+        (pe, stop)
+    };
+    let next = Arc::new(AtomicU64::new(0));
+    let t = Instant::now();
+    for _ in 0..WARM_THREADS.min(files.len()) {
+        let (files, pe, stop, next) = (files.clone(), pe.clone(), stop.clone(), next.clone());
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) && t.elapsed() < WARM_BUDGET {
+                let i = next.fetch_add(1, Ordering::Relaxed) as usize;
+                let Some(f) = files.get(i) else { break };
+                // 못 열면 비워 둔다: 보낼 때 작업자가 제대로 된 오류를 낸다.
+                if let Ok(f) = testsw::open_source(&f.path) {
+                    let v = bcj::open_file_is_x86_pe(f);
+                    let _ = pe[i].set(v);
+                }
+            }
+        });
+    }
+}
+
+/// 보내기 시작: 미리 열기를 멈추고(남은 파일은 작업자 4개가 나눠 연다) 지금까지 본 것과 그 개수를 넘겨받는다.
+fn take_warm(key: u64, n: usize) -> (PeMap, usize) {
+    if let Some(w) = WARM.lock().expect("warm").as_ref().filter(|w| w.key == key && w.pe.len() == n) {
+        w.stop.store(true, Ordering::Relaxed);
+        return (w.pe.clone(), w.pe.iter().filter(|p| p.get().is_some()).count());
+    }
+    (Arc::new((0..n).map(|_| OnceLock::new()).collect()), 0)
 }
 
 // ───────────────────────── 예상 회선 비율 (v0.6.3, ①) ─────────────────────────
@@ -1370,7 +1432,7 @@ fn start_estimates(files: Arc<Vec<LocalFile>>, key: u64) {
 /// 파일 하나: 처음·1/3·2/3에서 128 KiB씩 zstd 3으로 줄여 본다.
 fn estimate_file(lf: &LocalFile) -> Option<u16> {
     let (size, spot) = (lf.entry.size, compress::PROBE_BYTES as u64);
-    let mut f = File::open(&lf.path).ok()?;
+    let mut f = testsw::open_source(&lf.path).ok()?;
     let (mut orig, mut packed) = (0usize, 0usize);
     for k in 0..compress::PROBE_SPOTS as u64 {
         let off = (size * k / compress::PROBE_SPOTS as u64).min(size.saturating_sub(spot));
@@ -1447,7 +1509,7 @@ fn read_probe_spots(paths: &[PathBuf], sizes: &[u64]) -> Option<Vec<Vec<u8>>> {
     let mut out = Vec::new();
     let mut pe: HashMap<usize, bool> = HashMap::new();
     for (fi, start, len) in compress::probe_spots(sizes) {
-        let mut f = File::open(&paths[fi]).ok()?;
+        let mut f = testsw::open_source(&paths[fi]).ok()?;
         f.seek(SeekFrom::Start(start)).ok()?;
         let mut buf = vec![0u8; len];
         f.read_exact(&mut buf).ok()?;
@@ -1560,7 +1622,7 @@ fn widen_plan(files: &[LocalFile]) -> Vec<bool> {
             if !wide_candidate(&lf.entry) || t.elapsed() > Duration::from_millis(300) {
                 return false;
             }
-            let Ok(mut f) = File::open(&lf.path) else { return false };
+            let Ok(mut f) = testsw::open_source(&lf.path) else { return false };
             let (mut orig, mut packed) = (0usize, 0usize);
             for k in 1..=2u64 {
                 let off = lf.entry.size * k / 3;
@@ -2739,6 +2801,41 @@ mod write_tests {
         }
         // 이름 바꾸기 전에 닫았으므로 바로 바꿀 수 있어야 한다 (Windows)
         std::fs::rename(&path, dir.path().join("x.bin")).unwrap();
+    }
+
+    /// (v0.6.4, ③) 고른 뒤 미리 열어 두면 실행 파일인지까지 알고, 보내기 시작하면 멈추고, 다른 파일이면 쓰지 않는다.
+    #[test]
+    fn warm_files_then_take() {
+        let dir = std::env::temp_dir().join(format!("p2ps-warm-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut exe = vec![0u8; 0x200];
+        exe[..2].copy_from_slice(b"MZ");
+        exe[0x3C] = 0x80;
+        exe[0x80..0x84].copy_from_slice(b"PE\0\0");
+        exe[0x84..0x86].copy_from_slice(&0x8664u16.to_le_bytes());
+        std::fs::write(dir.join("a.exe"), &exe).unwrap();
+        for i in 0..20 {
+            std::fs::write(dir.join(format!("t{i}.txt")), format!("text {i}")).unwrap();
+        }
+        let mut paths: Vec<PathBuf> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).collect();
+        paths.sort();
+        let files = Arc::new(prepare_files(&paths).unwrap());
+        let key = probe_key(&files);
+        assert_eq!(take_warm(key, files.len()).1, 0, "아직 안 엶");
+        warm_files(files.clone(), key);
+        let t = Instant::now();
+        while WARM.lock().unwrap().as_ref().unwrap().pe.iter().any(|p| p.get().is_none()) {
+            assert!(t.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let (pe, n) = take_warm(key, files.len());
+        assert_eq!(n, 21);
+        for (f, p) in files.iter().zip(pe.iter()) {
+            assert_eq!(*p.get().unwrap(), f.path.ends_with("a.exe"), "{:?}", f.path);
+        }
+        assert!(WARM.lock().unwrap().as_ref().unwrap().stop.load(Ordering::Relaxed), "보내기 시작하면 멈춤");
+        assert_eq!(take_warm(key ^ 1, files.len()).1, 0, "다른 파일 목록");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// (v0.6.3, ①) 파일별 예상 비율: 텍스트는 줄고 무작위는 안 줄어듦. 못 잰 파일은 확장자 평균 → 전체 평균.

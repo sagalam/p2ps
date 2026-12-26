@@ -39,6 +39,18 @@ pub fn on(name: &str) -> bool {
     (from_env() | FROM_APP.load(Ordering::Relaxed)) & mask([name].into_iter()) != 0
 }
 
+/// 보낼 파일을 연다. 시험용 `P2PS_TEST_SLOW_OPEN_MS=7`이면 파일마다 **처음 열 때만** 그만큼 늦춘다 (v0.6.4) —
+/// Windows에서 처음 여는 파일은 백신 검사 때문에 몇 ms씩 걸리는 것을 리눅스에서 흉내 낸다.
+pub(crate) fn open_source(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    static DELAY: OnceLock<u64> = OnceLock::new();
+    static SEEN: std::sync::Mutex<std::collections::BTreeSet<std::path::PathBuf>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+    let ms = *DELAY.get_or_init(|| std::env::var("P2PS_TEST_SLOW_OPEN_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(0));
+    if ms > 0 && SEEN.lock().expect("seen").insert(path.to_path_buf()) {
+        std::thread::sleep(std::time::Duration::from_millis(ms));
+    }
+    std::fs::File::open(path)
+}
+
 /// 로그 한 줄: `시험 스위치: NO_FAST_SWITCH, NO_BCJ`. 하나도 안 켰으면 `None` (줄을 쓰지 않는다).
 pub fn describe() -> Option<String> {
     text(NAMES.into_iter().filter(|n| on(n)))

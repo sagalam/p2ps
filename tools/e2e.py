@@ -44,9 +44,11 @@ def main():
     ap.add_argument('--expect-fail', action='store_true')
     ap.add_argument('--timeout', type=float, default=900)
     ap.add_argument('--progress-samples', action='store_true', help='양쪽 화면 진행 줄을 (초, 줄)로 모아 둔다')
+    ap.add_argument('--reverse', action='store_true', help='파일을 이름 거꾸로 보낸다 (v0.6.4: 안 줄어드는 setup을 portable보다 먼저)')
+    ap.add_argument('--think', type=float, default=0, help='티켓이 나온 뒤 받기 시작까지 기다리는 초 (사람이 받는 기기를 고르는 시간)')
     a = ap.parse_args()
 
-    files = sorted(os.path.join(a.set, f) for f in os.listdir(a.set) if os.path.isfile(os.path.join(a.set, f)))
+    files = sorted((os.path.join(a.set, f) for f in os.listdir(a.set) if os.path.isfile(os.path.join(a.set, f))), reverse=a.reverse)
     work = tempfile.mkdtemp(prefix='e2e-')
     out, slog, rlog = (os.path.join(work, x) for x in ('out', 'slog', 'rlog'))
     for d in (out, slog, rlog):
@@ -105,6 +107,7 @@ def main():
         sp.kill()
         print(json.dumps({'ok': False, 'err': 'no ticket', 'out': ''.join(sout)[-2000:]}))
         return 1
+    time.sleep(a.think)
     rcmd = [a.recv, 'receive', ticket, '-o', out, '-y', '--local-only', '--temp-key', '--log-dir', rlog]
     if a.rcompress and a.rcompress != 'none':
         rcmd += ['--compress', a.rcompress]
