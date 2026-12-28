@@ -19,8 +19,8 @@
   </nav>
   <span v-if="noTabs"></span>
   <div class="tools" :style="opacity: {{topDim}}">
-    <button type="button" id="open-rec" @click="openRec" :aria-disabled="stuck" :aria-pressed="recOn" aria-label="최근 전송" title="최근 전송" :style="color: {{recFg}}"><svg class="ic i19" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.5a8.5 8.5 0 1 0 0 17a8.5 8.5 0 1 0 0-17zM12 7.5V12l3 2"/></svg></button>
-    <button type="button" id="settings-btn" @click="openSet" :aria-disabled="stuck" :aria-pressed="setOn" aria-label="설정" title="설정" :style="color: {{setFg}}"><svg class="ic i19" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 9a3 3 0 1 0 0 6a3 3 0 1 0 0-6zM19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg></button>
+    <button type="button" id="open-rec" @click="openRec" :aria-disabled="stuck" :aria-pressed="recOn" aria-label="최근 전송" title="최근 전송" :style="color: {{recFg}}"><svg class="ic i19" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.5a8.5 8.5 0 1 0 0 17a8.5 8.5 0 1 0 0-17z"/><path class="spin" d="M12 7.5V12l3 2" :style="transform: rotate({{clockTurn}}deg)"/></svg></button>
+    <button type="button" id="settings-btn" @click="openSet" :aria-disabled="stuck" :aria-pressed="setOn" aria-label="설정" title="설정" :style="color: {{setFg}}"><svg class="ic i19" viewBox="0 0 24 24" aria-hidden="true"><path class="spin" :style="transform: rotate({{gearTurn}}deg)" d="M12 9a3 3 0 1 0 0 6a3 3 0 1 0 0-6zM19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg></button>
   </div>
 </header>
 
@@ -82,7 +82,7 @@
       <div class="cap" :style="left: {{L.bl}}px; top: {{L.name}}px; opacity: {{moveO}}"><b>{{peer}}</b><small>{{peerSub}}</small></div>
       <div class="layer" v-if="vMid">
         <div class="big" id="send-big" role="status" :style="left: {{L.mx}}px; top: {{L.big}}px; width: {{L.mw}}px; opacity: {{midO}}">{{big}}</div>
-        <div class="mid" :style="left: {{L.mx}}px; top: {{L.small}}px; width: {{L.mw}}px; opacity: {{midO}}"><span id="send-small">{{small}}</span><small v-if="note">{{note}}</small><button type="button" class="b line" id="send-end" @click="end">{{endText}}</button></div>
+        <div class="mid" :style="left: {{L.mx}}px; top: {{L.small}}px; width: {{L.mw}}px; opacity: {{midO}}"><span id="send-small">{{small}}</span><small v-if="note">{{note}}</small><button type="button" :class="endCls" id="send-end" @click="end">{{endText}}</button></div>
       </div>
     </div>
   </section>
@@ -119,7 +119,7 @@
     </div>
     <div class="layer" v-if="r.vMid">
       <div class="big" id="recv-big" role="status" :style="left: {{L.mx}}px; top: {{L.big}}px; width: {{L.mw}}px; opacity: {{r.goO}}">{{gotBig}}</div>
-      <div class="mid" :style="left: {{L.mx}}px; top: {{L.small}}px; width: {{L.mw}}px; opacity: {{r.goO}}"><span id="recv-small">{{small}}</span><small v-if="note">{{note}}</small><div class="row"><button type="button" class="b line" id="recv-folder" v-if="r.done" @click="on.folder">폴더 열기</button><button type="button" class="b line" id="recv-end" @click="gotGo">{{gotEnd}}</button></div></div>
+      <div class="mid" :style="left: {{L.mx}}px; top: {{L.small}}px; width: {{L.mw}}px; opacity: {{r.goO}}"><span id="recv-small">{{small}}</span><small v-if="note">{{note}}</small><div class="row"><button type="button" class="b line" id="recv-folder" v-if="r.done" @click="on.folder">폴더 열기</button><button type="button" :class="gotCls" id="recv-end" @click="gotGo">{{gotEnd}}</button></div></div>
     </div>
   </section>
 
@@ -134,7 +134,7 @@
     <div class="cap2" :style="top: {{L.homeT}}px; opacity: {{dragO}}"><b>여기에 놓으세요</b><span>{{drop}}</span></div>
     <div class="cap" id="send-file" :style="left: {{fl}}px; top: {{flt}}px; opacity: {{fileO}}"><b>{{file.name}}</b><small>{{file.sub}}</small></div>
     <div class="cap" :style="left: {{L.al}}px; top: {{L.name}}px; opacity: {{moveO}}"><b>{{me.name}}</b><small>이 PC</small></div>
-    <button type="button" class="orb" id="send-orb" @click="on.file" :aria-label="fileLabel" :style="left: {{fx}}px; top: {{fy}}px; width: {{fs}}px; height: {{fs}}px; border-color: {{fring}}; color: {{ffg}}"><span class="fill" :style="transform: scale({{fill}})"></span><svg class="ic i38" viewBox="0 0 24 24" aria-hidden="true" :style="opacity: {{ficon}}"><path :d="upBox"/><path d="M14 3v4h4" :opacity="upFold"/><path :d="upArrow" :opacity="upFly"/></svg><svg class="ic i38" viewBox="0 0 24 24" aria-hidden="true" :style="opacity: {{picon}}"><path :d="meIcon"/></svg></button>
+    <button type="button" class="orb" id="send-orb" @click="on.file" :aria-label="fileLabel" :style="left: {{fx}}px; top: {{fy}}px; width: {{fs}}px; height: {{fs}}px; border-color: {{fring}}; color: {{ffg}}"><span class="fill" :style="transform: scale({{fill}})"></span><svg class="ic i38" viewBox="0 0 24 24" aria-hidden="true" :style="opacity: {{ficon}}"><path :d="upBox"/><path :d="upLid" :opacity="upLidO"/><path d="M14 3v4h4" :opacity="upFold"/><path :d="upArrow" :opacity="upFly"/></svg><svg class="ic i38" viewBox="0 0 24 24" aria-hidden="true" :style="opacity: {{picon}}"><path :d="meIcon"/></svg></button>
   </div>
 
   <!-- ───── 보내는 쪽 확인 코드 ───── -->
@@ -158,13 +158,15 @@
 </main>
 
 <!-- ───── 최근 전송 ───── -->
-<section class="sheet" id="rec" aria-label="최근 전송" v-if="vRec" :style="opacity: {{stO}}"><div class="scroll" ref="recPane"><div class="rec" :style="width: {{L.recW}}px; opacity: {{pgO}}; transform: translateY({{pgY}}px)">
-  <div v-if="rc.list"><h1>최근 전송</h1>
-    <button type="button" class="rec-row" v-for="q in rc.rows" v-key="id" @click="q.open" :data-id="q.id" :data-bad="q.bad"><span class="rec-dot" :style="border-color: var(--{{q.tone}}); color: var(--{{q.tone}})"><svg class="ic i18" viewBox="0 0 24 24" aria-hidden="true"><path :d="q.icon"/></svg></span><span class="rec-text"><b>{{q.title}}</b><small>{{q.sub}}</small></span><time>{{q.at}}</time><svg class="ic i16 muted" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6l6 6-6 6"/></svg></button></div>
+<div class="rec-scrim" v-if="vRec" @click="recShut" :style="background: {{scrim}}; opacity: {{recO}}"></div>
+<section class="rec-side" id="rec" aria-label="최근 전송" v-if="vRec" :style="transform: translateX({{recX}}px)"><div class="scroll" ref="recPane"><div class="rec" :style="opacity: {{pgO}}; transform: translateY({{pgY}}px)">
+  <div v-if="rc.list"><div class="rec-head"><h1>최근 전송</h1><button type="button" class="b line sm" id="rec-clear" @click="rc.clear">모두 지우기</button></div>
+    <button type="button" class="rec-row" v-for="q in rc.rows" v-key="id" @click="q.open" :data-id="q.id" :data-bad="q.bad"><span class="rec-dot" :style="border-color: var(--{{q.tone}}); color: var(--{{q.tone}})"><svg class="ic i18" viewBox="0 0 24 24" aria-hidden="true"><path :d="q.icon"/></svg></span><span class="rec-text"><b>{{q.title}}</b><small>{{q.sub}}</small></span><time>{{q.at}}</time></button></div>
   <div class="rec-empty" v-if="rc.empty" :style="padding-top: {{L.recE}}px"><svg class="ic" viewBox="0 0 24 24" width="44" height="44" aria-hidden="true"><path d="M12 3.5a8.5 8.5 0 1 0 0 17a8.5 8.5 0 1 0 0-17zM12 7.5V12l3 2"/></svg><h1>주고받은 파일이 여기에 남아요</h1></div>
   <div v-if="rc.one" id="rec-one">
     <button type="button" class="rec-back" @click="rc.back"><svg class="ic i18" viewBox="0 0 24 24" aria-hidden="true"><path d="M15 6l-6 6 6 6"/></svg>최근 전송</button>
-    <div class="rec-top" :data-bad="rc.one.bad"><span class="rec-dot big46" :style="border-color: var(--{{rc.one.tone}}); color: var(--{{rc.one.tone}})"><svg class="ic" viewBox="0 0 24 24" width="21" height="21" aria-hidden="true"><path :d="rc.one.icon"/></svg></span><span class="rec-text"><h1 :title="rc.one.title">{{rc.one.title}}</h1><span class="state">{{rc.one.state}}</span></span><button type="button" class="b send" id="rec-again" v-if="rc.one.again" @click="rc.one.again">다시 보내기</button><button type="button" class="b line" v-if="rc.one.folder" @click="rc.one.folder">폴더 열기</button></div>
+    <div class="rec-top" :data-bad="rc.one.bad"><span class="rec-dot big46" :style="border-color: var(--{{rc.one.tone}}); color: var(--{{rc.one.tone}})"><svg class="ic" viewBox="0 0 24 24" width="21" height="21" aria-hidden="true"><path :d="rc.one.icon"/></svg></span><span class="rec-text"><h1 :title="rc.one.title">{{rc.one.title}}</h1><span class="state">{{rc.one.state}}</span></span></div>
+    <button type="button" class="b send rec-wide" id="rec-again" v-if="rc.one.again" @click="rc.one.again">다시 보내기</button><button type="button" class="b line rec-wide" v-if="rc.one.folder" @click="rc.one.folder">폴더 열기</button>
     <div class="rec-kv"><div v-for="q in rc.one.kv" v-key="k"><span>{{q.k}}</span><span>{{q.v}}<i class="mono">{{q.code}}</i></span></div></div>
     <div class="rec-file" v-for="q in rc.one.files" :data-bad="q.bad"><span :title="q.name">{{q.name}}</span><small>{{q.size}}</small><button type="button" class="b line sm" v-if="q.see" @click="q.see">보기</button></div>
     <div class="rec-trust" v-if="rc.one.trust"><small>{{rc.one.trust}}</small><button type="button" class="b line sm" id="rec-trust" v-if="rc.one.trustGo" @click="rc.one.trustGo">신뢰하는 기기로 등록</button></div>
@@ -216,12 +218,12 @@
 
 <!-- ───── 창 하나로 모두 처리 (dialog.js) ───── -->
 <div class="scrim" v-if="dlg" :style="background: {{dlg.scrim}}; opacity: {{dlg.o}}"><section class="dlg" id="dialog" role="dialog" aria-modal="true" ref="dialog" :aria-label="dlg.title" :style="width: {{dlg.w}}px; border-color: {{dlg.bd}}; transform: translateY({{dlg.y}}px)">
-  <div class="tour" aria-hidden="true" v-if="dlg.tour">
+  <div class="tour" aria-hidden="true" v-if="dlg.tour" :style="transform: translateX({{dlg.tour.x}}px); opacity: {{dlg.tour.so}}">
     <svg viewBox="0 0 412 140"><defs><linearGradient id="gt" gradientUnits="userSpaceOnUse" x1="92" y1="0" x2="320" y2="0"><stop class="from" offset="0.1"/><stop class="to" offset="0.9"/></linearGradient></defs><path d="M92 70H320" stroke="var(--line)" stroke-width="4"/><path d="M92 70H320" pathLength="100" stroke="url(#gt)" stroke-width="4" :stroke-dasharray="dlg.tour.dash" :opacity="dlg.tour.o"/></svg>
-    <div v-if="dlg.tour.t1"><span class="td a"><svg class="ic i30" viewBox="0 0 24 24"><path d="M6 3h8l4 4v14H6zM14 3v4h4"/></svg></span><span class="td b empty"><svg class="ic i30" viewBox="0 0 24 24"><path :d="dlg.lap"/></svg></span></div>
-    <div v-if="dlg.tour.t2"><span class="td a"><svg class="ic i30" viewBox="0 0 24 24"><path :d="dlg.lap"/></svg></span><span class="tk-mini"><span class="mono">endpointac…</span><b>받기</b></span><span class="td b"><svg class="ic i30" viewBox="0 0 24 24"><path d="M12 4v10M8 10.5l4 4 4-4M5 15v4.5h14V15"/></svg></span></div>
-    <div v-if="dlg.tour.t3"><span class="td a"><svg class="ic i30" viewBox="0 0 24 24"><path :d="dlg.lap"/></svg></span><strong class="mono cd l">821 289</strong><span class="eq">=</span><strong class="mono cd r">821 289</strong><span class="td b"><svg class="ic i30" viewBox="0 0 24 24"><path :d="dlg.pc"/></svg></span></div>
-    <div v-if="dlg.tour.t4"><span class="td a"><svg class="ic i30" viewBox="0 0 24 24"><path :d="dlg.lap"/></svg></span><span class="shield"><svg class="ic" viewBox="0 0 24 24"><path d="M12 3l7.5 3v5.5c0 4.6-3.2 7.9-7.5 9.5-4.3-1.6-7.5-4.9-7.5-9.5V6zM8.8 12l2.3 2.3 4.2-4.6"/></svg></span><span class="td b"><svg class="ic i30" viewBox="0 0 24 24"><path :d="dlg.pc"/></svg></span></div>
+    <div v-if="dlg.tour.t1"><span class="td a empty"><i class="tf" :style="transform: scale({{dlg.tour.ring}})"></i><svg class="ic i30" viewBox="0 0 24 24" :style="transform: translateY({{dlg.tour.fy}}px); opacity: {{dlg.tour.fo}}"><path d="M6 3h8l4 4v14H6zM14 3v4h4"/></svg></span><span class="td b empty"><i class="tf" :style="transform: scale({{dlg.tour.full}})"></i><svg class="ic i30" viewBox="0 0 24 24"><path :d="dlg.lap"/></svg><em :style="transform: scale({{dlg.tour.chk}})"><svg class="ic i13" viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg></em></span></div>
+    <div v-if="dlg.tour.t2"><span class="td a"><svg class="ic i30" viewBox="0 0 24 24"><path :d="dlg.lap"/></svg></span><span class="tk-mini"><span class="mono" :style="transform: translateY({{dlg.tour.ty}}px); opacity: {{dlg.tour.to}}">endpointac…</span><b :style="transform: scale({{dlg.tour.press}})">받기</b></span><span class="td b empty"><i class="tf" :style="transform: scale({{dlg.tour.got}})"></i><svg class="ic i30" viewBox="0 0 24 24"><path d="M12 4v10M8 10.5l4 4 4-4" :style="transform: translateY({{dlg.tour.ay}}px)"/><path d="M5 15v4.5h14V15"/></svg></span></div>
+    <div v-if="dlg.tour.t3"><span class="td a"><svg class="ic i30" viewBox="0 0 24 24"><path :d="dlg.lap"/></svg></span><strong class="mono cd l">{{dlg.tour.code}}</strong><span class="eq"><i :style="transform: scale({{dlg.tour.eq}})">=</i></span><strong class="mono cd r">{{dlg.tour.code}}</strong><span class="td b"><svg class="ic i30" viewBox="0 0 24 24"><path :d="dlg.pc"/></svg></span></div>
+    <div v-if="dlg.tour.t4"><span class="td a"><svg class="ic i30" viewBox="0 0 24 24"><path :d="dlg.lap"/></svg></span><span class="shield" :style="transform: scale({{dlg.tour.sh}})"><svg class="ic" viewBox="0 0 24 24"><path d="M12 3l7.5 3v5.5c0 4.6-3.2 7.9-7.5 9.5-4.3-1.6-7.5-4.9-7.5-9.5V6z"/><path d="M8.8 12l2.3 2.3 4.2-4.6" pathLength="100" :stroke-dasharray="dlg.tour.tick" :opacity="dlg.tour.tickO"/></svg></span><span class="td b"><svg class="ic i30" viewBox="0 0 24 24"><path :d="dlg.pc"/></svg></span></div>
   </div>
   <h2 id="dlg-title" :style="text-align: {{dlg.align}}">{{dlg.title}}</h2>
   <span class="dlg-badge" v-if="dlg.badge"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l7.5 3v5.5c0 4.6-3.2 7.9-7.5 9.5-4.3-1.6-7.5-4.9-7.5-9.5V6zM8.8 12l2.3 2.3 4.2-4.6"/></svg>{{dlg.badge}}</span>
@@ -232,7 +234,7 @@
   <div class="dlg-code" v-if="dlg.code"><strong class="code" id="dlg-code">{{dlg.code}}</strong><span>{{dlg.warn}}</span></div>
   <div class="dlg-kv" v-for="q in dlg.table" v-key="k"><span>{{q.k}}</span><span>{{q.v}}</span></div>
   <button type="button" class="dlg-check" id="dlg-check" role="checkbox" v-if="dlg.check" :aria-checked="dlg.check.on" @click="dlg.check.go"><span :style="border-color: {{dlg.check.bd}}; background: {{dlg.check.bg}}"><svg class="ic i14" viewBox="0 0 24 24" aria-hidden="true" v-if="dlg.check.on"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg></span>{{dlg.check.text}}</button>
-  <div class="dlg-end tour-end" v-if="dlg.tour"><span class="grow"><button type="button" class="b text h38" id="tour-skip" v-if="dlg.tour.skip" @click="dlg.tour.skip">건너뛰기</button></span><span class="tour-dots" role="img" :aria-label="dlg.tour.label"><i v-for="q in dlg.tour.dots" :style="background: {{q.bg}}"></i></span><span class="grow end"><button type="button" v-for="b in dlg.buttons" v-key="label" :class="b.cls" :id="b.id" :data-first="b.first" @click="b.go">{{b.label}}</button></span></div>
+  <div class="dlg-end tour-end" v-if="dlg.tour"><span class="grow"><button type="button" class="b text h38" id="tour-skip" v-if="dlg.tour.skip" @click="dlg.tour.skip">건너뛰기</button></span><span class="tour-dots" role="img" :aria-label="dlg.tour.label"><i v-for="q in dlg.tour.dots" :style="background: {{q.bg}}; width: {{q.w}}px"></i></span><span class="grow end"><button type="button" v-for="b in dlg.buttons" v-key="label" :class="b.cls" :id="b.id" :data-first="b.first" @click="b.go">{{b.label}}</button></span></div>
   <div class="dlg-end" v-if="dlg.plain"><button type="button" v-for="b in dlg.buttons" v-key="label" :class="b.cls" :id="b.id" :data-first="b.first" :aria-disabled="b.off" @click="b.go">{{b.label}}</button></div>
 </section></div>
 

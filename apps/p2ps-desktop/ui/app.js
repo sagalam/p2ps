@@ -614,7 +614,7 @@ function recordPane() {
   const r = S.record;
   if (!r) {
     const all = allRecords();
-    return { list: all.length > 0, empty: !all.length, one: null, rows: all.map((x) => ({ ...look(x), id: x.id, title: x.title, sub: [x.peer && nameOf(x.peer.name), x.ok ? hb(x.bytes) : failOf(x)].filter(Boolean).join(' · '), at: whenOf(x), open: () => go(x) })) };
+    return { list: all.length > 0, empty: !all.length, one: null, clear: () => Dialog.ask('clearAll'), rows: all.map((x) => ({ ...look(x), id: x.id, title: x.title, sub: [x.peer && nameOf(x.peer.name), x.ok ? hb(x.bytes) : failOf(x)].filter(Boolean).join(' · '), at: whenOf(x), open: () => go(x) })) };
   }
   const send = r.role === 'send', files = r.files || [], good = files.filter((f) => f.ok).length, n = r.fileCount || files.length, dir = r.folder;
   const kv = [];
@@ -781,10 +781,12 @@ async function pickFiles() {
   if (S.picking) return;
   S.picking = true;
   try {
-    const v = Stage.view, paths = await invoke('pick_files');
+    const v = Stage.view;
+    Stage.browse(true);
+    const paths = await invoke('pick_files');
     if (!paths.length || Stage.view !== v) return;
-    if (v === 'pick') setFiles(paths); else startSend(paths);
-  } finally { S.picking = false; }
+    if (v === 'pick') await setFiles(paths); else await startSend(paths);
+  } finally { S.picking = false; Stage.browse(false); }
 }
 
 /** 무대에서 누른 일. */

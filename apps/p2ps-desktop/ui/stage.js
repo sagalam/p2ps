@@ -9,8 +9,8 @@
 //           rmoving 받는 중 · rdone 완료 · rfail 실패 · rpart 일부 손상 · denied 거절당함
 
 const THEMES = {
-  light: { bg: '#FAFAFB', soft: '#F0F1F4', line: '#DDE0E6', inline: '#8C95A3', text: '#1D2027', muted: '#5B6270', blue: '#4A6FB5', teal: '#1F7F78', hot: '#E1E9F6', rhot: '#DDEFEC', btn: '#3B5583', btnfg: '#FFFFFF', rbtn: '#2C6662', rbtnfg: '#FFFFFF', logo: '#1B2A4A', node: '#12A69E', red: '#B5403A', amber: '#8F5F08' },
-  dark: { bg: '#15171C', soft: '#1E2127', line: '#30343D', inline: '#6A7282', text: '#D9DCE2', muted: '#959CA9', blue: '#7F9CD0', teal: '#58ADA5', hot: '#212C42', rhot: '#1A3130', btn: '#33466A', btnfg: '#E3E9F5', rbtn: '#28524F', rbtnfg: '#DDEEEC', logo: '#D9DCE2', node: '#58ADA5', red: '#E08A80', amber: '#D9AC5C' },
+  light: { bg: '#FAFAFB', soft: '#F0F1F4', line: '#DDE0E6', inline: '#8C95A3', edge: '#747D8B', text: '#1D2027', muted: '#5B6270', blue: '#4A6FB5', teal: '#1F7F78', hot: '#E1E9F6', rhot: '#DDEFEC', btn: '#3B5583', btnfg: '#FFFFFF', rbtn: '#2C6662', rbtnfg: '#FFFFFF', logo: '#1B2A4A', node: '#12A69E', red: '#B5403A', amber: '#8F5F08' },
+  dark: { bg: '#15171C', soft: '#1E2127', line: '#30343D', inline: '#6A7282', edge: '#5E6674', text: '#D9DCE2', muted: '#959CA9', blue: '#7F9CD0', teal: '#58ADA5', hot: '#212C42', rhot: '#1A3130', btn: '#33466A', btnfg: '#E3E9F5', rbtn: '#28524F', rbtnfg: '#DDEEEC', logo: '#D9DCE2', node: '#58ADA5', red: '#E08A80', amber: '#D9AC5C' },
 };
 const DESKTOP = 'M3 5h18v11H3zM12 16v4M8 20h8', LAPTOP = 'M5 5.5h14v9.5H5zM2.5 18.5h19';
 /** 색 짝 [보내는 쪽, 받는 쪽] (prefs.look.colors). */
@@ -80,9 +80,12 @@ function morph(u) {
   const P = (x0, y0, x1, y1) => `${r2(lerp(x0, x1, k))} ${r2(lerp(y0, y1, k))}`;
   return { fly, k, P, fade: r2(1 - clamp((fly - 0.55) / 0.45)) };
 }
-function upGlyph(u, sw) {
-  const { fly, k, P, fade } = morph(u);
-  return { upBox: `M${P(4, 15, 14, 3)}L${P(4, 15, 6, 3)}L${P(4, 20, 6, 21)}L${P(20, 20, 18, 21)}L${P(20, 15, 18, 7)}L${P(20, 15, 14, 3)}`, upFold: r2(clamp((k - 0.8) * 5)), upArrow: arrow(sw, -17 * fly * fly), upFly: fade };
+/** 업로드 → (파일 고르기 창이 열려 있는 동안) 폴더 → 파일. `d`는 폴더가 된 정도, `u`는 파일이 된 정도. */
+function upGlyph(u, sw, d) {
+  const { k, fly } = morph(u), f = morph(d), up = Math.max(fly, f.fly);
+  // 받침 · 폴더 · 파일의 같은 차례 꼭짓점
+  const P = [[4, 15, 9, 6, 14, 3], [4, 15, 4, 6, 6, 3], [4, 20, 4, 19, 6, 21], [20, 20, 20, 19, 18, 21], [20, 15, 20, 8.5, 18, 7], [20, 15, 11, 8.5, 14, 3]].map((p) => `${r2(lerp(lerp(p[0], p[2], f.k), p[4], k))} ${r2(lerp(lerp(p[1], p[3], f.k), p[5], k))}`);
+  return { upBox: `M${P.join('L')}`, upLid: `M${P[5]}L${P[0]}`, upLidO: r2(clamp((f.k - 0.6) * 2.5)), upFold: r2(clamp((k - 0.8) * 5)), upArrow: arrow(sw, -17 * up * up), upFly: r2(1 - clamp((up - 0.55) / 0.45)) };
 }
 function downGlyph(u, sw, laptop) {
   const { fly, P, fade } = morph(u), dnArrow = arrow(sw, 17 * fly * fly);
@@ -120,9 +123,10 @@ const Stage = {
   // 움직이는 값(0~1). 뜻은 시안과 같다.
   //   보내기: hot 창 강조 · f 아이콘 채움 · u 업로드→파일 · p 가운데→왼쪽 · s 고른 PC 있음 · m 보내는 중으로 · cc 카드 · cl/cr 양쪽 선 · cb 테두리 · sh/kick 발사
   //   받기:   ru 다운로드→이 PC · q 가운데→오른쪽 · i 보내는 PC가 나타남 · r 칸 앞까지 · b 칸 테두리 · o 코드 카드 · a 받는 PC까지 · g 받는 중으로 · kb/kr 발사
-  //   설정과 창: gr 탭 줄의 밑줄 · pv 미리보기 · kl 로고 · md 창 · tr 튜토리얼의 선
+  //   설정과 창: gr 탭 줄의 밑줄 · pv 미리보기 · kl 로고 · md 창 · tr 튜토리얼 한 장의 움직임 · tp 장이 넘어감
+  //   아이콘: fd 파일 고르기 창이 열려 폴더가 됨 · gt 톱니 · ct 시계 바늘
   //   같이:   sw 보내기↔받기 · j 자리 옮김 · st 설정·최근 전송 · pg 안의 화면 바뀜 · fo 첫 실행 안내
-  k: { sw: 0, j: 0, fo: 1, st: 0, pg: 1, hot: 0, f: 0, u: 0, p: 0, s: 0, m: 0, cc: 0, cl: 0, cb: 0, cr: 0, sh: 1, kick: 0, ru: 0, q: 0, i: 0, r: 0, b: 0, o: 0, a: 0, g: 0, kb: 0, kr: 0, gr: 0, pv: 1, kl: 0, md: 0, tr: 1 },
+  k: { sw: 0, j: 0, fo: 1, st: 0, pg: 1, hot: 0, f: 0, u: 0, p: 0, s: 0, m: 0, cc: 0, cl: 0, cb: 0, cr: 0, sh: 1, kick: 0, ru: 0, q: 0, i: 0, r: 0, b: 0, o: 0, a: 0, g: 0, kb: 0, kr: 0, gr: 0, pv: 1, kl: 0, md: 0, tr: 1, tp: 1, fd: 0, gt: 0, ct: 0 },
   from: { x: 0, y: 0, z: 104 },
 
   // ───────────── 움직임 ─────────────
@@ -137,7 +141,7 @@ const Stage = {
   bump(name, wait, ms = 560) { if (this.still()) return; this.jobs[name] = { damp: true, a: 0, b: 0, t: performance.now() + wait, ms }; this.run(); },
   put(values) { for (const [name, v] of Object.entries(values)) { this.k[name] = v; delete this.jobs[name]; } },
   /** 탭을 바꿀 때 하던 움직임을 멈춘다. 설정을 여닫는 움직임은 지우지 않는다 (지우면 반쯤 덮인 채 남는다, §4.11). */
-  calm() { for (const name of Object.keys(this.jobs)) if (!['st', 'pg', 'fo', 'gr', 'pv', 'kl', 'md', 'tr'].includes(name)) delete this.jobs[name]; },
+  calm() { for (const name of Object.keys(this.jobs)) if (!['st', 'pg', 'fo', 'gr', 'pv', 'kl', 'md', 'tr', 'tp', 'gt', 'ct'].includes(name)) delete this.jobs[name]; },
   run() { if (this.raf) return; this.last = performance.now(); this.raf = requestAnimationFrame((t) => this.tick(t)); },
   tick(now) {
     this.raf = 0;
@@ -164,6 +168,7 @@ const Stage = {
       const nt = d.t + (t - d.t) * quick;
       if (Math.abs(t - nt) < 0.01) d.t = t; else { d.t = nt; busy = true; }
     }
+    if (this.k.fd && this.k.u >= 1 && !this.jobs.u) this.put({ fd: 0 });
     if (this.k.p === 0 && this.leave) { this.leave = false; this.clearPick(); }
     if (this.dropSel && this.k.m === 0) { this.dropSel = false; this.unpick(); this.to('s', 0, 220); }
     if (this.k.q === 0 && this.away && !this.jobs.q) this.blankRecv();
@@ -254,6 +259,13 @@ const Stage = {
     this.to('p', 1, home ? 680 : 520, home ? (filled ? 280 : 420) : 0, inOut);
     this.show('pick');
   },
+  /** 파일 고르기 창이 열림 / 닫힘: 업로드(또는 파일) 아이콘이 폴더가 된다. 파일을 골랐으면 toPick이 폴더를 파일로 바꾼다. */
+  browse(on) {
+    if (on) {
+      if (this.view === 'send') this.to('fd', 1, 380, 0, linear);
+      if (this.view === 'pick' && !this.jobs.u) { this.k.fd = 1; this.to('u', 0, 300, 0, linear); }
+    } else if (this.view === 'pick') { if (!this.jobs.u && this.k.u < 1) this.to('u', 1, 360, 0, linear); } else this.to('fd', 0, 320, 0, linear);
+  },
   /** 첫 화면에서 파일을 끌어 옴 / 그냥 나감. */
   hover(on) {
     if (on && this.view === 'send' && !this.panel) { this.to('hot', 1, 180); this.to('f', 1, 260); this.show('drag'); }
@@ -289,6 +301,7 @@ const Stage = {
   /** 티켓으로 연결이 옴. 아는 기기면 그 이름과 그림으로. */
   ask(peer, code) {
     this.panel = false;
+    this.icons();
     this.to('st', 0, 220, 0, inOut);
     this.calmPick();
     this.unpick();
@@ -300,6 +313,7 @@ const Stage = {
     this.to('m', 1, 620, 0, inOut);
     this.to('cc', 1, 380, 460, inOut);
     this.to('cr', 1, 420, 620, inOut);
+    this.to('cb', 0.5, 460, 1040, inOut); // 받는 쪽만 준비됨: 허용하면 나머지 절반이 찬다
     this.show('ask');
   },
   /** PC 고르기로 되돌아감. keep이면 고른 PC를 그대로 둔다. */
@@ -423,6 +437,7 @@ const Stage = {
   /** 다른 PC가 바로 보내 옴: 티켓 단계를 건너뛰고 확인 코드 카드부터. */
   incoming(peer, code) {
     this.panel = false;
+    this.icons();
     this.to('st', 0, 220, 0, inOut);
     this.toRecv();
     this.calm();
@@ -491,12 +506,17 @@ const Stage = {
 
   sheetTo(name) {
     if (this.stuck()) return;
+    const other = this.panel && this.sheet !== name;
     this.panel = !(this.panel && this.sheet === name);
+    if (other) this.put({ st: 0 }); // 설정 ↔ 최근 전송: 앞의 것은 바로 치우고 새로 연다
     if (this.panel) { this.sheet = this.sheetNow = name; this.k.pg = 1; }
     this.to('st', this.panel ? 1 : 0, 260, 0, inOut);
+    this.icons();
     if (this.on.panel) this.on.panel(this.panel ? name : null);
   },
-  shut() { if (!this.panel) return; this.panel = false; this.to('st', 0, 220, 0, inOut); if (this.on.panel) this.on.panel(null); },
+  /** 톱니와 시계 바늘: 연 쪽만 돌고, 닫으면 거꾸로 돌아온다. */
+  icons() { const now = this.panel ? this.sheet : ''; for (const [n, s] of [['gt', 'set'], ['ct', 'rec']]) { const end = now === s ? 1 : 0; if (this.k[n] !== end || this.jobs[n]) this.to(n, end, n === 'ct' ? 620 : 460, 0, inOut); } },
+  shut() { if (!this.panel) return; this.panel = false; this.icons(); this.to('st', 0, 220, 0, inOut); if (this.on.panel) this.on.panel(null); },
   page() { this.k.pg = 0; this.to('pg', 1, 180); },
   /** 보내기·받기 탭. 설정이 열려 있으면 닫고, 보던 쪽이면 하던 일을 그대로 둔다. 이미 끝난 화면이면 첫 화면으로. */
   tab(recv) {
@@ -546,6 +566,40 @@ const Stage = {
     if (d && d.on) { this.goal = this.snap(this.at + d.v * 160); this.run(); setTimeout(() => { this.moved = false; }, 0); }
   },
 
+  /** 위 탭이나 첫 화면의 빈 곳을 잡고 옆으로 끌면 보내기 ↔ 받기. 탭이 둘뿐이라 어느 쪽으로 끌어도 넘어간다.
+   *  끄는 동안 화살표와 글자가 손을 따라오고, 60px을 넘기거나 빠르게 밀면 넘어간다. */
+  swipeDown(e) {
+    this.swipe = null;
+    if (e.button !== 0 || this.first || Dialog.now || this.stuck() || !e.target.closest) return;
+    const tabs = !!e.target.closest('.tabs'), home = !this.panel && (this.view === 'send' || this.view === 'recv');
+    if (!tabs && (!home || e.target.closest('input, .vis, .bar, .tools, .logo, .toast'))) return;
+    this.swipe = { x: e.clientX, y: e.clientY, t: performance.now(), on: false, home, id: e.pointerId };
+  },
+  swipeMove(e) {
+    const g = this.swipe;
+    if (!g) return;
+    const dx = e.clientX - g.x, dy = e.clientY - g.y;
+    if (!g.on) {
+      if (Math.abs(dy) > 12 && Math.abs(dy) > Math.abs(dx)) { this.swipe = null; return; }
+      if (Math.abs(dx) < 8) return;
+      g.on = true;
+    }
+    g.dx = dx;
+    // 그사이 파일이 와서 화면이 바뀌었으면 그만둔다
+    if (g.home && !(this.view === 'send' || this.view === 'recv')) { this.swipe = null; return; }
+    if (g.home && !this.jobs.j) { const x = clamp(Math.abs(dx) / 190); this.put({ sw: this.recvSide() ? 1 - x : x }); this.run(); }
+  },
+  swipeUp() {
+    const g = this.swipe;
+    this.swipe = null;
+    if (!g || !g.on) return;
+    this.swiped = true;
+    setTimeout(() => { this.swiped = false; }, 0);
+    const far = Math.abs(g.dx), fast = far / Math.max(1, performance.now() - g.t);
+    if (far >= 60 || (far >= 24 && fast > 0.5)) this.tab(!this.recvSide());
+    else if (g.home) this.to('sw', this.recvSide() ? 1 : 0, 220, 0, inOut);
+  },
+
   // ───────────── 그리기 ─────────────
 
   theme() {
@@ -556,11 +610,18 @@ const Stage = {
     this.update = View.mount('t-app', document.body);
     window.addEventListener('resize', () => { this.L = place(window.innerWidth, window.innerHeight); this.at = this.goal = this.snap(this.at); this.settle(); this.run(); });
     document.addEventListener('visibilitychange', () => this.run());
+    window.addEventListener('pointerdown', (e) => this.swipeDown(e), true);
+    window.addEventListener('pointermove', (e) => this.swipeMove(e));
+    window.addEventListener('pointerup', () => this.swipeUp());
+    window.addEventListener('pointercancel', () => { const g = this.swipe; this.swipe = null; if (g && g.on && g.home) this.to('sw', this.recvSide() ? 1 : 0, 220, 0, inOut); });
+    // 끌고 나서 손을 뗀 자리의 버튼이 눌리지 않게
+    window.addEventListener('click', (e) => { if (this.swiped) { e.stopPropagation(); e.preventDefault(); } }, true);
     reduced.addEventListener('change', () => this.run());
     this.paint();
   },
   paint() {
     const t = this.theme(), key = JSON.stringify(t);
+    document.documentElement.toggleAttribute('data-still', this.still());
     if (key !== this.themeKey) { this.themeKey = key; for (const [n, v] of Object.entries(t)) document.documentElement.style.setProperty(`--${n}`, v); document.documentElement.style.colorScheme = this.dark ? 'dark' : 'light'; }
     this.update({ ...this.values(t), ...this.on.extra(t) });
   },
@@ -602,7 +663,7 @@ const Stage = {
 
   values(t) {
     const { L, k } = this, MID = L.mid, v = this.view, sv = this.leave ? this.was : v, recvSide = this.recvSide();
-    const { hot, f, u, p, s, m, cc, cl, cb, cr, sw, j: jump, st, pg, fo } = k, from = this.from, animate = !this.still();
+    const { hot, f, u, p, s, m, cc, cl, cb, cr, sw, j: jump, pg, fo } = k, side1 = this.sheetNow === 'rec', st = side1 ? 0 : k.st, from = this.from, animate = !this.still();
     // 보내기
     const size = lerp(lerp(104, 88, p), from.z, jump), cx = lerp(lerp(L.cx, L.a, p), from.x, jump), cy = lerp(lerp(L.home, MID, p), from.y, jump), sx = cx + size / 2;
     const gone = this.leave ? clamp((p - 0.75) / 0.25) : 1, mi = m * gone, away = 1 - clamp(m * 3), ui = clamp((p - 0.6) / 0.4) * away * gone, grow = clamp((p - 0.42) / 0.58);
@@ -656,7 +717,7 @@ const Stage = {
       // 위 줄
       tabs: !busy || st > 0.02, noTabs: busy && st <= 0.02, sendOn: !recvSide, recvOn: recvSide, tabX: r2(lerp(0, 104, sw)), tabC: mix(t.blue, t.teal, sw), tabO: r2(1 - st), sendFg: mix(t.text, t.muted, sw * (1 - st)), recvFg: mix(t.text, t.muted, (1 - sw) * (1 - st)),
       goSend: () => this.tab(false), goRecv: () => this.tab(true), goHome: () => on.home(), stuck: this.stuck(), topDim: this.stuck() ? 0.4 : 1,
-      recOn: this.panel && this.sheet === 'rec', setOn: this.panel && this.sheet === 'set', recFg: mix(t.muted, t.text, this.sheetNow === 'rec' ? st : 0), setFg: mix(t.muted, t.text, this.sheetNow === 'set' ? st : 0), openRec: () => this.sheetTo('rec'), openSet: () => this.sheetTo('set'),
+      recOn: this.panel && this.sheet === 'rec', setOn: this.panel && this.sheet === 'set', recFg: mix(t.muted, t.text, side1 ? k.st : 0), setFg: mix(t.muted, t.text, st), gearTurn: r2(k.gt * 90), clockTurn: r2(k.ct * 360), openRec: () => this.sheetTo('rec'), openSet: () => this.sheetTo('set'),
       bar: bar && barO > 0.02 && (!bar.recv || (recvSide && sw > 0.5)) ? { ...bar, o: r2(barO * (bar.recv ? clamp(sw * 2 - 1) : 1)), fg: t[bar.tone], icon: bar.done ? 'M8.8 12l2.3 2.3 4.2-4.6' : 'M12 8v4.5M12 15.5v.01' } : null,
       // 보내기
       vStage: !recvSide && p > 0, vSendSide: !recvSide, cursor: v === 'pick' ? (this.drag && this.drag.on ? 'grabbing' : 'grab') : 'default', wheel: (e) => this.wheel(e), down: (e) => this.down(e), move: (e) => this.move(e), up: () => this.up(),
@@ -665,18 +726,18 @@ const Stage = {
       q: this.q, search: (e) => { this.q = e.target.value; this.at = this.goal = 0; this.run(); }, searchKey: (e) => { if (e.key === 'Enter' && !e.isComposing) { const x = this.shown()[0]; if (x) this.toggle(x); } if (e.key === 'Escape' && this.q) { e.stopPropagation(); this.q = ''; this.run(); } },
       vNoHit: count === 0 && !none, noHit: this.q.trim() ? '찾는 PC가 없어요' : '모두 골랐어요', listUp: more(-1), listDown: more(1), thumb: { y: r2(TOP + (total ? this.at / total : 0) * room), h: r2(Math.min(1, total ? room / total : 1) * room), o: total > room && !none ? r2(ui * 0.7) : 0 },
       help: this.help, helpIcon: this.help ? 'M6 15l6-6 6 6' : 'M6 9l6 6 6-6', toggleHelp: () => { this.help = !this.help; this.run(); },
-      tk: { waiting: this.waiting, text: this.waiting ? `${this.refused ? '거절했어요 · ' : ''}받는 PC를 기다리는 중` : none ? '티켓으로 보내기' : '혹은 티켓으로 보내기', fg: this.waiting ? t.text : t.muted, bd: this.waiting ? t.blue : t.inline, ticket: this.ticketText || '티켓 만드는 중', off: !this.ticketText, copy: this.copied ? '복사했어요' : '티켓 복사' },
+      tk: { waiting: this.waiting, text: this.waiting ? `${this.refused ? '거절했어요 · ' : ''}받는 PC를 기다리는 중` : none ? '티켓으로 보내기' : '혹은 티켓으로 보내기', fg: this.waiting ? t.text : t.muted, bd: this.waiting ? t.blue : t.edge, ticket: this.ticketText || '티켓 만드는 중', off: !this.ticketText, copy: this.copied ? '복사했어요' : '티켓 복사' },
       fx: r2(cx - size / 2), fy: r2(cy - size / 2), fs: r2(size), fl: r2(cx - 95), flt: r2(cy + size / 2 + 10), fring: mix(t.inline, t.blue, f), ffg: mix(t.text, t.blue, f), fill: r2(f), ficon: r2(1 - clamp(mi * 2)), picon: r2(clamp(mi * 2 - 1)), meIcon: this.me.laptop ? LAPTOP : DESKTOP, file: this.file,
-      fileLabel: v === 'send' || v === 'drag' ? '파일 고르기' : v === 'pick' ? '다른 파일 고르기' : `${this.me.name}, 이 PC`, fileO: r2(clamp((p - 0.55) / 0.45) * (1 - clamp(m * 2.5)) * gone), moveO: r2(clamp((m - 0.55) / 0.45) * gone), ...upGlyph(u, sw),
+      fileLabel: v === 'send' || v === 'drag' ? '파일 고르기' : v === 'pick' ? '다른 파일 고르기' : `${this.me.name}, 이 PC`, fileO: r2(clamp((p - 0.55) / 0.45) * (1 - clamp(m * 2.5)) * gone), moveO: r2(clamp((m - 0.55) / 0.45) * gone), ...upGlyph(u, sw, k.fd),
       vTxtS: sw < 0.5 && p < 0.3, vTxtR: sw > 0.5, txtSy: r2(-18 * clamp(sw * 2.1)), txtRy: r2(-18 * (1 - clamp(sw * 2.1 - 1.1))), sendO: r2((1 - clamp(sw * 2.1)) * (1 - clamp(u * 5)) * (1 - clamp(hot * 2)) * clamp(1 - p * 5)), dragO: r2((1 - clamp(u * 5)) * clamp(hot * 2 - 1) * clamp(1 - p * 5)), dragBg: mix(t.bg, t.hot, 0.45), hot: r2(hot), vHot: hot > 0.01 && !recvSide, drop: this.drop, vDrop: !!this.drop && v !== 'drag',
       vMove: m > 0.4 && !recvSide, vMid: !carding && !sbad, midO: r2(midO), peer: sel ? sel.name : '', peerSub: carding ? this.peerSub : '', card, code: this.code, bad,
-      big: finished ? '다 보냈어요' : this.big, small: this.small, note: this.note, endText: finished ? '처음으로' : '그만두기', end: () => (this.view === 'done' ? on.leave('send') : on.stop()),
+      big: finished ? '다 보냈어요' : this.big, small: this.small, note: this.note, endText: finished ? '처음으로' : '그만두기', endCls: finished ? 'b send' : 'b line', end: () => (this.view === 'done' ? on.leave('send') : on.stop()),
       // 받기
       recvSide, r: recv, ...downGlyph(ru, sw, this.me.laptop), ticket: this.ticket, typeTicket: (e) => this.setTicket(e.target.value), ticketKey: (e) => { if (e.key === 'Enter' && !e.isComposing) on.receive(); }, tapRecv: () => { if (this.view === 'recv') on.openRecv(); else if (this.view === 'ticket') on.leave('recv'); },
       from: { name: this.peerName || '보내는 PC', sub: !this.peerName ? '' : GOT.includes(rv) ? '보내는 PC' : this.peerSub, icon: this.peerIcon }, offer: { ...offer, blocked: !!offer.block, allowO: offer.block ? 0.4 : 1, ask: !offer.auto && !offer.wait, line: offer.block || offer.place || (offer.renamed ? '일부 파일은 이름을 바꿔 저장해요' : ''), fg: offer.block ? t.red : t.muted, icon: offer.block ? 'M12 4a8 8 0 1 0 0 16a8 8 0 1 0 0-16zM12 8v5M12 16v.01' : 'M4 6h5l2 2.5h9V19H4z' },
-      gotBig: recv.done ? '다 받았어요' : this.big, gotEnd: recv.done ? '처음으로' : '그만두기', gotGo: () => (this.view === 'rdone' ? on.leave('recv') : on.stop()), vis: this.vis, visBg: this.vis.on ? t.rbtn : t.inline,
+      gotBig: recv.done ? '다 받았어요' : this.big, gotEnd: recv.done ? '처음으로' : '그만두기', gotCls: recv.done ? 'b recv' : 'b line', gotGo: () => (this.view === 'rdone' ? on.leave('recv') : on.stop()), vis: this.vis, visBg: this.vis.on ? t.rbtn : t.inline,
       // 덮는 것
-      vRec: st > 0.01 && this.sheetNow === 'rec', stO: r2(st), pgO: r2(pg), pgY: r2(8 * (1 - pg)), rc: rows, vFirst: fo > 0.01, firstO: r2(fo),
+      vRec: side1 && k.st > 0.004, recO: r2(k.st), recX: r2(396 * (1 - k.st)), recShut: () => this.shut(), scrim: this.dark ? 'rgba(6, 7, 10, 0.5)' : 'rgba(24, 28, 38, 0.22)', pgO: r2(pg), pgY: r2(8 * (1 - pg)), rc: rows, vFirst: fo > 0.01, firstO: r2(fo),
     };
   },
 };

@@ -9,6 +9,24 @@ const TOUR = [
   ['신뢰하는 기기', '자주 쓰는 PC는 등록해 두세요', '다음부터 티켓 없이 바로 보내요'],
 ];
 
+/** 튜토리얼 한 장의 움직임. `x`는 0→1로 한 번 간다. 움직임을 껐으면 늘 1(끝 모습). */
+function scene(n, x) {
+  const at = (a, b, ease = inOut) => ease(clamp((x - a) / (b - a))), pop = (a) => { const p = clamp((x - a) / 0.14); return r2(p >= 1 ? 1 : out(p) * (1 + 0.18 * Math.sin(p * Math.PI))); };
+  const digits = (from) => '821289'.split('').map((d, i) => (x >= from + i * 0.07 ? d : '·')), code = (from) => { const d = digits(from); return `${d.slice(0, 3).join('')} ${d.slice(3).join('')}`; };
+  const line = { 1: at(0.32, 0.72), 2: at(0.52, 0.86), 3: at(0, 0.2), 4: at(0.02, 0.4) }[n];
+  return {
+    dash: `${r2(line * 100)} 200`, o: line > 0.005 ? 1 : 0,
+    // 보내기: 파일이 위에서 동그라미로 들어가고, 선이 이어지고, 받는 PC가 물든다
+    fy: r2(-46 * (1 - at(0, 0.24, out))), fo: r2(at(0, 0.12)), ring: r2(at(0.18, 0.3, out)), full: r2(at(0.7, 0.84, out)), chk: pop(0.82),
+    // 받기: 티켓이 칸에 들어가고, 버튼이 눌리고, 이어진다
+    ty: r2(-34 * (1 - at(0.02, 0.26, out))), to: r2(at(0.02, 0.18)), press: r2(1 - 0.12 * Math.sin(clamp((x - 0.36) / 0.14) * Math.PI)), got: r2(at(0.84, 0.96, out)), ay: r2(-3 * (1 - at(0.84, 0.98, out))),
+    // 확인 코드: 두 PC에 같은 숫자가 하나씩 나타나고, 같다는 표시가 뜬다
+    code: code(0.18), eq: pop(0.72),
+    // 신뢰하는 기기: 선이 이어지고, 방패가 나타나고, 체크가 그려진다
+    sh: pop(0.42), tick: `${r2(at(0.6, 0.84) * 100)} 200`, tickO: x > 0.6 ? 1 : 0,
+  };
+}
+
 const Dialog = {
   now: null,        // {kind, …}
   under: [],        // 신청이 와서 잠시 덮인 창
@@ -23,7 +41,8 @@ const Dialog = {
     this.now = { kind, value: '', ...x };
     Settings.open = null;
     if (had) Stage.put({ md: 1 }); else { Stage.put({ md: 0 }); Stage.to('md', 1, 160); }
-    if (/^tour/.test(kind)) { Stage.put({ tr: 0 }); Stage.to('tr', 1, 620, 120, inOut); }
+    if (/^tour/.test(kind)) { const from = had && /^tour/.test(this.was || '') ? Number(this.was[4]) : 0; this.side = from ? Math.sign(Number(kind[4]) - from) : 0; Stage.put({ tr: 0, tp: from ? 0 : 1 }); Stage.to('tp', 1, 260); Stage.to('tr', 1, 2100, from ? 220 : 160, linear); }
+    this.was = kind;
     this.focus();
     Stage.run();
   },
@@ -109,6 +128,7 @@ const Dialog = {
         const ok = m.kind === 'clearOk';
         return { title: `${ok ? '성공' : '실패'} 기록을 모두 지울까요?`, lines: [line('받은 파일은 지우지 않아요')], buttons: [no(), b('지우기', yes(async () => setRecords(await invoke('clear_records', { which: ok ? 'ok' : 'fail' }))), 'red')] };
       }
+      case 'clearAll': return { title: '최근 전송 기록을 모두 지울까요?', lines: [line([S.recordsOk.length && `성공 ${S.recordsOk.length}개`, S.recordsFail.length && `실패 ${S.recordsFail.length}개`].filter(Boolean).join(' · '), true), line('받은 파일은 지우지 않아요')], buttons: [no(), b('모두 지우기', yes(async () => setRecords(await invoke('clear_records', { which: 'all' }))), 'red', { id: 'clear-all' })] };
       case 'reset': return {
         title: '설정을 처음으로 되돌릴까요?', table: [kv('되돌림', '저장 위치, 테마와 색, 화면 움직임, 알림, 기본 기간, 개발자 옵션'), kv('그대로 둠', '이 PC 이름, 기록, 신뢰하는 기기, 받은 파일')],
         buttons: [no(), b('초기화', yes(async () => {
@@ -123,7 +143,7 @@ const Dialog = {
       };
       case 'resetAll': return {
         title: 'P2PS를 처음 상태로 되돌릴까요?', table: [kv('지움', '모든 설정, 이 PC 이름, 기록, 신뢰하는 기기, 로그'), kv('그대로 둠', m.key ? '받은 파일' : '받은 파일, 기기 키')],
-        check: { text: '기기 키도 새로 만들기', on: !!m.key, bd: m.key ? t.btn : t.inline, bg: m.key ? t.btn : 'transparent', go: () => (m.key ? this.ask('resetAll') : this.ask('newKey')) },
+        check: { text: '기기 키도 새로 만들기', on: !!m.key, bd: m.key ? t.btn : t.edge, bg: m.key ? t.btn : 'transparent', go: () => (m.key ? this.ask('resetAll') : this.ask('newKey')) },
         buttons: [no(), b('완전 초기화', () => { if (m.busy) return; m.busy = true; invoke('reset_all', { newKey: !!m.key }).catch((e) => { this.close(); toast(errText(e), 7000); }); }, 'red')],
       };
       case 'newKey': return { title: '기기 키를 새로 만들까요?', lines: [line('이 PC가 다른 기기가 돼요.', true), line('다른 PC의 신뢰하는 기기에서 이 PC를 다시 등록해야 해요.')], esc: () => this.ask('resetAll'), buttons: [no('취소', () => this.ask('resetAll')), b('새로 만들기', () => this.ask('resetAll', { key: true }), 'red')] };
@@ -154,7 +174,7 @@ const Dialog = {
       }
       default: {
         const n = Number(m.kind[4]), done = () => { this.close(); if (!S.tourSeen) { S.tourSeen = true; invoke('tutorial_done'); } }, step = (k) => () => this.ask(`tour${k}`);
-        return { tour: { n, t1: n === 1, t2: n === 2, t3: n === 3, t4: n === 4, label: `4장 가운데 ${n}번째`, dots: [1, 2, 3, 4].map((k) => ({ bg: k === n ? t.blue : t.line })), skip: n < 4 ? done : null, dash: `${r2((Stage.k.tr ?? 1) * 100)} 200`, o: Stage.k.tr > 0.01 ? 1 : 0 }, title: TOUR[n - 1][0], lines: TOUR[n - 1].slice(1).map((q, i) => line(q, !i)), esc: done, buttons: [...(n > 1 ? [b('이전', step(n - 1))] : []), n < 4 ? b('다음', step(n + 1), 'send', { first: true, id: 'tour-next' }) : b('시작', done, 'send', { first: true, id: 'tour-end' })] };
+        return { tour: { n, t1: n === 1, t2: n === 2, t3: n === 3, t4: n === 4, label: `4장 가운데 ${n}번째`, dots: [1, 2, 3, 4].map((k) => ({ bg: k === n ? t.blue : t.line, w: k === n ? 18 : 7 })), skip: n < 4 ? done : null, x: r2(28 * this.side * (1 - out(clamp(Stage.k.tp)))), so: r2(Stage.k.tp), ...scene(n, Stage.k.tr) }, title: TOUR[n - 1][0], lines: TOUR[n - 1].slice(1).map((q, i) => line(q, !i)), esc: done, buttons: [...(n > 1 ? [b('이전', step(n - 1))] : []), n < 4 ? b('다음', step(n + 1), 'send', { first: true, id: 'tour-next' }) : b('시작', done, 'send', { first: true, id: 'tour-end' })] };
       }
     }
   },
