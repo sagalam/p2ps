@@ -507,6 +507,25 @@ mod tests {
         assert!(e.to_string().contains("FILE_CHANGED"));
     }
 
+    /// (v0.7.1) HELLO `look`: 정하지 않으면(CLI) 옛 버전과 바이트까지 같고, 있으면 옛 버전은 무시한다.
+    #[test]
+    fn hello_look_is_optional_both_ways() {
+        #[derive(Serialize, Deserialize, PartialEq, Debug)]
+        struct Old {
+            minor: u32,
+            caps: Vec<String>,
+            app: String,
+            name: String,
+        }
+        let old = Old { minor: 2, caps: vec!["zstd".into()], app: "p2ps-desktop 0.7.0".into(), name: "서재".into() };
+        let new = Hello { minor: 2, caps: vec!["zstd".into()], app: "p2ps-desktop 0.7.0".into(), name: "서재".into(), ..Default::default() };
+        assert_eq!(encode(&new).unwrap(), encode(&old).unwrap());
+        assert_eq!(ciborium::from_reader::<Hello, _>(encode(&old).unwrap().as_slice()).unwrap().look, "");
+        let with = Hello { look: "laptop,#4a6fb5".into(), ..new };
+        assert_eq!(ciborium::from_reader::<Old, _>(encode(&with).unwrap().as_slice()).unwrap(), old);
+        assert_eq!(ciborium::from_reader::<Hello, _>(encode(&with).unwrap().as_slice()).unwrap().look, "laptop,#4a6fb5");
+    }
+
     /// (v0.6.1, C10) HELLO `dec`·`cores`: 비어 있으면 CBOR에 안 들어가고(옛 버전과 같은 바이트), 있으면 새 버전이 읽고
     /// 옛 버전(칸을 모름)은 무시한다.
     #[test]
