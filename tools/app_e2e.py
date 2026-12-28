@@ -874,6 +874,8 @@ def t_trust_old(e):
         udst.trust_answer(True)
         expect(js_result(src)["ok"]["accepted"], "수락")
         forget(e)
+    if tuple(int(x) for x in e.b.js("return S.info.version").split(".")[:2]) >= (0, 7):
+        return  # v0.7.0부터는 신뢰 티켓을 알아서, 아래처럼 지어낸 티켓은 거절하는 게 맞다
     # 옛 버전은 신뢰 티켓을 못 만든다. 이번 버전이 만든 티켓의 기기 ID만 옛 앱의 것으로 바꿔, 티켓 칸이 든 신청을 보낸다.
     raw = e.a.invoke("trust_ticket_new")["ticket"].removeprefix("p2pstrust").upper()
     raw = base64.b32decode(raw + "=" * (-len(raw) % 8))
