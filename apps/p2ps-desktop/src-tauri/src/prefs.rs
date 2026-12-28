@@ -34,13 +34,11 @@ pub struct Prefs {
     /// 설정의 "화면" (v0.7.0): 색, 체크 표시, 움직임.
     #[serde(deserialize_with = "or_default")]
     pub look: Look,
-    /// 메인 화면 배치. 화면 쪽이 모양을 정한다 (프리셋 이름 + 칸 목록).
-    pub layout: Option<serde_json::Value>,
 }
 
 impl Default for Prefs {
     fn default() -> Self {
-        Self { trust_days: 7, tray: false, notify: Notify::default(), xfer: Xfer::default(), trust_auto: false, theme: ThemePref::default(), look: Look::default(), layout: None }
+        Self { trust_days: 7, tray: false, notify: Notify::default(), xfer: Xfer::default(), trust_auto: false, theme: ThemePref::default(), look: Look::default() }
     }
 }
 
@@ -448,11 +446,6 @@ pub fn sanitize(mut p: Prefs) -> Prefs {
     p.xfer.limit_mbps = p.xfer.limit_mbps.min(10_000);
     p.look.send = hex_color(&p.look.send, SEND_COLOR);
     p.look.recv = hex_color(&p.look.recv, RECV_COLOR);
-    if let Some(v) = &p.layout
-        && serde_json::to_vec(v).map(|b| b.len()).unwrap_or(0) > 16 * 1024
-    {
-        p.layout = None;
-    }
     p
 }
 
@@ -494,9 +487,10 @@ mod tests {
     fn look_and_theme() {
         let p: Prefs = serde_json::from_str(r#"{"trustDays":30,"layout":{"preset":"simple"}}"#).unwrap();
         assert_eq!((p.theme, p.trust_auto, &p.look), (ThemePref::System, false, &Look::default()));
-        assert!(p.look.check && p.look.motion == Motion::Line);
-        let p: Prefs = serde_json::from_str(r##"{"theme":"dark","look":{"colors":"violet-pink","check":false,"motion":"shot","send":"#ABCDEF"}}"##).unwrap();
-        assert_eq!((p.theme.window(), p.look.colors, p.look.check, p.look.motion), (Some(tauri::Theme::Dark), Colors::VioletPink, false, Motion::Shot));
+        assert!(p.look.check && p.look.motion == Motion::Line && p.look.animate);
+        assert!(serde_json::to_value(&p).unwrap().get("layout").is_none(), "없앤 메인 화면 꾸미기 값은 다음에 저장할 때 사라진다");
+        let p: Prefs = serde_json::from_str(r##"{"theme":"dark","look":{"colors":"violet-pink","check":false,"animate":false,"motion":"shot","send":"#ABCDEF"}}"##).unwrap();
+        assert_eq!((p.theme.window(), p.look.colors, p.look.check, p.look.motion, p.look.animate), (Some(tauri::Theme::Dark), Colors::VioletPink, false, Motion::Shot, false));
         assert_eq!(serde_json::to_value(&p).unwrap()["look"]["colors"], "violet-pink");
         assert_eq!(sanitize(p).look.send, "#abcdef");
         // 더 새 버전이 쓴 값이 있어도 나머지는 그대로 읽는다

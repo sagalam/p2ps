@@ -1,51 +1,310 @@
 'use strict';
-// 설정 화면 (v0.4.0~). 다음 묶음에서 새 모양으로 바뀐다. 전송 흐름은 app.js.
+// 설정 화면. 줄 하나하나는 여기서 자료로 만들고, 모양은 index.html의 "설정"이 정한다 (시안 §4.10 · §4.13).
 
-const KIND_APP = { desktop: '데스크톱 앱', cli: 'CLI', unknown: '알 수 없음' };
-const KIND_LABEL = { lan: 'LAN 직통 연결', direct: '기기 간 직통', relay: '중계 서버 경유', other: '기타 경로' };
+const PAGES = {
+  general: ['일반', 'M4 7h9M17 7h3M15 5v4M4 17h3M11 17h9M9 15v4'],
+  look: ['화면', 'M12 3.5a8.5 8.5 0 1 0 0 17a8.5 8.5 0 1 0 0-17zM12 3.5v17M12 8h7.4M12 12h8.5M12 16h7.4'],
+  notify: ['알림과 트레이', 'M6 16.5V11a6 6 0 0 1 12 0v5.5l1.5 1.5h-15zM10 21h4'],
+  nearby: ['주변 기기', 'M12 12v.01M8.6 15.4a4.8 4.8 0 0 1 0-6.8M15.4 8.6a4.8 4.8 0 0 1 0 6.8M5.6 18.4a9 9 0 0 1 0-12.8M18.4 5.6a9 9 0 0 1 0 12.8'],
+  trusted: ['신뢰하는 기기', 'M12 3l7.5 3v5.5c0 4.6-3.2 7.9-7.5 9.5-4.3-1.6-7.5-4.9-7.5-9.5V6zM8.8 12l2.3 2.3 4.2-4.6'],
+  labs: ['개발자 옵션', 'M8.5 7.5L4 12l4.5 4.5M15.5 7.5L20 12l-4.5 4.5'],
+  about: ['정보', 'M12 3.5a8.5 8.5 0 1 0 0 17a8.5 8.5 0 1 0 0-17zM12 11v5M12 7.8v.01'],
+};
+const GROUPS = [['앱', ['general', 'look', 'notify']], ['기기', ['nearby', 'trusted']], ['고급', ['labs', 'about']]];
+const DAYS = [[1, '1일'], [7, '7일'], [30, '30일'], [0, '무제한']];
+const MODES = [[false, '받을 때 묻기'], [true, '바로 받기']];
+const KINDS = [['incoming', '파일이 왔을 때'], ['request', '연결 요청'], ['trust', '신뢰 신청'], ['done', '전송이 끝났을 때'], ['failed', '전송이 실패했을 때']];
+const NETS = [['normal', '보통'], ['relay-only', '중계 서버만'], ['local-only', '같은 네트워크만']];
+const CODECS = [['auto', '자동'], ['lz4', 'lz4'], ['zstd1', 'zstd 1'], ['zstd3', 'zstd 3'], ['zstd9', 'zstd 9'], ['zstd19', 'zstd 19'], ['zstd-stream9', 'zstd 스트림 9'], ['zstd-stream19', 'zstd 스트림 19']];
+const CCS = [['cubic', 'CUBIC'], ['bbr3', 'BBR3'], ['new-reno', 'NewReno']];
+const WINDOWS = [['default', '기본'], ['large', '크게'], ['huge', '아주 크게']];
+const LIMITS = [0, 200, 100, 50, 20, 10, 5].map((n) => [n, n ? `${n} Mbps` : '제한 없음']);
+const FINISH = [['end', '끝에서 한꺼번에'], ['early', '받는 즉시']];
+const MOTW = [['create', '임시 파일을 만들 때'], ['done', '다 받았을 때']];
+const XFER_DEFAULT = { cc: 'cubic', window: 'default', limitMbps: 0, quicLog: true, compress: true, codec: 'auto', finish: 'end', motw: 'create', net: 'normal', lanXz: false, noBcj: false, noFastSwitch: false };
+const nameIn = (list, v) => (list.find((x) => x[0] === v) || list[0])[1];
 
-/** 별명@앞6글자를 화면용으로: 별명은 굵게, @뒤는 회색. */
-function handleNode(name, id, cls) {
-  return el('span', { class: cls || 'dev-name', title: `${name || 'P2PS'}@${id}` }, name || 'P2PS', el('span', { class: 'at', text: `@${id.slice(0, 6)}` }));
-}
+const Settings = {
+  page: 'general',
+  open: null,        // 열린 고르기 메뉴
+  up: false,         // 자리가 없어서 위로 열림
+  name: null,        // 이 PC 이름을 고치는 중인 글
+  copied: false,
+  noted: 'incoming', // 알림 시험에서 고른 종류
+  taps: [],
+  egg: '',
+  bench: { on: false, target: '', size: 314572800, secs: 20, live: '', stop: false },
 
-function devRow(main, sub, right, dotOn) {
-  return el('li', { class: 'dev-row' },
-    dotOn === undefined ? null : el('span', { class: `dev-dot${dotOn ? ' on' : ''}`, title: dotOn ? '주변에 있어요' : '주변에서 안 보여요' }),
-    el('div', { class: 'dev-main' }, main, sub),
-    ...right);
-}
+  turn(page) {
+    this.open = null;
+    if (page === this.page) { Stage.run(); return; }
+    this.page = page;
+    if (View.refs.setPane) View.refs.setPane.scrollTop = 0;
+    Stage.k.pg = 0;
+    Stage.to('pg', 1, 180);
+    Stage.to('gr', GROUPS.findIndex((g) => g[1].includes(page)), 260, 0, inOut);
+    if (page === 'look') this.play(150);
+    if (page === 'nearby') checkFirewall();
+  },
+  /** 위 미리보기가 한 번 움직인다. */
+  play(wait) { Stage.put({ pv: 0 }); Stage.to('pv', 1, 1700, wait, linear); },
+  /** 톱니를 눌러 열 때 / 닫을 때. */
+  shown(on) {
+    this.open = null;
+    if (on) { Stage.put({ gr: GROUPS.findIndex((g) => g[1].includes(this.page)) }); if (this.page === 'look') this.play(200); checkFirewall(); } else this.saveName();
+  },
 
-/** 톱니를 누름 / 닫음 (stage.js). */
+  // ───────────── 줄 만들기 ─────────────
+
+  row(name, sub, x) { return { key: name, name, sub: sub || '', pad: 0, dim: 1, menus: [], buttons: [], bold: true, ...x }; },
+  sw(on, go) { return { sw: { on, go } }; },
+  menu(id, now, list, go, off) {
+    return {
+      id, label: nameIn(list, now), open: this.open === id, off: !!off, top: this.up ? 'auto' : '38px', bottom: this.up ? '38px' : 'auto',
+      toggle: (e) => {
+        if (off) return;
+        const q = e.currentTarget.getBoundingClientRect(), z = View.refs.setPane.getBoundingClientRect();
+        this.up = z.bottom - q.bottom < list.length * 34 + 24;
+        this.open = this.open === id ? null : id;
+        Stage.run();
+      },
+      items: list.map(([v, label]) => ({ key: String(v), label, on: v === now, go: () => { this.open = null; if (v !== now) go(v); Stage.run(); } })),
+    };
+  },
+  choose(id, now, list, go, off) { return { menus: [this.menu(id, now, list, go, off)] }; },
+  btn(label, go, id) { return { key: label, label, go, id: id || null }; },
+
+  rows() {
+    const p = S.prefs, { row, btn } = this, x = p.xfer;
+    const xfer = (patch) => savePrefs({ xfer: { ...S.prefs.xfer, ...patch } });
+    const note = (patch) => savePrefs({ notify: { ...S.prefs.notify, ...patch } });
+    switch (this.page) {
+      case 'general': return [
+        row('저장 위치', shortPath(S.outDir), { title: S.outDir, buttons: [btn('바꾸기', pickOutDir)] }),
+        row('최근 전송 기록', '성공 · 실패 각각 최근 20개', { buttons: [btn('성공 지우기', () => Dialog.ask('clearOk')), btn('실패 지우기', () => Dialog.ask('clearBad'))] }),
+        row('로그', 'IP 주소가 들어 있어요. 공개하지 마세요.', { buttons: [btn('로그 폴더 열기', () => invoke('open_logs').catch((e) => toast(errText(e))))] }),
+        ...(S.fwState && S.fwState !== 'unknown' ? [row('방화벽 허용 지우기', 'P2PS를 지우기 전에 눌러 주세요', { buttons: [btn('지우기', removeFirewall)] })] : []),
+        row('초기화', '받은 파일은 지우지 않아요', { buttons: [btn('설정 초기화', () => Dialog.ask('reset'), 'reset-settings'), btn('완전 초기화', () => Dialog.ask('resetAll'), 'reset-all')] }),
+      ];
+      case 'look': return [row('화면 움직임', p.look.animate ? '' : '바뀐 모습만 바로 보여요', { ...this.sw(p.look.animate, () => this.look({ animate: !p.look.animate })), tall: true })];
+      case 'notify': {
+        const kid = (key, name) => row(name, '', { pad: 20, dim: p.notify.enabled ? 1 : 0.45, bold: false, ...this.sw(p.notify[key], async () => {
+          if (!p.notify.enabled) return;
+          await note({ [key]: !p.notify[key] });
+          if (S.prefs.notify[key] && key !== 'whenFocused') sampleNotify(key);
+        }) });
+        return [
+          row('창을 닫아도 계속 실행', '끝내려면 트레이 아이콘을 오른쪽 클릭하세요', this.sw(p.tray, async () => { await savePrefs({ tray: !p.tray }); if (!S.prefs.tray) toast('창을 닫으면 P2PS가 꺼져요'); })),
+          row('알림', '', this.sw(p.notify.enabled, async () => { await note({ enabled: !p.notify.enabled }); if (S.prefs.notify.enabled) sampleNotify('done'); })),
+          ...KINDS.map(([k, n]) => kid(k, n)), kid('whenFocused', 'P2PS를 보고 있을 때도 알림'),
+        ];
+      }
+      case 'nearby': {
+        const m = S.discover.mode, name = this.name === null ? S.nickname : this.name, fw = this.firewallRow();
+        return [
+          row('이 PC 이름', `상대 화면에 ${nameOf(cleanName(name))}@${S.deviceFull.slice(0, 6)}로 보여요`, { input: { value: name, type: (e) => { this.name = e.target.value; clearTimeout(this.nameAt); this.nameAt = setTimeout(() => this.saveName(true), 900); Stage.run(); }, done: () => this.saveName(), key: (e) => { if (e.key === 'Enter' && !e.isComposing) e.target.blur(); } } }),
+          row('주변에 이 PC 보이기', m === 'ten-minutes' ? `${discoverMins()}분 남음` : m === 'while-open' ? 'P2PS를 끄면 꺼져요' : '켜면 같은 공유기의 PC가 티켓 없이 보낼 수 있어요', this.choose('vis', m, [['off', '끄기'], ['ten-minutes', '10분 동안'], ['while-open', '앱을 켜 둔 동안']], setDiscoverMode)),
+          ...(fw ? [fw] : []),
+        ];
+      }
+      case 'trusted': {
+        const list = [...S.trusted].sort((a, b) => (b.expires > nowSec()) - (a.expires > nowSec()) || b.expires - a.expires);
+        return [
+          row('기기 추가', '티켓 없이 서로 보내요. 주고받을 때마다 기간이 다시 시작돼요.', { buttons: [btn('신뢰 티켓 만들기', () => Dialog.ticket(), 'trust-make'), btn('기기 추가', () => Dialog.add(), 'trust-add')] }),
+          row('기본 기간', '', this.choose('days', p.trustDays, DAYS, (v) => this.care(p.trustDays, p.trustAuto, v, p.trustAuto, true, () => savePrefs({ trustDays: v })))),
+          row('기본 받는 방식', '', this.choose('mode', p.trustAuto, MODES, (v) => this.care(p.trustDays, p.trustAuto, p.trustDays, v, true, () => savePrefs({ trustAuto: v })))),
+          ...list.map((t) => this.deviceRow(t)),
+          ...(list.length ? [] : [row('등록한 기기가 없어요', '', { bold: false })]),
+        ];
+      }
+      case 'labs': {
+        const pending = !(S.info && S.info.netForced) && x.net !== netMode();
+        const flag = (key, name, sub) => row(name, sub, this.sw(!!x[key], () => xfer({ [key]: !x[key] })));
+        return [
+          row('시험용 설정이에요. 평소에는 그대로 두세요.', '', { bold: false, buttons: [btn('기본값으로', async () => { await savePrefs({ xfer: { ...XFER_DEFAULT } }); toast('기본값으로 돌렸어요'); })] }),
+          row('연결 방식', pending ? `지금은 ${nameIn(NETS, netMode())}. 다시 시작하면 바뀌어요` : '', { ...this.choose('net', x.net, NETS, (v) => xfer({ net: v }), S.info.netForced), buttons: pending ? [btn('다시 시작', () => invoke('restart_app').catch((e) => toast(errText(e), 6000)))] : [] }),
+          row('압축', '끄면 보내지도 받지도 않아요', this.sw(x.compress, async () => { await xfer({ compress: !x.compress }); if (!S.prefs.xfer.compress) toast('압축을 껐어요'); })),
+          row('압축 방식', '', { ...this.choose('codec', x.codec, CODECS, (v) => xfer({ codec: v }), !x.compress), dim: x.compress ? 1 : 0.45 }),
+          row('혼잡 제어', '보낼 때', this.choose('cc', x.cc, CCS, (v) => xfer({ cc: v }))),
+          row('QUIC 창 크기', '', this.choose('win', x.window, WINDOWS, (v) => xfer({ window: v }))),
+          row('보내는 속도 상한', '전송 중에 바꿔도 바로 적용돼요', this.choose('cap', x.limitMbps, LIMITS.some((l) => l[0] === x.limitMbps) ? LIMITS : [[x.limitMbps, `${x.limitMbps} Mbps`], ...LIMITS], (v) => xfer({ limitMbps: v }))),
+          row('받은 파일 마무리', '받을 때', this.choose('finish', x.finish, FINISH, (v) => xfer({ finish: v }))),
+          row('출처 표시 시점', '', this.choose('motw', x.motw, MOTW, (v) => xfer({ motw: v }))),
+          flag('quicLog', 'QUIC 통계 기록'), flag('lanXz', 'LAN에서도 xz 쓰기'), flag('noBcj', '실행 파일 필터 끄기'), flag('noFastSwitch', '압축 레벨 천천히 바꾸기'),
+          row('알림 시험', '', { ...this.choose('noted', this.noted, KINDS, (v) => { this.noted = v; }), buttons: [btn('알림 띄워 보기', () => sampleNotify(this.noted))] }),
+          row('속도 시험', '파일 없이 네트워크만 재요', { buttons: [btn(this.bench.on ? '접기' : '시험하기', () => { this.bench.on = !this.bench.on; Stage.run(); }, 'bench-open')] }),
+        ];
+      }
+      case 'about': return [
+        row('이 PC', `${nameOf(S.nickname)}@${S.deviceFull.slice(0, 6)}`, { buttons: [btn(this.copied ? '복사했어요' : '기기 ID 복사', async () => { if (!(await copyText(S.deviceFull))) return; this.copied = true; Stage.run(); setTimeout(() => { this.copied = false; Stage.run(); }, 1800); })] }),
+        row('기기 키 파일', S.info.keyFile),
+        row('사용법', '', { buttons: [btn('다시 보기', () => Dialog.ask('tour1'), 'tour-again')] }),
+        row('라이선스', 'MIT OR Apache-2.0'),
+      ];
+      default: return [];
+    }
+  },
+
+  firewallRow() {
+    const { row, btn } = this, text = { blocked: '막고 있어 느릴 수 있어요', cancel: '막고 있어 느릴 수 있어요', asking: "Windows 확인 창에서 '예'를 눌러 주세요", managed: '회사나 학교에서 관리하는 PC라 바꿀 수 없어요' }[S.fw];
+    if (!text && S.fwState !== 'ok') return null; // 상태를 모르면 줄을 숨긴다
+    return row('Windows 방화벽', text || '허용했어요 · 같은 공유기의 PC만', { buttons: S.fw === 'blocked' || S.fw === 'cancel' ? [btn('고치기', fixFirewall)] : [] });
+  },
+
+  deviceRow(t) {
+    const { btn } = this, id = t.id, valid = t.expires > nowSec(), near = S.nearby.find((d) => d.id === id), dev = { icon: near && near.laptop ? LAPTOP : DESKTOP, code: id.slice(0, 6) };
+    const set = async (cmd, args) => { try { S.trusted = await invoke(cmd, args); Stage.run(); } catch (e) { toast(errText(e)); } };
+    if (!valid) return this.row(nameOf(t.name), '기간 끝남', { key: id, dev, buttons: [btn('다시 신청', () => Dialog.request({ id, name: t.name })), btn('지우기', () => invoke('trust_remove', { peer: id }))] });
+    return this.row(nameOf(t.name), daysLeft(t), {
+      key: id, dev,
+      menus: [
+        this.menu(`d${id}`, t.days, DAYS, (v) => this.care(t.days, t.autoAccept, v, t.autoAccept, false, () => set('trust_set_days', { peer: id, days: v }))),
+        this.menu(`m${id}`, t.autoAccept, MODES, (v) => this.care(t.days, t.autoAccept, t.days, v, false, () => set('trust_set_auto', { peer: id, auto: v }))),
+      ],
+      buttons: [btn('해제', async () => { await invoke('trust_remove', { peer: id }); toast('해제했어요'); })],
+    });
+  },
+  /** 바로 받기 · 무제한은 고르는 순간 한 번 물어본다. 취소하면 값이 그대로다. */
+  care(d0, a0, d1, a1, base, go) {
+    const long = d1 === 0 && d0 !== 0, auto = a1 && !a0;
+    if (!long && !auto) { go(); return; }
+    Dialog.ask(d1 === 0 && a1 ? 'both' : long ? 'forever' : 'auto', { yes: go, who: base ? '새로 등록하는 기기가' : '이 기기가' });
+  },
+
+  look(patch) {
+    savePrefs({ look: { ...S.prefs.look, ...patch } });
+    Stage.look = { ...Stage.look, ...patch };
+    this.play(150);
+  },
+  /** 정보의 로고를 2초 안에 다섯 번: 선 발사 ↔ 선 잇기. 화면 읽기 도구에는 알리지 않는다. */
+  tapLogo() {
+    const now = performance.now();
+    this.taps = [...this.taps.filter((t) => now - t < 2000), now];
+    if (this.taps.length >= 3) Stage.bump('kl', 0, 420);
+    if (this.taps.length < 5) return;
+    this.taps = [];
+    const on = Stage.look.motion !== 'shot', motion = on ? 'shot' : 'line';
+    Stage.look = { ...Stage.look, motion };
+    savePrefs({ look: { ...S.prefs.look, motion } });
+    this.egg = on ? '이제 선을 발사해요' : '선 잇기로 돌아왔어요';
+    clearTimeout(this.eggAt);
+    this.eggAt = setTimeout(() => { this.egg = ''; Stage.run(); }, 2600);
+  },
+
+  /** 이름은 멈추면 저장한다. `typing`이면 칸의 글은 건드리지 않는다. */
+  async saveName(typing) {
+    clearTimeout(this.nameAt);
+    const name = this.name;
+    if (name === null) return;
+    if (!typing) this.name = null;
+    if (cleanName(name) === S.nickname) return;
+    try {
+      const r = await invoke('set_nickname', { name });
+      S.nickname = r.nickname;
+      S.handle = r.handle;
+      meChanged();
+    } catch (e) { toast(errText(e)); }
+  },
+
+  // ───────────── 속도 시험 ─────────────
+
+  benchValues() {
+    const b = this.bench;
+    if (!b.on || this.page !== 'labs') return null;
+    const map = new Map(S.nearby.map((d) => [d.id, d.name]));
+    for (const t of S.trusted) if (t.expires > nowSec() && !map.has(t.id)) map.set(t.id, t.name);
+    const list = [...map].map(([id, name]) => [id, `${nameOf(name)}@${id.slice(0, 6)}`]);
+    if (!map.has(b.target)) b.target = list.length ? list[0][0] : '';
+    const best = Math.max(0, ...S.bench.map((r) => r.mbps)), off = !list.length || S.benchRunning, short = (s) => s.replace('창 ', '');
+    return {
+      menus: [this.menu('bt', b.target, list.length ? list : [['', '고를 수 있는 PC가 없어요']], (v) => { b.target = v; }, off), this.menu('bs', b.size, [[104857600, '100 MB'], [314572800, '300 MB'], [1073741824, '1 GB']], (v) => { b.size = v; }, S.benchRunning), this.menu('bl', b.secs, [[10, '최대 10초'], [20, '최대 20초'], [60, '최대 60초']], (v) => { b.secs = v; }, S.benchRunning)],
+      off, running: S.benchRunning, live: b.live, one: () => { if (!off) this.runBench([null]); }, all: () => { if (!off) this.runBench(CCS.map((c) => c[0])); }, stop: () => { b.stop = true; invoke('bench_cancel'); },
+      rows: S.bench.map((r, i) => ({ i, best: r.mbps === best && best > 0, mbps: fmtMbps(r.mbps), cc: r.cc, sub: `RTT ${r.rttMs.toFixed(1)} ms(최소 ${r.rttMinMs.toFixed(1)}) · 손실 ${r.lossPct.toFixed(2)}% · ${PATHS[r.path] || r.path} · 창 ${short(r.window)}/${short(r.peerWindow)}${r.limitMbps ? ` · 상한 ${r.limitMbps} Mbps` : ''} · ${hb(r.bytes)}`, who: `${r.peer} · ${(r.at || '').slice(5, 16)}` })),
+      clear: S.bench.length ? async () => { await invoke('bench_clear'); S.bench = []; Stage.run(); } : null,
+    };
+  },
+  async runBench(ccs) {
+    const b = this.bench;
+    if (!b.target || S.benchRunning) return;
+    S.benchRunning = true;
+    b.stop = false;
+    try {
+      for (const cc of ccs) {
+        if (b.stop) break;
+        this.benchLabel = nameIn(CCS, cc || S.prefs.xfer.cc);
+        b.live = `${this.benchLabel}로 연결하는 중`;
+        Stage.run();
+        try {
+          S.bench = [await invoke('bench_run', { target: b.target, bytes: b.size, secs: b.secs, cc }), ...S.bench].slice(0, 30);
+        } catch (e) { toast(`속도 시험: ${errText(e)}`, 8000); break; }
+      }
+    } finally { S.benchRunning = false; b.live = ''; Stage.run(); }
+  },
+
+  // ───────────── 그리기 ─────────────
+
+  values(t) {
+    const { st, gr, pg, pv, kl } = Stage.k, L = Stage.L, look = Stage.look, page = this.page, g = GROUPS.findIndex((x) => x[1].includes(page));
+    if (st <= 0.01 || Stage.sheetNow !== 'set') return { set: null };
+    const base = Stage.dark ? THEMES.dark : THEMES.light, shoot = look.motion === 'shot';
+    const len = shoot ? fall(clamp((pv - 0.3) / 0.09)) : inOut(clamp((pv - 0.1) / 0.55)), hit = shoot && pv > 0.39 && pv < 0.75 ? damp((pv - 0.39) / 0.36) * 12 : 0, end = clamp((pv - 0.72) / 0.12), x = 476 + hit;
+    const custom = look.colors === 'custom', pick = (key) => (e) => this.look({ [key]: e.target.value });
+    return {
+      set: {
+        o: r2(st), subY: r2(-45 * (1 - st)), subX: r2(lerp(0, 104, gr)), pgO: r2(pg), pgY: r2(8 * (1 - pg)), title: PAGES[page][0], isLook: page === 'look', isAbout: page === 'about', close: (e) => { if (this.open && !e.target.closest('.menu')) { this.open = null; Stage.run(); } },
+        groups: GROUPS.map(([name, pages], i) => ({ name, on: i === g, fg: i === g ? t.text : t.muted, go: () => { if (i !== g) this.turn(pages[0]); } })),
+        navs: GROUPS[g][1].map((id) => ({ id, name: PAGES[id][0], icon: PAGES[id][1], on: id === page, fg: id === page ? t.text : t.muted, w: id === page ? 600 : 400, bar: id === page ? t.blue : 'transparent', go: () => this.turn(id) })),
+        rows: this.rows().map((q, i) => ({ ...q, minH: q.tall ? 74 : 60, w: q.bold ? 600 : 400, line: i || page === 'look' || page === 'about' ? t.line : 'transparent', sw: q.sw ? { ...q.sw, bg: q.sw.on ? t.rbtn : t.inline } : null })),
+        bench: this.benchValues(), logoX: r2(kl * 7), tap: () => this.tapLogo(), ver: this.egg || `${S.info.version} · 테스트 빌드${S.info.tempKey ? ' · 임시 키' : ''}`,
+        themes: [['system', 'Windows와 같게'], ['light', '밝게'], ['dark', '어둡게']].map(([v, name]) => { const on = S.prefs.theme === v; return { name, on, bg: on ? t.hot : 'transparent', bd: on ? t.blue : t.inline, fg: on ? t.text : t.muted, go: () => savePrefs({ theme: v }) }; }),
+        colors: [['default', '기본'], ['violet-pink', '보라 · 분홍'], ['green-yellow', '초록 · 노랑'], ['orange-sky', '주황 · 하늘'], ['custom', '직접 고르기']].map(([v, name]) => { const c = dress(base, v === 'custom' ? [look.send, look.recv] : PAIRS[v]), on = look.colors === v; return { name, on, a: c.blue, b: c.teal, label: v === 'custom' ? '직접' : '', bd: on ? t.text : 'transparent', go: () => this.look({ colors: v }) }; }),
+        custom, mineA: look.send, mineB: look.recv, setA: pick('send'), setB: pick('recv'), check: { on: look.check, bg: look.check ? t.rbtn : t.inline, go: () => this.look({ check: !look.check }) },
+        pv: { d: `M104 44H${r2(x)}`, w: r2(4 + (shoot && pv < 0.42 ? 2 : 0)), dash: `${r2(len * 100)} 200`, o: len > 0.01 ? 1 : 0, base: shoot ? 0 : 1, x: r2(x), fill: r2(end), chk: look.check && end > 0.5, left: (L.paneW - 580) / 2, icon: LAPTOP },
+      },
+    };
+  },
+};
+
+// ───────────── 화면이 부르는 일 ─────────────
+
 function panelChanged(name) {
-  const box = $('old-settings');
-  if (name === 'set') { fillSettings(); box.hidden = false; }
+  Settings.shown(name === 'set');
   if (name === 'rec') refreshRecords();
 }
 
-/** 여닫는 움직임을 따라 옅어지게. */
-function paintSettings(st) {
-  const box = $('old-settings');
-  if (Stage.sheetNow !== 'set') { if (!box.hidden) box.hidden = true; return; }
-  box.style.opacity = st;
+async function savePrefs(patch) {
+  S.prefs = { ...S.prefs, ...patch };
+  Stage.run();
+  try {
+    S.prefs = await invoke('set_prefs', { prefs: S.prefs });
+  } catch (e) {
+    toast(errText(e), 7000);
+  }
+  Stage.run();
+  return S.prefs;
 }
+
+/** 어떤 알림인지 한 번 보여 준다. 연달아 누르면 2초에 한 번만 뜬다. */
+const sampleNotify = (kind) => invoke('notify_test', { kind }).catch((e) => toast(errText(e)));
 
 async function pickOutDir() {
   try {
     const p = await invoke('pick_folder', { start: S.outDir });
-    if (p) { S.outDir = p; renderOutDir(); }
+    if (p) { S.outDir = p; Stage.run(); }
   } catch (e) {
     toast(errText(e), 6000);
   }
 }
 
-function renderOutDir() {
-  $('set-out-dir').textContent = shortPath(S.outDir);
-  $('set-out-dir').title = S.outDir;
+async function removeFirewall() {
+  try {
+    const r = await invoke('firewall_remove');
+    gotFirewall(r.status.state);
+    if (r.outcome === 'done') { S.hiddenBars.add('fw-blocked'); renderBar(); toast('방화벽 허용을 지웠어요'); } else if (r.outcome === 'managed') toast('회사나 학교에서 관리하는 PC라 바꿀 수 없어요'); else if (r.outcome === 'failed') toast('방화벽 설정을 바꾸지 못했어요');
+  } catch (e) { toast(errText(e), 6000); }
 }
 
-
-/** 화면 미리 보기용 별명 정리 (진짜 정리는 Rust가 한다). */
+/** 화면 미리 보기용 이름 정리 (진짜 정리는 Rust가 한다). */
 function cleanName(v) {
   return v.normalize('NFC')
     .replace(/[\u0000-\u001f\u007f-\u009f\u200e\u200f\u202a-\u202e\u2066-\u2069\u00ad\u115f\u1160\u180e\u200b-\u200d\u2060-\u2064\u2800\u3164\ufeff\uffa0@＠]/g, '')
@@ -53,491 +312,9 @@ function cleanName(v) {
     .slice(0, 20).trimEnd();
 }
 
-function showTab(name) {
-  for (const t of document.querySelectorAll('#old-settings .tab')) {
-    const on = t.dataset.tab === name;
-    t.setAttribute('aria-selected', String(on));
-    if (on) $('settings-title').textContent = t.textContent.trim();
-  }
-  for (const p of document.querySelectorAll('.settings-panel')) p.hidden = p.dataset.panel !== name;
-  const content = document.querySelector('.settings-content');
-  content.scrollTop = 0;
-  if (name === 'xfer') renderBenchTargets();
-}
-
-function fillSettings() {
-  renderOutDir();
-  $('set-nickname').value = S.nickname;
-  $('set-handle-preview').textContent = S.handle;
-  $('about-version').textContent = `v${S.info.version} · 테스트 빌드${S.info.tempKey ? ' · 임시 키(시험용)' : ''}`;
-  $('about-handle').textContent = S.handle;
-  $('about-id').textContent = S.deviceFull;
-  $('about-key').textContent = S.info.keyFile;
-  $('about-logs').textContent = S.info.logDir;
-  renderDiscover();
-  renderTrustList();
-  renderPrefs();
-  renderBench();
-  renderBenchTargets();
-}
-
-async function saveName() {
-  try {
-    const r = await invoke('set_nickname', { name: $('set-nickname').value });
-    S.nickname = r.nickname;
-    S.handle = r.handle;
-    $('set-nickname').value = r.nickname;
-    $('set-handle-preview').textContent = r.handle;
-    $('about-handle').textContent = r.handle;
-    meChanged();
-    toast(`별명을 저장했어요: ${r.handle}`);
-  } catch (e) {
-    toast(errText(e));
-  }
-}
-
-function renderDiscover() {
-  const m = S.discover.mode, mins = discoverMins();
-  $('set-discover').value = m;
-  $('set-discover-note').textContent = m === 'ten-minutes' ? `${mins}분 남음` : m === 'while-open' ? 'P2PS를 끄면 꺼져요' : '꺼 둬도 다른 PC는 찾을 수 있어요';
-}
-
-// ───────────── 신뢰하는 기기 ─────────────
-
-function renderTrustList() {
-  const ul = $('trust-list');
-  ul.replaceChildren();
-  const list = [...S.trusted].sort((a, b) => (b.expires > nowSec()) - (a.expires > nowSec()) || b.expires - a.expires);
-  for (const t of list) {
-    const valid = t.expires > nowSec();
-    const kind = peerAppKind(t.app);
-    const sub = el('span', { class: `dev-sub${valid ? '' : ' expired'}`, text: valid ? `${t.days === 0 ? '기간 없음' : daysLeft(t)}${kind ? ` · ${KIND_APP[kind]}` : ''}` : '기간이 끝났어요 · 다시 신청하면 기본 기간으로 시작해요' });
-    const right = [];
-    if (valid) {
-      const days = el('select', { 'aria-label': `${t.name || 'P2PS'} 신뢰 기간`, title: '신뢰 기간 (기간이 있으면 주고받을 때마다 다시 그만큼)' },
-        ...[[1, '1일'], [7, '7일'], [30, '30일'], [0, '무제한']].map(([v, l]) => el('option', { value: String(v), text: l })));
-      days.value = String(t.days ?? 7);
-      days.addEventListener('change', async () => {
-        try {
-          S.trusted = await invoke('trust_set_days', { peer: t.id, days: Number(days.value) });
-          toast(Number(days.value) === 0 ? `${t.name || 'P2PS'}@${t.id.slice(0, 6)}: 기간 없이 계속 신뢰해요. 해제하면 끝나요.` : `${t.name || 'P2PS'}@${t.id.slice(0, 6)}: 지금부터 ${days.value}일`);
-          renderTrustList();
-        } catch (e) { toast(errText(e)); }
-      });
-      right.push(days);
-      const sel = el('select', { 'aria-label': `${t.name || 'P2PS'}에서 받는 방식` },
-        el('option', { value: 'ask', text: '수락 후 받기' }),
-        el('option', { value: 'auto', text: '바로 받기' }));
-      sel.value = t.autoAccept ? 'auto' : 'ask';
-      sel.addEventListener('change', async () => {
-        S.trusted = await invoke('trust_set_auto', { peer: t.id, auto: sel.value === 'auto' });
-        toast(sel.value === 'auto' ? `${t.name || 'P2PS'}@${t.id.slice(0, 6)}에서 오는 파일은 묻지 않고 바로 받아요.` : '받을 때마다 물어볼게요.');
-      });
-      right.push(sel);
-    } else {
-      right.push(el('button', { type: 'button', class: 'btn ghost sm', text: '다시 신청', onclick: () => openTrustAdd({ id: t.id, name: t.name }, true) }));
-    }
-    right.push(el('button', {
-      type: 'button', class: 'btn ghost sm', text: valid ? '해제' : '지우기',
-      onclick: async () => {
-        await invoke('trust_remove', { peer: t.id });
-        if (valid) toast('해제했어요. 상대 PC가 켜져 있으면 상대 목록에서도 빠져요.');
-      },
-    }));
-    ul.append(devRow(handleNode(t.name, t.id), sub, right));
-  }
-  if (!list.length) {
-    ul.append(el('li', { class: 'dev-empty', text: '아직 신뢰하는 기기가 없어요. [+ 기기 추가]를 누르거나, 최근 전송 기록을 열어 "대상 PC를 신뢰하는 기기로 설정"을 누르세요.' }));
-  }
-  if (S.prefs) $('pf-trust-days').value = String(S.prefs.trustDays);
-}
-
-/** 신청할 수 있는 기기: 주변 기기 + 최근에 주고받은 데스크톱 앱. */
-function trustCandidates() {
-  const map = new Map();
-  for (const d of S.nearby) map.set(d.id, { id: d.id, name: d.name, src: '주변 기기' });
-  for (const r of [...S.recordsOk, ...S.recordsFail]) {
-    if (r.legacy || !r.peer || peerAppKind(r.peer.app) === 'cli' || map.has(r.peer.id)) continue;
-    map.set(r.peer.id, { id: r.peer.id, name: r.peer.name || '', src: '최근 전송' });
-  }
-  for (const t of S.trusted) if (!map.has(t.id)) map.set(t.id, { id: t.id, name: t.name, src: '신뢰 목록' });
-  map.delete(S.deviceFull);
-  return [...map.values()];
-}
-
-function matchCandidates(q) {
-  const all = trustCandidates();
-  q = q.trim();
-  if (!q) return all.slice(0, 8);
-  if (/^[0-9a-f]{64}$/i.test(q)) {
-    const id = q.toLowerCase();
-    const known = all.find((c) => c.id === id);
-    return [known || { id, name: '', src: '기기 ID' }];
-  }
-  let name = q, pre = '';
-  const at = q.lastIndexOf('@');
-  if (at >= 0) { name = q.slice(0, at).trim(); pre = q.slice(at + 1).trim().toLowerCase(); }
-  const ln = name.toLowerCase();
-  return all.filter((c) => {
-    const cn = (c.name || 'P2PS').toLowerCase();
-    if (pre && !c.id.startsWith(pre)) return false;
-    if (!ln) return !!pre;
-    return cn.includes(ln) || (!pre && ln.length >= 3 && /^[0-9a-f]+$/.test(ln) && c.id.startsWith(ln));
-  });
-}
-
-function renderSuggest() {
-  const ul = $('ta-suggest');
-  ul.replaceChildren();
-  const list = S.taSel ? trustCandidates().filter((c) => c.id === S.taSel) : matchCandidates($('ta-input').value);
-  for (const c of list) {
-    const t = trustValid(c.id);
-    const row = devRow(handleNode(c.name, c.id),
-      el('span', { class: 'dev-sub', text: `${c.src}${t ? ` · 이미 신뢰함 (${daysLeft(t)})` : ''}` }), []);
-    row.setAttribute('role', 'option');
-    row.setAttribute('aria-selected', String(S.taSel === c.id || list.length === 1));
-    row.addEventListener('click', () => {
-      S.taSel = c.id;
-      $('ta-input').value = `${c.name || 'P2PS'}@${c.id.slice(0, 6)}`;
-      renderSuggest();
-    });
-    ul.append(row);
-  }
-  const q = $('ta-input').value.trim();
-  const dupNames = !S.taSel && list.length > 1 && q && !q.includes('@') && new Set(list.map((c) => (c.name || '').toLowerCase())).size < list.length;
-  $('ta-hint').textContent = q && !list.length
-    ? '찾는 기기가 없어요. 상대 P2PS의 설정 → 정보에 있는 전체 기기 ID(64글자)를 붙여 넣어 주세요.'
-    : dupNames
-      ? '같은 별명이 여러 개예요. 목록에서 고르거나 @ 뒤 6글자까지 넣어 주세요.'
-      : '주변 기기와 최근에 주고받은 기기에서 찾아요. 같은 별명이 여러 개면 @ 뒤 6글자로 골라 주세요.';
-  $('ta-send').disabled = S.taPending || !(S.taSel || (q && list.length === 1));
-}
-
-function taTarget() {
-  if (S.taSel) return trustCandidates().find((c) => c.id === S.taSel) || { id: S.taSel, name: '' };
-  const list = matchCandidates($('ta-input').value);
-  return list.length === 1 ? list[0] : null;
-}
-
-function openTrustAdd(prefill, sendNow) {
-  if (S.taPending) { $('modal-trust-add').hidden = false; return; }
-  $('ta-form').hidden = false;
-  $('ta-wait').hidden = true;
-  $('ta-error').hidden = true;
-  S.taSel = prefill ? prefill.id : null;
-  $('ta-input').value = prefill ? `${prefill.name || 'P2PS'}@${prefill.id.slice(0, 6)}` : '';
-  renderSuggest();
-  $('modal-trust-add').hidden = false;
-  if (prefill && sendNow) sendTrust(prefill);
-  else $('ta-input').focus();
-}
-
-function closeTrustAdd() {
-  $('modal-trust-add').hidden = true;
-}
-
-async function sendTrust(target) {
-  const t = target && target.id ? target : taTarget();
-  if (!t || S.taPending) return;
-  S.taPending = true;
-  $('ta-error').hidden = true;
-  $('ta-form').hidden = true;
-  $('ta-wait').hidden = false;
-  $('ta-handle').textContent = `${t.name || 'P2PS'}@${t.id.slice(0, 6)}`;
-  $('ta-code').textContent = '··· ···';
-  $('ta-wait-text').textContent = '상대 PC에 연결하는 중…';
-  try {
-    const r = await invoke('trust_request', { peer: t.id, name: t.name || null });
-    S.taPending = false;
-    if (r.accepted) {
-      closeTrustAdd();
-      toast(r.message, 6000);
-    } else {
-      $('ta-form').hidden = false;
-      $('ta-wait').hidden = true;
-      $('ta-error').textContent = r.message;
-      $('ta-error').hidden = false;
-      if ($('modal-trust-add').hidden) toast(`신뢰 신청: ${r.message}`, 6000);
-    }
-  } catch (e) {
-    S.taPending = false;
-    $('ta-form').hidden = false;
-    $('ta-wait').hidden = true;
-    $('ta-error').textContent = errText(e);
-    $('ta-error').hidden = false;
-    if ($('modal-trust-add').hidden) toast(`신뢰 신청: ${errText(e)}`, 7000);
-  }
-  renderSuggest();
-}
-
-on('trust:pending', (p) => {
-  $('ta-handle').textContent = p.handle;
-  $('ta-code').textContent = p.code;
-  $('ta-wait-text').textContent = '상대가 수락하기를 기다리는 중…';
-});
-
-on('trust:incoming', (p) => {
-  S.trustIn = p.rid;
-  const kind = peerAppKind(p.app);
-  $('ti-handle').textContent = kind && kind !== 'desktop' ? `${p.handle} · ${KIND_APP[kind]}` : p.handle;
-  $('ti-code').textContent = p.code;
-  $('ti-days').textContent = trustDaysLabel() === '무제한' ? '기간 없이 (설정의 기본 기간: 무제한)' : `${trustDaysLabel()} 동안`;
-  $('modal-trust-in').hidden = false;
-  $('ti-no').focus();
-});
-
-on('trust:incoming-gone', (rid) => {
-  if (S.trustIn !== rid) return;
-  S.trustIn = null;
-  $('modal-trust-in').hidden = true;
-  toast('신뢰 신청이 끝났어요 (시간이 지났거나 상대가 그만뒀어요).');
-});
-
-function answerTrust(yes) {
-  if (S.trustIn === null) return;
-  invoke('trust_answer', { rid: S.trustIn, yes });
-  S.trustIn = null;
-  $('modal-trust-in').hidden = true;
-  if (yes) toast(`수락했어요. 서로 신뢰하는 기기가 됐어요 (${trustDaysLabel()}).`);
-}
-
-on('trust:changed', (list) => {
-  S.trusted = list || [];
-  renderTrustList();
-  renderDevices();
-});
-
-on('trust:revoked', (handle) => toast(`${handle}이(가) 신뢰하는 기기에서 이 PC를 뺐어요.`, 6000));
-
-// ───────────── 설정 저장 (v0.4.0: 신뢰 기본 기간·트레이·알림·전송 방식·메인 화면) ─────────────
-
-const CC_LABEL = { cubic: 'CUBIC', bbr3: 'BBR3', 'new-reno': 'NewReno' };
-const NET_LABEL = { normal: '보통', 'relay-only': '중계 서버만', 'local-only': '같은 네트워크만' };
-
-function renderDev(x) {
-  $('pf-net').value = x.net || 'normal';
-  $('pf-lan-xz').checked = !!x.lanXz;
-  $('pf-no-bcj').checked = !!x.noBcj;
-  $('pf-no-fast').checked = !!x.noFastSwitch;
-  // --local-only 인자로 켠 시험용 실행은 설정과 상관없이 같은 네트워크만
-  const forced = !!(S.info && S.info.netForced);
-  const pending = !forced && (x.net || 'normal') !== netMode();
-  $('pf-net').disabled = forced;
-  $('pf-net-restart').hidden = !pending;
-  $('pf-net-note').textContent = pending ? `지금은 "${NET_LABEL[netMode()]}"이에요. 다시 시작하면 "${NET_LABEL[x.net || 'normal']}"(으)로 바뀌어요.` : '';
-}
-
-async function savePrefs(patch) {
-  const next = { ...S.prefs, ...patch };
-  S.prefs = next;
-  try {
-    S.prefs = await invoke('set_prefs', { prefs: next });
-  } catch (e) {
-    toast(errText(e), 7000);
-  }
-  renderPrefs();
-  return S.prefs;
-}
-
-function renderPrefs() {
-  const p = S.prefs;
-  if (!p) return;
-  $('pf-tray').checked = p.tray;
-  $('pf-notify').checked = p.notify.enabled;
-  for (const c of document.querySelectorAll('#notify-kinds input[data-nk]')) {
-    c.checked = !!p.notify[c.dataset.nk];
-    c.disabled = !p.notify.enabled;
-  }
-  $('notify-kinds').classList.toggle('off', !p.notify.enabled);
-  $('pf-trust-days').value = String(p.trustDays);
-  $('pf-cc').value = p.xfer.cc;
-  $('pf-window').value = p.xfer.window;
-  const lim = $('pf-limit');
-  if (![...lim.options].some((o) => o.value === String(p.xfer.limitMbps))) lim.append(el('option', { value: String(p.xfer.limitMbps), text: `${p.xfer.limitMbps} Mbps` }));
-  lim.value = String(p.xfer.limitMbps);
-  $('pf-quic-log').checked = p.xfer.quicLog;
-  $('pf-compress').checked = p.xfer.compress !== false;
-  $('pf-codec').value = p.xfer.codec || 'auto';
-  $('pf-finish').value = p.xfer.finish || 'end';
-  $('pf-motw').value = p.xfer.motw || 'create';
-  $('pf-codec').disabled = p.xfer.compress === false;
-  $('pf-codec-row').classList.toggle('off', p.xfer.compress === false);
-  renderDev(p.xfer);
-}
-
-function wirePrefs() {
-  $('pf-tray').addEventListener('change', async () => {
-    await savePrefs({ tray: $('pf-tray').checked });
-    toast(S.prefs.tray ? '이제 창을 닫으면 알림 영역(트레이)에 남아요.' : '이제 창을 닫으면 P2PS가 끝나요.');
-  });
-  // 켜는 순간 어떤 알림인지 한 번 보여 준다 (v0.7.0, 피드백 10번). 연달아 켜면 2초에 한 번만 뜬다.
-  const sample = (kind) => invoke('notify_test', { kind }).catch((e) => toast(errText(e)));
-  $('pf-notify').addEventListener('change', async () => {
-    await savePrefs({ notify: { ...S.prefs.notify, enabled: $('pf-notify').checked } });
-    if (S.prefs.notify.enabled) sample('done');
-  });
-  for (const c of document.querySelectorAll('#notify-kinds input[data-nk]')) {
-    c.addEventListener('change', async () => {
-      await savePrefs({ notify: { ...S.prefs.notify, [c.dataset.nk]: c.checked } });
-      if (c.checked && c.dataset.nk !== 'whenFocused') sample(c.dataset.nk);
-    });
-  }
-  $('pf-notify-test').addEventListener('click', () => sample($('pf-notify-kind').value));
-  $('pf-trust-days').addEventListener('change', () => savePrefs({ trustDays: Number($('pf-trust-days').value) }));
-  const xfer = (patch) => savePrefs({ xfer: { ...S.prefs.xfer, ...patch } });
-  $('pf-cc').addEventListener('change', () => xfer({ cc: $('pf-cc').value }));
-  $('pf-window').addEventListener('change', () => xfer({ window: $('pf-window').value }));
-  $('pf-limit').addEventListener('change', () => xfer({ limitMbps: Number($('pf-limit').value) }));
-  $('pf-quic-log').addEventListener('change', () => xfer({ quicLog: $('pf-quic-log').checked }));
-  $('pf-compress').addEventListener('change', async () => {
-    await xfer({ compress: $('pf-compress').checked });
-    toast(S.prefs.xfer.compress ? '압축을 켰어요. 다음 전송부터 적용돼요.' : '압축을 껐어요. 이 PC는 압축해서 보내지도 받지도 않아요.');
-  });
-  $('pf-codec').addEventListener('change', () => xfer({ codec: $('pf-codec').value }));
-  $('pf-finish').addEventListener('change', () => xfer({ finish: $('pf-finish').value }));
-  $('pf-motw').addEventListener('change', () => xfer({ motw: $('pf-motw').value }));
-  $('pf-net').addEventListener('change', () => xfer({ net: $('pf-net').value }));
-  $('pf-lan-xz').addEventListener('change', () => xfer({ lanXz: $('pf-lan-xz').checked }));
-  $('pf-no-bcj').addEventListener('change', () => xfer({ noBcj: $('pf-no-bcj').checked }));
-  $('pf-no-fast').addEventListener('change', () => xfer({ noFastSwitch: $('pf-no-fast').checked }));
-  $('pf-restart').addEventListener('click', async () => {
-    $('pf-restart').disabled = true;
-    try {
-      await invoke('restart_app');
-    } catch (e) {
-      $('pf-restart').disabled = false;
-      toast(errText(e), 6000);
-    }
-  });
-  $('pf-xfer-reset').addEventListener('click', async () => {
-    await xfer({ cc: 'cubic', window: 'default', limitMbps: 0, quicLog: true, compress: true, codec: 'auto', finish: 'end', motw: 'create', net: 'normal', lanXz: false, noBcj: false, noFastSwitch: false });
-    toast(netMode() !== 'normal' && !S.info.netForced ? '기본값으로 돌렸어요. 연결 방식은 다시 시작하면 돌아와요.' : '개발자 옵션을 기본값으로 돌렸어요.');
-  });
-}
-
-// ───────────── 속도 시험 ─────────────
-
-function benchTargets() {
-  const map = new Map();
-  for (const d of S.nearby) map.set(d.id, { id: d.id, label: `${d.name || 'P2PS'}@${d.id.slice(0, 6)} · 주변 기기` });
-  for (const t of S.trusted.filter((x) => x.expires > nowSec())) {
-    if (!map.has(t.id)) map.set(t.id, { id: t.id, label: `${t.name || 'P2PS'}@${t.id.slice(0, 6)} · 신뢰하는 기기` });
-  }
-  return [...map.values()];
-}
-
-function renderBenchTargets() {
-  const sel = $('bench-target');
-  const keep = sel.value;
-  sel.replaceChildren();
-  const list = benchTargets();
-  for (const t of list) sel.append(el('option', { value: t.id, text: t.label }));
-  if (!list.length) sel.append(el('option', { value: '', text: '고를 수 있는 기기가 없어요 (주변 기기·신뢰하는 기기)', disabled: true }));
-  if (list.some((t) => t.id === keep)) sel.value = keep;
-  const none = !list.length;
-  $('bench-go').disabled = none || S.benchRunning;
-  $('bench-compare').disabled = none || S.benchRunning;
-}
-
-function renderBench() {
-  const tb = $('bench-rows');
-  tb.replaceChildren();
-  const best = S.bench.reduce((m, r) => Math.max(m, r.mbps), 0);
-  for (const r of S.bench) {
-    const at = (r.at || '').slice(5, 19);
-    tb.append(el('tr', { class: r.mbps === best && best > 0 ? 'best' : '' },
-      el('td', { text: at }),
-      el('td', { text: r.cc }),
-      el('td', { class: 'num', text: `${r.mbps.toFixed(0)} Mbps` }),
-      el('td', { class: 'num', text: `${r.rttMs.toFixed(1)} · ${r.rttMinMs.toFixed(1)} ms` }),
-      el('td', { class: 'num', text: `${r.lossPct.toFixed(2)}%`, title: `잃은 패킷 ${r.lostPackets} / 보낸 패킷 ${r.sentPackets}` }),
-      el('td', {}, el('span', { class: 'path-text', 'data-kind': r.path, text: KIND_LABEL[r.path] || r.path })),
-      el('td', { text: `${r.window.replace('창 ', '')} / ${r.peerWindow.replace('창 ', '')}` }),
-      el('td', { text: r.limitMbps ? `${r.limitMbps} Mbps` : '없음' }),
-      el('td', { class: 'num', text: `${hb(r.bytes)}${r.timeCapped ? ' ⏱' : ''}`, title: r.timeCapped ? '시간 제한으로 크기를 다 채우지 못하고 끝냈어요' : '' }),
-      el('td', { class: 'mono', text: r.peer })));
-  }
-  if (!S.bench.length) tb.append(el('tr', {}, el('td', { class: 'empty', colspan: '10', text: '아직 결과가 없어요. 받는 PC를 고르고 [시험하기]를 눌러 보세요.' })));
-}
-
-let benchStop = false;
-let benchLabel = '';
-
-async function runBench(ccs) {
-  const target = $('bench-target').value;
-  if (!target || S.benchRunning) return;
-  const bytes = Number($('bench-size').value);
-  const secs = Number($('bench-secs').value);
-  S.benchRunning = true;
-  benchStop = false;
-  $('bench-go').disabled = true;
-  $('bench-compare').disabled = true;
-  $('bench-stop').hidden = false;
-  $('bench-live').hidden = false;
-  try {
-    for (const cc of ccs) {
-      if (benchStop) break;
-      benchLabel = CC_LABEL[cc || S.prefs.xfer.cc];
-      $('bench-live-text').textContent = `${benchLabel}로 연결하는 중…`;
-      try {
-        const r = await invoke('bench_run', { target, bytes, secs, cc });
-        S.bench.unshift(r);
-        S.bench = S.bench.slice(0, 30);
-        renderBench();
-      } catch (e) {
-        toast(`속도 시험: ${errText(e)}`, 8000);
-        break;
-      }
-    }
-  } finally {
-    S.benchRunning = false;
-    $('bench-stop').hidden = true;
-    $('bench-live').hidden = true;
-    renderBenchTargets();
-  }
-}
-
-function wireBench() {
-  $('bench-go').addEventListener('click', () => runBench([null]));
-  $('bench-compare').addEventListener('click', () => runBench(['cubic', 'bbr3', 'new-reno']));
-  $('bench-stop').addEventListener('click', () => { benchStop = true; invoke('bench_cancel'); });
-  $('bench-clear').addEventListener('click', async () => { await invoke('bench_clear'); S.bench = []; renderBench(); });
-}
-
 on('bench:progress', (p) => {
-  $('bench-live-text').textContent = `${benchLabel} · ${hb(p.sent)} 보냄 (${Math.round(p.secs)}초) · 지금 ${Math.round(p.mbps)} Mbps · ${KIND_LABEL[p.path] || ''} · RTT ${p.rttMs.toFixed(1)}ms`;
+  Settings.bench.live = `${Settings.benchLabel} · ${hb(p.sent)} 보냄 · ${fmtMbps(p.mbps)} · RTT ${p.rttMs.toFixed(1)} ms · ${Math.round(p.secs)}초`;
+  Stage.run();
 });
-on('bench:incoming', (p) => toast(`${p.handle}이(가) 속도 시험 중이에요 (최대 ${hb(p.maxBytes)}). 받은 데이터는 저장하지 않고 버려요.`, 6000));
-on('bench:incoming-done', () => toast('속도 시험이 끝났어요.'));
-
-// ───────────── 버튼 ─────────────
-
-function wireSettings() {
-  $('settings-close').addEventListener('click', () => Stage.shut());
-  $('settings-x').addEventListener('click', () => Stage.shut());
-  wirePrefs();
-  wireBench();
-  for (const t of document.querySelectorAll('#old-settings .tab')) t.addEventListener('click', () => showTab(t.dataset.tab));
-  $('set-discover').addEventListener('change', () => setDiscoverMode($('set-discover').value));
-  // 신뢰하는 기기
-  $('trust-add').addEventListener('click', () => openTrustAdd());
-  $('ta-close').addEventListener('click', closeTrustAdd);
-  $('ta-cancel').addEventListener('click', closeTrustAdd);
-  $('ta-hide').addEventListener('click', closeTrustAdd);
-  $('ta-input').addEventListener('input', () => { S.taSel = null; $('ta-error').hidden = true; renderSuggest(); });
-  $('ta-input').addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); if (!$('ta-send').disabled) sendTrust(); } });
-  $('ta-send').addEventListener('click', sendTrust);
-  $('ti-yes').addEventListener('click', () => answerTrust(true));
-  $('ti-no').addEventListener('click', () => answerTrust(false));
-  $('set-change-dir').addEventListener('click', pickOutDir);
-  $('set-open-logs').addEventListener('click', () => invoke('open_logs').catch((er) => toast(errText(er))));
-  $('set-clear-ok').addEventListener('click', async () => { setRecords(await invoke('clear_records', { which: 'ok' })); toast('성공 기록을 지웠어요.'); });
-  $('set-clear-fail').addEventListener('click', async () => { setRecords(await invoke('clear_records', { which: 'fail' })); toast('실패 기록을 지웠어요.'); });
-  $('set-nickname').addEventListener('input', () => {
-    const v = cleanName($('set-nickname').value);
-    $('set-handle-preview').textContent = `${v || 'P2PS'}@${S.deviceFull.slice(0, 6)}`;
-  });
-  $('set-nickname').addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); saveName(); } });
-  $('set-save-name').addEventListener('click', saveName);
-  $('about-copy-id').addEventListener('click', async () => { if (await copyText(S.deviceFull)) toast('기기 ID를 복사했어요.'); });
-}
+on('bench:incoming', (p) => toast(`${p.handle.split('@')[0]}에서 속도 시험 중이에요. 받은 데이터는 저장하지 않아요.`, 6000));
+on('bench:incoming-done', () => toast('속도 시험이 끝났어요'));

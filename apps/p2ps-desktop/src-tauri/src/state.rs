@@ -83,6 +83,9 @@ impl NetStatus {
 pub struct UiState {
     #[serde(default)]
     pub notice_ack: bool,
+    /// 튜토리얼을 봤거나 건너뜀 (v0.7.0).
+    #[serde(default)]
+    pub tutorial_seen: bool,
     /// 기기 별명 (정리한 뒤, 비면 `P2PS@…`로 보임).
     #[serde(default)]
     pub nickname: String,

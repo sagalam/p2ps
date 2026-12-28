@@ -4,11 +4,10 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>P2PS</title>
-<link rel="stylesheet" href="old.css">
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
-<!-- 화면 틀. 쓰는 법은 view.js, 값은 stage.js의 values(). 자리와 움직임은 시안(P2PS-ui-mockup-v1) 그대로. -->
+<!-- 화면 틀. 쓰는 법은 view.js, 값은 stage.js · settings.js · dialog.js의 values(). 자리와 움직임은 시안(P2PS-ui-mockup-v1) 그대로. -->
 <template id="t-app">
 
 <header class="top">
@@ -180,334 +179,64 @@
   <button type="button" class="b send" id="first-go" @click="on.begin">시작</button>
 </section>
 
+<!-- ───── 설정 ───── -->
+<div class="subwrap" v-if="set"><div class="subbar" :style="transform: translateY({{set.subY}}px)"><nav aria-label="설정 묶음"><button type="button" v-for="q in set.groups" v-key="name" @click="q.go" :aria-pressed="q.on" :style="color: {{q.fg}}">{{q.name}}</button><span aria-hidden="true" :style="transform: translateX({{set.subX}}px)"></span></nav></div></div>
+<section class="sheet" id="settings" aria-label="설정" v-if="set" @click="set.close" :style="opacity: {{set.o}}">
+  <nav class="side" aria-label="세부 설정" :style="left: {{L.navX}}px"><button type="button" v-for="q in set.navs" v-key="id" @click="q.go" :data-page="q.id" :aria-pressed="q.on" :style="color: {{q.fg}}; font-weight: {{q.w}}"><span aria-hidden="true" :style="background: {{q.bar}}"></span><svg class="ic" viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path :d="q.icon"/></svg>{{q.name}}</button></nav>
+  <div class="scroll pane" ref="setPane" :style="left: {{L.paneX}}px"><div class="pane-in" :style="width: {{L.paneW}}px; opacity: {{set.pgO}}; transform: translateY({{set.pgY}}px)">
+    <h1 class="sr">{{set.title}}</h1>
+    <div v-if="set.isLook">
+      <div class="pv" :style="left: {{set.pv.left}}px" aria-hidden="true">
+        <svg viewBox="0 0 580 88"><defs><linearGradient id="gp" gradientUnits="userSpaceOnUse" x1="104" y1="0" x2="476" y2="0"><stop class="from" offset="0.12"/><stop class="to" offset="0.88"/></linearGradient></defs><path d="M104 44H476" stroke="var(--line)" stroke-width="4" :opacity="set.pv.base"/><path :d="set.pv.d" pathLength="100" stroke="url(#gp)" :stroke-width="set.pv.w" :stroke-dasharray="set.pv.dash" :opacity="set.pv.o"/></svg>
+        <span class="pv-dot a"><svg class="ic i28" viewBox="0 0 24 24"><path d="M6 3h8l4 4v14H6zM14 3v4h4"/></svg></span>
+        <span class="pv-dot b" :style="left: {{set.pv.x}}px"><i :style="transform: scale({{set.pv.fill}})"></i><svg class="ic i28" viewBox="0 0 24 24"><path :d="set.pv.icon"/></svg><em v-if="set.pv.chk"><svg class="ic i13" viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg></em></span>
+        <b :style="opacity: {{set.pv.fill}}">다 보냈어요</b>
+      </div>
+      <div class="set-line tall"><b>테마</b><div class="row"><button type="button" class="chip-btn" v-for="q in set.themes" v-key="name" @click="q.go" :aria-pressed="q.on" :style="border-color: {{q.bd}}; background: {{q.bg}}; color: {{q.fg}}">{{q.name}}</button></div></div>
+      <div class="set-line tall"><b>색</b><div class="colors"><div><button type="button" v-for="q in set.colors" v-key="name" @click="q.go" :aria-pressed="q.on" :aria-label="q.name" :title="q.name" :style="border-color: {{q.bd}}"><i :style="background: {{q.a}}"></i><i :style="background: {{q.b}}"></i>{{q.label}}</button></div><div class="mine" v-if="set.custom"><label>보내는 쪽<input type="color" :value="set.mineA" @change="set.setA"></label><label>받는 쪽<input type="color" :value="set.mineB" @change="set.setB"></label></div></div></div>
+      <div class="set-line tall"><b>다 보내거나 받으면 체크 표시</b><button type="button" class="sw" role="switch" @click="set.check.go" :aria-checked="set.check.on" aria-label="다 보내거나 받으면 체크 표시" :style="background: {{set.check.bg}}"><span></span></button></div>
+    </div>
+    <div class="about" v-if="set.isAbout"><button type="button" id="egg" tabindex="-1" aria-hidden="true" @click="set.tap" :style="transform: translateX({{set.logoX}}px)"><svg width="58" height="61" viewBox="12 10 42 44"><path class="lg-s" d="M43 16H27.5a8 8 0 0 0 0 16h9a8 8 0 0 1 0 16H21"/><circle class="lg-n" cx="47.5" cy="16" r="5.5"/><circle class="lg-n" cx="16.5" cy="48" r="5.5"/></svg></button><div><b>P2PS</b><span class="muted" role="status">{{set.ver}}</span></div></div>
+    <div class="set-line" v-for="q in set.rows" v-key="key" :data-row="q.key" :style="min-height: {{q.minH}}px; padding-left: {{q.pad}}px; border-top-color: {{q.line}}; opacity: {{q.dim}}">
+      <span class="set-dev" v-if="q.dev"><svg class="ic i19" viewBox="0 0 24 24" aria-hidden="true"><path :d="q.dev.icon"/></svg></span>
+      <span class="set-text"><span :style="font-weight: {{q.w}}">{{q.name}}<i class="mono" v-if="q.dev"> @{{q.dev.code}}</i></span><small v-if="q.sub" :title="q.title">{{q.sub}}</small></span>
+      <input type="text" class="set-input" id="set-name" v-if="q.input" :value="q.input.value" @input="q.input.type" @change="q.input.done" @keydown="q.input.key" aria-label="이 PC 이름" placeholder="P2PS" maxlength="20" autocomplete="off" spellcheck="false">
+      <span class="menu" v-for="m in q.menus" v-key="id" :data-menu="m.id"><button type="button" @click="m.toggle" :aria-expanded="m.open" :aria-disabled="m.off">{{m.label}}<svg class="ic i14 muted" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg></button><span class="menu-list" v-if="m.open" :style="top: {{m.top}}; bottom: {{m.bottom}}"><button type="button" v-for="x in m.items" v-key="key" @click="x.go" :aria-pressed="x.on">{{x.label}}</button></span></span>
+      <button type="button" class="b line h34" v-for="b in q.buttons" v-key="key" @click="b.go" :id="b.id">{{b.label}}</button>
+      <button type="button" class="sw" role="switch" v-if="q.sw" @click="q.sw.go" :aria-checked="q.sw.on" :aria-label="q.name" :style="background: {{q.sw.bg}}"><span></span></button>
+    </div>
+    <div class="bench" v-if="set.bench">
+      <div class="bench-top"><span class="menu" v-for="m in set.bench.menus" v-key="id" :data-menu="m.id"><button type="button" @click="m.toggle" :aria-expanded="m.open" :aria-disabled="m.off">{{m.label}}<svg class="ic i14 muted" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg></button><span class="menu-list" v-if="m.open" :style="top: {{m.top}}; bottom: {{m.bottom}}"><button type="button" v-for="x in m.items" v-key="key" @click="x.go" :aria-pressed="x.on">{{x.label}}</button></span></span></div>
+      <div class="row"><button type="button" class="b send h34" id="bench-go" @click="set.bench.one" :aria-disabled="set.bench.off">시험하기</button><button type="button" class="b line h34" @click="set.bench.all" :aria-disabled="set.bench.off">혼잡 제어 3가지 비교</button><button type="button" class="b line h34" v-if="set.bench.running" @click="set.bench.stop">그만두기</button><span class="grow"></span><button type="button" class="b text h34" v-if="set.bench.clear" @click="set.bench.clear">결과 지우기</button></div>
+      <small class="muted" role="status" v-if="set.bench.live">{{set.bench.live}}</small>
+      <div class="bench-row" v-for="r in set.bench.rows" v-key="i" :data-best="r.best"><b>{{r.mbps}}</b><span><span>{{r.cc}}</span><small>{{r.sub}}</small></span><small>{{r.who}}</small></div>
+    </div>
+  </div></div>
+</section>
+
+<!-- ───── 창 하나로 모두 처리 (dialog.js) ───── -->
+<div class="scrim" v-if="dlg" :style="background: {{dlg.scrim}}; opacity: {{dlg.o}}"><section class="dlg" id="dialog" role="dialog" aria-modal="true" ref="dialog" :aria-label="dlg.title" :style="width: {{dlg.w}}px; border-color: {{dlg.bd}}; transform: translateY({{dlg.y}}px)">
+  <div class="tour" aria-hidden="true" v-if="dlg.tour">
+    <svg viewBox="0 0 412 140"><defs><linearGradient id="gt" gradientUnits="userSpaceOnUse" x1="92" y1="0" x2="320" y2="0"><stop class="from" offset="0.1"/><stop class="to" offset="0.9"/></linearGradient></defs><path d="M92 70H320" stroke="var(--line)" stroke-width="4"/><path d="M92 70H320" pathLength="100" stroke="url(#gt)" stroke-width="4" :stroke-dasharray="dlg.tour.dash" :opacity="dlg.tour.o"/></svg>
+    <div v-if="dlg.tour.t1"><span class="td a"><svg class="ic i30" viewBox="0 0 24 24"><path d="M6 3h8l4 4v14H6zM14 3v4h4"/></svg></span><span class="td b empty"><svg class="ic i30" viewBox="0 0 24 24"><path :d="dlg.lap"/></svg></span></div>
+    <div v-if="dlg.tour.t2"><span class="td a"><svg class="ic i30" viewBox="0 0 24 24"><path :d="dlg.lap"/></svg></span><span class="tk-mini"><span class="mono">endpointac…</span><b>받기</b></span><span class="td b"><svg class="ic i30" viewBox="0 0 24 24"><path d="M12 4v10M8 10.5l4 4 4-4M5 15v4.5h14V15"/></svg></span></div>
+    <div v-if="dlg.tour.t3"><span class="td a"><svg class="ic i30" viewBox="0 0 24 24"><path :d="dlg.lap"/></svg></span><strong class="mono cd l">821 289</strong><span class="eq">=</span><strong class="mono cd r">821 289</strong><span class="td b"><svg class="ic i30" viewBox="0 0 24 24"><path :d="dlg.pc"/></svg></span></div>
+    <div v-if="dlg.tour.t4"><span class="td a"><svg class="ic i30" viewBox="0 0 24 24"><path :d="dlg.lap"/></svg></span><span class="shield"><svg class="ic" viewBox="0 0 24 24"><path d="M12 3l7.5 3v5.5c0 4.6-3.2 7.9-7.5 9.5-4.3-1.6-7.5-4.9-7.5-9.5V6zM8.8 12l2.3 2.3 4.2-4.6"/></svg></span><span class="td b"><svg class="ic i30" viewBox="0 0 24 24"><path :d="dlg.pc"/></svg></span></div>
+  </div>
+  <h2 id="dlg-title" :style="text-align: {{dlg.align}}">{{dlg.title}}</h2>
+  <span class="dlg-badge" v-if="dlg.badge"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l7.5 3v5.5c0 4.6-3.2 7.9-7.5 9.5-4.3-1.6-7.5-4.9-7.5-9.5V6zM8.8 12l2.3 2.3 4.2-4.6"/></svg>{{dlg.badge}}</span>
+  <p v-for="q in dlg.lines" v-key="i" :style="color: {{q.fg}}; text-align: {{dlg.align}}">{{q.text}}</p>
+  <div v-if="dlg.input"><input type="text" class="dlg-input" id="ta-input" :value="dlg.input.value" @input="dlg.input.type" @keydown="dlg.input.key" aria-label="신뢰 티켓 또는 이름" placeholder="신뢰 티켓 또는 이름" autocomplete="off" spellcheck="false">
+    <div class="cands"><button type="button" class="cand" v-for="c in dlg.cands" v-key="id" @click="c.go" :aria-pressed="c.on"><span class="set-dev" :style="border-color: {{c.ring}}; color: {{c.ring}}"><svg class="ic i19" viewBox="0 0 24 24" aria-hidden="true"><path :d="c.icon"/></svg></span><span class="set-text"><b>{{c.name}} <i class="mono">@{{c.code}}</i></b><small>{{c.from}}</small></span></button><small class="muted" id="ta-note" role="status" v-if="dlg.note">{{dlg.note}}</small></div></div>
+  <div v-if="dlg.ticket"><div class="dlg-ticket"><span class="mono">{{dlg.ticket}}</span><button type="button" @click="dlg.copy">{{dlg.copyText}}</button></div><small class="muted dlg-left" role="timer">{{dlg.left}}</small></div>
+  <div class="dlg-code" v-if="dlg.code"><strong class="code" id="dlg-code">{{dlg.code}}</strong><span>{{dlg.warn}}</span></div>
+  <div class="dlg-kv" v-for="q in dlg.table" v-key="k"><span>{{q.k}}</span><span>{{q.v}}</span></div>
+  <button type="button" class="dlg-check" id="dlg-check" role="checkbox" v-if="dlg.check" :aria-checked="dlg.check.on" @click="dlg.check.go"><span :style="border-color: {{dlg.check.bd}}; background: {{dlg.check.bg}}"><svg class="ic i14" viewBox="0 0 24 24" aria-hidden="true" v-if="dlg.check.on"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg></span>{{dlg.check.text}}</button>
+  <div class="dlg-end tour-end" v-if="dlg.tour"><span class="grow"><button type="button" class="b text h38" id="tour-skip" v-if="dlg.tour.skip" @click="dlg.tour.skip">건너뛰기</button></span><span class="tour-dots" role="img" :aria-label="dlg.tour.label"><i v-for="q in dlg.tour.dots" :style="background: {{q.bg}}"></i></span><span class="grow end"><button type="button" v-for="b in dlg.buttons" v-key="label" :class="b.cls" :id="b.id" :data-first="b.first" @click="b.go">{{b.label}}</button></span></div>
+  <div class="dlg-end" v-if="dlg.plain"><button type="button" v-for="b in dlg.buttons" v-key="label" :class="b.cls" :id="b.id" :data-first="b.first" :aria-disabled="b.off" @click="b.go">{{b.label}}</button></div>
+</section></div>
+
 </template>
-
-<!-- 설정: 다음 묶음에서 새 모양으로 바뀐다 -->
-  <section class="screen sheet" id="old-settings" hidden>
-    <div class="settings-layout">
-      <nav class="settings-nav" role="tablist" aria-label="설정" aria-orientation="vertical">
-        <div class="nav-title">설정</div>
-        <div class="nav-group">앱</div>
-        <button type="button" role="tab" class="tab nav-item" data-tab="general" aria-selected="true"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h10"/></svg><span>일반</span></button>
-        <button type="button" role="tab" class="tab nav-item" data-tab="notify" aria-selected="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 16V11a6 6 0 0 1 12 0v5l2 2H4z"/><path d="M10 20a2 2 0 0 0 4 0"/></svg><span>알림·트레이</span></button>
-        <div class="nav-group">기기</div>
-        <button type="button" role="tab" class="tab nav-item" data-tab="nearby" aria-selected="false"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="2"/><path d="M7.8 7.8a6 6 0 0 0 0 8.4M16.2 7.8a6 6 0 0 1 0 8.4M4.9 4.9a10 10 0 0 0 0 14.2M19.1 4.9a10 10 0 0 1 0 14.2"/></svg><span>주변 기기</span></button>
-        <button type="button" role="tab" class="tab nav-item" data-tab="trusted" aria-selected="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l7 3v6c0 4.5-3 7.5-7 9-4-1.5-7-4.5-7-9V6z"/><path d="M9 12l2 2 4-4"/></svg><span>신뢰하는 기기</span></button>
-        <div class="nav-group">고급</div>
-        <button type="button" role="tab" class="tab nav-item" data-tab="xfer" aria-selected="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 17h12M13 13l4 4-4 4"/><path d="M20 7H8M11 3L7 7l4 4"/></svg><span>개발자 옵션</span></button>
-        <button type="button" role="tab" class="tab nav-item" data-tab="about" aria-selected="false"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v6M12 7.5v.5"/></svg><span>정보</span></button>
-        <div class="nav-spacer"></div>
-        <button type="button" class="nav-back" id="settings-close">← 돌아가기</button>
-      </nav>
-
-      <div class="settings-content">
-        <div class="settings-head">
-          <h1 id="settings-title">일반</h1>
-          <button type="button" class="icon-btn" id="settings-x" aria-label="설정 닫기" title="닫기 (Esc)">
-            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>
-          </button>
-        </div>
-
-        <section class="settings-panel" data-panel="general">
-          <div class="set-row">
-            <div class="set-label"><strong>받은 파일 저장 위치</strong><span class="muted small">받기 화면과 티켓 없이 받을 때 쓰는 폴더예요</span></div>
-            <div class="set-value"><span class="folder-path" id="set-out-dir"></span><button type="button" class="btn ghost sm" id="set-change-dir">바꾸기</button></div>
-          </div>
-          <div class="set-row">
-            <div class="set-label"><strong>로그</strong><span class="muted small">전송마다 하나, 최근 30개. IP 주소가 들어 있으니 공개하지 마세요</span></div>
-            <div class="set-value"><button type="button" class="btn ghost sm" id="set-open-logs">로그 폴더 열기</button></div>
-          </div>
-          <div class="set-row">
-            <div class="set-label"><strong>최근 전송 기록</strong><span class="muted small">성공·실패 각각 20개까지 남아요. 공용 PC는 끝나고 지워 주세요</span></div>
-            <div class="set-value"><button type="button" class="btn ghost sm" id="set-clear-ok">성공 기록 지우기</button><button type="button" class="btn ghost sm" id="set-clear-fail">실패 기록 지우기</button></div>
-          </div>
-        </section>
-
-        <section class="settings-panel" data-panel="notify" hidden>
-          <div class="set-row">
-            <div class="set-label"><strong>창을 닫으면 트레이로</strong><span class="muted small">창의 ×를 눌러도 끝나지 않고 알림 영역(시계 옆)에 남아요. 그동안에도 파일을 받을 수 있어요. 끝내려면 트레이 아이콘을 오른쪽 클릭 → 끝내기</span></div>
-            <div class="set-value"><label class="switch"><input type="checkbox" id="pf-tray"><span></span></label></div>
-          </div>
-          <div class="set-row">
-            <div class="set-label"><strong>시스템 알림</strong><span class="muted small">Windows 알림으로 알려 줘요. 알림을 누르면 P2PS 창이 열려요</span></div>
-            <div class="set-value"><label class="switch"><input type="checkbox" id="pf-notify"><span></span></label></div>
-          </div>
-          <div class="check-list" id="notify-kinds">
-            <label class="check"><input type="checkbox" data-nk="incoming"><span><b>파일이 왔을 때</b><span class="muted small">주변 기기·신뢰하는 기기가 티켓 없이 보냈을 때</span></span></label>
-            <label class="check"><input type="checkbox" data-nk="request"><span><b>연결 요청</b><span class="muted small">티켓을 받은 PC가 연결해서 허용을 기다릴 때</span></span></label>
-            <label class="check"><input type="checkbox" data-nk="trust"><span><b>신뢰하는 기기 신청</b><span class="muted small">다른 PC가 신뢰하는 기기를 신청했을 때</span></span></label>
-            <label class="check"><input type="checkbox" data-nk="done"><span><b>전송이 끝났을 때</b></span></label>
-            <label class="check"><input type="checkbox" data-nk="failed"><span><b>전송이 멈췄을 때</b><span class="muted small">오류, 상대가 그만둠, 받지 않음, 해시 불일치</span></span></label>
-            <label class="check"><input type="checkbox" data-nk="whenFocused"><span><b>창이 앞에 있어도 알림</b><span class="muted small">끄면 창이 뒤에 있거나 트레이에 있을 때만 알려요</span></span></label>
-          </div>
-        </section>
-
-        <section class="settings-panel" data-panel="nearby" hidden>
-          <div class="set-row column">
-            <div class="set-label"><strong>기기 별명</strong><span class="muted small">상대 화면에 <b>별명@기기 ID 앞 6글자</b>로 보여요. 1~20자, @는 못 써요. 비우면 P2PS로 보여요</span></div>
-            <div class="name-edit">
-              <input type="text" id="set-nickname" maxlength="20" autocomplete="off" spellcheck="false" placeholder="별명 1~20자 (비워 두면 P2PS)">
-              <button type="button" class="btn primary sm" id="set-save-name">저장</button>
-            </div>
-            <div class="handle-preview">상대에게 보이는 이름 <span class="mono handle" id="set-handle-preview"></span></div>
-            <p class="muted small">별명은 누구나 같은 걸 쓸 수 있어요. 처음 연결할 때는 꼭 양쪽 화면의 <b>확인 코드 6자리</b>를 비교하세요.</p>
-          </div>
-          <div class="set-row">
-            <div class="set-label"><strong>주변 기기로 탐색</strong><span class="muted small">켜 두면 같은 네트워크의 P2PS 목록에 이 PC가 보이고, 티켓 없이 파일을 받을 수 있어요. 받을 때마다 받을지 물어봐요</span></div>
-            <div class="set-value">
-              <select id="set-discover" aria-label="주변 기기로 탐색">
-                <option value="off">꺼짐</option>
-                <option value="ten-minutes">10분 동안</option>
-                <option value="while-open">앱을 켜 둔 동안</option>
-              </select>
-            </div>
-          </div>
-          <p class="muted small" id="set-discover-note">꺼져 있어도 다른 PC는 볼 수 있어요. 앱을 다시 켜면 꺼짐으로 돌아가요.</p>
-        </section>
-
-        <section class="settings-panel" data-panel="trusted" hidden>
-          <div class="row-between panel-top">
-            <div class="set-label"><strong>신뢰하는 기기</strong><span class="muted small">서로 신뢰하는 기기끼리는 티켓 없이 보낼 수 있어요. 기간은 기기마다 고르고, 기간이 있으면 서로 주고받을 때마다 다시 그만큼 늘어나요</span></div>
-            <button type="button" class="btn primary sm" id="trust-add">+ 기기 추가</button>
-          </div>
-          <div class="set-row">
-            <div class="set-label"><strong>새로 신뢰할 때 기본 기간</strong><span class="muted small">신청을 보내거나 수락할 때 이 기간으로 시작해요. 나중에 기기마다 바꿀 수 있어요</span></div>
-            <div class="set-value">
-              <select id="pf-trust-days" aria-label="새로 신뢰할 때 기본 기간">
-                <option value="1">1일</option>
-                <option value="7">7일</option>
-                <option value="30">30일</option>
-                <option value="0">무제한</option>
-              </select>
-            </div>
-          </div>
-          <ul class="dev-list trust-list" id="trust-list"></ul>
-          <p class="muted small">받는 방식: <b>수락 후 받기</b>는 받을 때마다 물어봐요. <b>바로 받기</b>는 묻지 않고 저장 위치에 바로 받아요 (저장 공간이 모자라면 물어봐요). <b>무제한 + 바로 받기</b>면 그 기기가 언제든 묻지 않고 파일을 넣을 수 있으니, 내 기기끼리만 쓰세요.</p>
-        </section>
-
-        <section class="settings-panel" data-panel="xfer" hidden>
-          <div class="warn-box small">시험용 설정이에요. 평소에는 기본값(연결 보통 · 시험 스위치 꺼짐 · 압축 자동 · CUBIC · 창 기본 · 상한 없음 · 마무리 끝에서 한꺼번에 · 출처 표시 만들 때)을 그대로 두세요. 바꾸면 <b>다음 연결부터</b> 적용되고(연결 방식만 다시 시작해야 함), 전송 기록에 어떤 방식이었는지 남아요.</div>
-          <div class="set-row">
-            <div class="set-label"><strong>연결 방식</strong><span class="muted small"><b>중계 서버만</b>은 같은 공유기에 있어도 공용 중계 서버로만 주고받아요(느려요). <b>같은 네트워크만</b>은 중계 서버·인터넷을 쓰지 않아서 다른 네트워크의 기기와는 연결되지 않아요. 두 PC 중 한쪽만 바꿔도 돼요</span></div>
-            <div class="set-value">
-              <select id="pf-net" aria-label="연결 방식">
-                <option value="normal">보통 (기본)</option>
-                <option value="relay-only">중계 서버만</option>
-                <option value="local-only">같은 네트워크만</option>
-              </select>
-            </div>
-          </div>
-          <div class="restart-row" id="pf-net-restart" hidden>
-            <span class="small" id="pf-net-note"></span>
-            <button type="button" class="btn primary sm" id="pf-restart">지금 다시 시작</button>
-          </div>
-          <div class="set-row">
-            <div class="set-label"><strong>LAN에서도 xz 쓰기</strong><span class="muted small mono-tag">LAN_XZ</span><span class="muted small">원래는 회선이 30 Mbps보다 빠르면 xz를 쓰지 않아요. 켜면 빠른 회선에서도 후보에 넣어요</span></div>
-            <div class="set-value"><label class="switch"><input type="checkbox" id="pf-lan-xz" aria-label="LAN에서도 xz 쓰기"><span></span></label></div>
-          </div>
-          <div class="set-row">
-            <div class="set-label"><strong>실행 파일 필터 끄기</strong><span class="muted small mono-tag">NO_BCJ</span><span class="muted small">exe·dll을 더 잘 줄이는 x86 필터를 쓰지 않아요</span></div>
-            <div class="set-value"><label class="switch"><input type="checkbox" id="pf-no-bcj" aria-label="실행 파일 필터 끄기"><span></span></label></div>
-          </div>
-          <div class="set-row">
-            <div class="set-label"><strong>압축 레벨 천천히 바꾸기</strong><span class="muted small mono-tag">NO_FAST_SWITCH</span><span class="muted small">레벨을 바로 바꾸지 않고 v0.6.0처럼 두 번 확인한 뒤 바꿔요</span></div>
-            <div class="set-value"><label class="switch"><input type="checkbox" id="pf-no-fast" aria-label="압축 레벨 천천히 바꾸기"><span></span></label></div>
-          </div>
-          <div class="set-row">
-            <div class="set-label"><strong>알림 시험</strong><span class="muted small">종류마다 어떻게 보이는지 띄워 봐요. 안 뜨면 Windows 설정 → 시스템 → 알림에서 P2PS(포터블 실행 파일은 "Windows PowerShell")가 꺼져 있는지 보세요. 언제 Windows로 넘겼는지는 주변 기기 로그에 남아요</span></div>
-            <div class="set-value">
-              <select id="pf-notify-kind" aria-label="시험할 알림">
-                <option value="incoming">파일이 왔을 때</option>
-                <option value="request">연결 요청</option>
-                <option value="trust">신뢰 신청</option>
-                <option value="done">전송이 끝났을 때</option>
-                <option value="failed">전송이 실패했을 때</option>
-              </select>
-              <button type="button" class="btn ghost sm" id="pf-notify-test">시험하기</button>
-            </div>
-          </div>
-          <div class="set-row">
-            <div class="set-label"><strong>압축</strong><span class="muted small">문서·코드처럼 잘 줄어드는 파일을 줄여서 보내요. 자동이면 회선 속도와 이 PC의 CPU를 재서 lz4·zstd 중 가장 빠른 쪽을 골라요. 사진·영상·ZIP처럼 안 줄어드는 파일은 원본 그대로 보내요. 끄면 <b>보내지도 받지도 않아요</b>. 상대가 v0.4.0 이하이거나 압축을 껐으면 원본으로 보내요</span></div>
-            <div class="set-value"><label class="switch"><input type="checkbox" id="pf-compress"><span></span></label></div>
-          </div>
-          <div class="set-row" id="pf-codec-row">
-            <div class="set-label"><strong>압축 방식</strong><span class="muted small">비교 시험용으로 한 가지를 고정할 수 있어요. 평소에는 자동</span></div>
-            <div class="set-value">
-              <select id="pf-codec" aria-label="압축 방식">
-                <option value="auto">자동 (기본)</option>
-                <option value="lz4">lz4 고정 (가장 가벼움)</option>
-                <option value="zstd1">zstd 1 고정</option>
-                <option value="zstd3">zstd 3 고정</option>
-                <option value="zstd9">zstd 9 고정</option>
-                <option value="zstd19">zstd 19 고정 (가장 세게, 느림)</option>
-                <option value="zstd-stream9">zstd 스트림 9 고정 (v0.6 상대만)</option>
-                <option value="zstd-stream19">zstd 스트림 19 고정 (v0.6 상대만, 가장 세게)</option>
-              </select>
-            </div>
-          </div>
-          <div class="set-row">
-            <div class="set-label"><strong>혼잡 제어</strong><span class="muted small">"얼마나 빨리 보낼지" 정하는 규칙. 이 PC가 <b>보낼 때</b> 쓰여요. BBR3는 손실·지연이 있는 먼 경로에서 유리할 수 있어요</span></div>
-            <div class="set-value">
-              <select id="pf-cc" aria-label="혼잡 제어">
-                <option value="cubic">CUBIC (기본)</option>
-                <option value="bbr3">BBR3</option>
-                <option value="new-reno">NewReno</option>
-              </select>
-            </div>
-          </div>
-          <div class="set-row">
-            <div class="set-label"><strong>QUIC 창 크기</strong><span class="muted small">한 번에 답을 기다리지 않고 보낼 수 있는 양. 먼 경로(RTT가 큰 경로)에서 속도 상한을 정해요. 받는 창은 <b>받는 PC의 설정</b>이 쓰여요</span></div>
-            <div class="set-value">
-              <select id="pf-window" aria-label="QUIC 창 크기">
-                <option value="default">기본 (스트림 1.25 MB · 보내기 10 MB)</option>
-                <option value="large">크게 (8 MB · 64 MB)</option>
-                <option value="huge">아주 크게 (16 MB · 128 MB)</option>
-              </select>
-            </div>
-          </div>
-          <div class="set-row">
-            <div class="set-label"><strong>보내는 속도 상한 (양보 모드)</strong><span class="muted small">보내는 동안 집 인터넷이 느려지지 않게 이 PC가 보내는 속도를 제한해요. 혼잡 제어는 그대로예요. 전송 중에 바꿔도 바로 적용돼요</span></div>
-            <div class="set-value">
-              <select id="pf-limit" aria-label="보내는 속도 상한">
-                <option value="0">제한 없음</option>
-                <option value="200">200 Mbps</option>
-                <option value="100">100 Mbps</option>
-                <option value="50">50 Mbps</option>
-                <option value="20">20 Mbps</option>
-                <option value="10">10 Mbps</option>
-                <option value="5">5 Mbps</option>
-              </select>
-            </div>
-          </div>
-          <div class="set-row">
-            <div class="set-label"><strong>받은 파일 마무리</strong><span class="muted small">이 PC가 <b>받을 때</b> 쓰여요. Windows 백신은 받은 파일을 <b>닫을 때</b> 내용을 검사해요. <b>끝에서 한꺼번에</b>는 받는 동안 파일을 닫지 않고, 끝에서 모든 파일의 이름을 먼저 바꾼 다음 한꺼번에 닫아서, 검사가 "완료" 뒤에 이어서 돌아요(받은 파일을 바로 열면 잠깐 기다릴 수 있어요). 파일이 2,000개보다 많으면 그 전송은 받는 즉시로 받아요. <b>받는 즉시</b>는 v0.5.2 방식(다 받은 파일을 바로 닫아 검사가 받는 동안 돎)</span></div>
-            <div class="set-value">
-              <select id="pf-finish" aria-label="받은 파일 마무리">
-                <option value="end">끝에서 한꺼번에 (기본)</option>
-                <option value="early">받는 즉시 (v0.5.2)</option>
-              </select>
-            </div>
-          </div>
-          <div class="set-row">
-            <div class="set-label"><strong>출처 표시 시점</strong><span class="muted small">받은 파일에 붙이는 '인터넷에서 받은 파일' 표시(Mark-of-the-Web)를 언제 붙일지. <b>만들 때</b>는 임시 파일을 만들자마자 붙여서 처음부터 표시돼 있어요. 어느 쪽이든 표시는 꼭 붙어요</span></div>
-            <div class="set-value">
-              <select id="pf-motw" aria-label="출처 표시 시점">
-                <option value="create">임시 파일을 만들 때 (기본)</option>
-                <option value="done">다 받았을 때 (v0.5.2)</option>
-              </select>
-            </div>
-          </div>
-          <div class="set-row">
-            <div class="set-label"><strong>QUIC 통계 기록</strong><span class="muted small">전송 중 2초마다 RTT·혼잡 창·잃은 패킷을 로그에 남기고, 기록 상세에 요약을 보여 줘요</span></div>
-            <div class="set-value"><label class="switch"><input type="checkbox" id="pf-quic-log"><span></span></label></div>
-          </div>
-          <div class="row-end"><button type="button" class="btn ghost sm" id="pf-xfer-reset">기본값으로</button></div>
-
-          <div class="bench-box">
-            <div class="set-label"><strong>속도 시험</strong><span class="muted small">파일 없이 무작위 데이터를 보내서 <b>네트워크만</b> 재요(디스크·해시 제외라 실제 전송보다 빠를 수 있어요). 받는 PC는 신뢰하는 기기이거나 "주변 기기로 탐색"이 켜져 있어야 하고, v0.4.0 이상이어야 해요</span></div>
-            <div class="bench-controls">
-              <label class="field-label" for="bench-target">받는 PC</label>
-              <select id="bench-target" aria-label="속도 시험 받는 PC"></select>
-              <label class="field-label" for="bench-size">크기</label>
-              <select id="bench-size" aria-label="속도 시험 크기">
-                <option value="104857600">100 MB</option>
-                <option value="314572800" selected>300 MB</option>
-                <option value="1073741824">1 GB</option>
-              </select>
-              <label class="field-label" for="bench-secs">최대 시간</label>
-              <select id="bench-secs" aria-label="최대 시간">
-                <option value="10">10초</option>
-                <option value="20" selected>20초</option>
-                <option value="60">60초</option>
-              </select>
-            </div>
-            <div class="row-wrap">
-              <button type="button" class="btn primary sm" id="bench-go">시험하기</button>
-              <button type="button" class="btn ghost sm" id="bench-compare" title="CUBIC → BBR3 → NewReno 순서로 같은 조건에서 세 번">혼잡 제어 3가지 비교</button>
-              <button type="button" class="btn ghost sm" id="bench-stop" hidden>그만두기</button>
-            </div>
-            <div class="bench-live" id="bench-live" hidden><span class="spinner"></span><span id="bench-live-text"></span></div>
-            <div class="bench-table-wrap">
-              <table class="bench-table" id="bench-table">
-                <thead><tr><th>시각</th><th>혼잡 제어</th><th>속도</th><th>RTT 평균·최소</th><th>손실</th><th>경로</th><th>창 (보냄/받음)</th><th>상한</th><th>보낸 양</th><th>받는 PC</th></tr></thead>
-                <tbody id="bench-rows"></tbody>
-              </table>
-            </div>
-            <div class="row-between"><span class="muted small" id="bench-note">결과는 최근 30개까지 남아요. 가장 빠른 결과는 굵게 보여요.</span><button type="button" class="btn ghost sm" id="bench-clear">결과 지우기</button></div>
-          </div>
-        </section>
-
-        <section class="settings-panel" data-panel="about" hidden>
-          <div class="kv-grid">
-            <span class="muted">버전</span><span id="about-version"></span>
-            <span class="muted">이 PC</span><span class="mono" id="about-handle"></span>
-            <span class="muted">전체 기기 ID</span><span class="id-line"><span class="mono small break" id="about-id"></span><button type="button" class="btn ghost sm" id="about-copy-id">복사</button></span>
-            <span class="muted">기기 키 파일</span><span class="small break" id="about-key"></span>
-            <span class="muted">로그 폴더</span><span class="small break" id="about-logs"></span>
-            <span class="muted">빌드</span><span>테스트 빌드 · 서명 없음 · MIT OR Apache-2.0</span>
-          </div>
-        </section>
-      </div>
-    </div>
-  </section>
-
-
-<!-- 신뢰하는 기기 추가 -->
-<div class="modal-back" id="modal-trust-add" hidden>
-  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="ta-title">
-    <div class="rec-head">
-      <h2 id="ta-title" class="rec-title">신뢰하는 기기 추가</h2>
-      <button type="button" class="file-x" id="ta-close" aria-label="닫기" title="닫기">×</button>
-    </div>
-    <div id="ta-form">
-      <label class="field-label" for="ta-input">기기 별명 또는 기기 ID</label>
-      <input type="text" id="ta-input" autocomplete="off" spellcheck="false" placeholder="별명, 별명@기기 ID 앞 6글자, 또는 기기 ID 64글자">
-      <ul class="dev-list suggest" id="ta-suggest" role="listbox" aria-label="고를 수 있는 기기"></ul>
-      <p class="muted small" id="ta-hint">주변 기기와 최근에 주고받은 기기에서 찾아요. 같은 별명이 여러 개면 @ 뒤 6글자로 골라 주세요.</p>
-      <div class="form-error" id="ta-error" role="alert" hidden></div>
-      <div class="row-end">
-        <button type="button" class="btn ghost" id="ta-cancel">닫기</button>
-        <button type="button" class="btn primary" id="ta-send" disabled>신청 보내기</button>
-      </div>
-    </div>
-    <div id="ta-wait" hidden>
-      <div class="wait-line"><span class="spinner"></span><span id="ta-wait-text">신청을 보내는 중…</span></div>
-      <div class="kv"><span class="muted small">상대</span><span class="mono strong" id="ta-handle">-</span></div>
-      <span class="muted small">확인 코드</span>
-      <div class="big-code" id="ta-code">··· ···</div>
-      <p class="small">상대 화면에 같은 코드가 떠요. 상대가 <b>[수락]</b>을 누르면 서로 신뢰하는 기기가 돼요. 이 창을 닫아도 결과는 알려 줘요.</p>
-      <div class="row-end"><button type="button" class="btn ghost" id="ta-hide">닫기</button></div>
-    </div>
-  </div>
-</div>
-
-<!-- 신뢰 신청 받음 -->
-<div class="modal-back" id="modal-trust-in" hidden>
-  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="ti-title">
-    <h2 id="ti-title">신뢰하는 기기 신청이 왔어요</h2>
-    <div class="kv"><span class="muted small">보낸 기기</span><span class="mono strong" id="ti-handle">-</span></div>
-    <span class="muted small">확인 코드</span>
-    <div class="big-code" id="ti-code">··· ···</div>
-    <p class="strong">상대 화면의 코드와 같을 때만 수락하세요</p>
-    <p class="muted small">수락하면 <span id="ti-days">7일 동안</span> 서로 티켓 없이 보낼 수 있어요. 받을 때는 지금처럼 받을지 물어봐요 (설정 → 신뢰하는 기기에서 바꿀 수 있어요). 모르는 기기면 거절하세요.</p>
-    <div class="row-end">
-      <button type="button" class="btn ghost" id="ti-no">거절</button>
-      <button type="button" class="btn primary" id="ti-yes">수락</button>
-    </div>
-  </div>
-</div>
-
-<!-- 창 닫기 확인 -->
-<div class="modal-back" id="modal-close" hidden>
-  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="close-title">
-    <h2 id="close-title">전송 중이에요. 그만둘까요?</h2>
-    <p>받다 만 파일은 지워져요</p>
-    <div class="row-end">
-      <button type="button" class="btn ghost" id="close-no">계속하기</button>
-      <button type="button" class="btn danger" id="close-yes">그만두기</button>
-    </div>
-  </div>
-</div>
 
 <div class="toast" id="toast" role="status" hidden></div>
 
@@ -515,5 +244,6 @@
 <script src="stage.js"></script>
 <script src="app.js"></script>
 <script src="settings.js"></script>
+<script src="dialog.js"></script>
 </body>
 </html>

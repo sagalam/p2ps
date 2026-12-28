@@ -65,6 +65,7 @@ struct AppInfo {
     handle: String,
     key_file: String,
     first_run: bool,
+    tutorial_seen: bool,
     temp_key: bool,
     key_note: Option<String>,
     records_ok: Vec<Record>,
@@ -106,6 +107,7 @@ fn app_info(app: AppHandle) -> AppInfo {
         nickname: ui.nickname.clone(),
         key_file: if st.temp_key { "(임시 키 — 저장 안 함)".into() } else { st.data_dir.join("desktop.key").display().to_string() },
         first_run: !ui.notice_ack,
+        tutorial_seen: ui.tutorial_seen,
         temp_key: st.temp_key,
         key_note: app.state::<KeyNote>().0.clone(),
         records_ok: ui.records_ok,
@@ -603,6 +605,12 @@ fn set_nickname(app: AppHandle, name: String) -> NameResult {
     NameResult { handle: state::handle(&clean, &st.key.public().to_string()), nickname: clean }
 }
 
+/// 튜토리얼을 끝까지 봤거나 건너뛰었다 (v0.7.0). 완전 초기화를 하면 다시 나온다.
+#[tauri::command]
+fn tutorial_done(app: AppHandle) {
+    app.state::<App>().update_ui(|u| u.tutorial_seen = true);
+}
+
 /// "닫을까요?"에 "계속하기"를 눌렀다. 다음 닫기 때 다시 묻는다.
 #[tauri::command]
 fn keep_open() {
@@ -706,6 +714,7 @@ fn main() {
             bench_cancel,
             bench_clear,
             notify_test,
+            tutorial_done,
             keep_open,
             quit_app,
             restart_app,

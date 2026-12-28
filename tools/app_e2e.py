@@ -126,7 +126,7 @@ class App:
         if fresh:
             shutil.rmtree(self.home, ignore_errors=True)
             self.home.mkdir(parents=True)
-            st = {"noticeAck": True, "nickname": f"시험{self.name.upper()}", "outDir": str(self.home / "받은 파일")}
+            st = {"noticeAck": True, "tutorialSeen": True, "nickname": f"시험{self.name.upper()}", "outDir": str(self.home / "받은 파일")}
             st.update(state or {})
             (self.home / "ui-state.json").write_text(json.dumps(st, ensure_ascii=False))
             # 진짜 다운로드 폴더 대신 자료 폴더 안을 쓰게 한다.
@@ -360,6 +360,10 @@ class Ui(OldUi):
         if self.view() == "firstrun":
             self.click("#first-go")
             wait_for("첫 화면", lambda: self.view() != "firstrun")
+            wait_for("사용법", lambda: self.dialog() == "tour1" or self.a.js("return S.tourSeen"), 5)
+        if self.dialog().startswith("tour"):
+            self.click("#tour-skip")
+            self.wait_dialog("")
         if self.screen() != "home":
             self.a.js("Stage.shut(); leave(Stage.recvSide() ? 'recv' : 'send')")
         self.wait_screen("home")
@@ -409,6 +413,44 @@ class Ui(OldUi):
     def error(self):
         return f"{self.text('#bad-title')} / {self.text('#bad-why')}"
 
+    def dialog(self):
+        """열려 있는 창의 종류 (없으면 '')."""
+        return self.a.js("return Dialog.now && !Dialog.closing ? Dialog.now.kind : ''")
+
+    def wait_dialog(self, kind):
+        wait_for(f"[{self.a.name}] 창 {kind or '닫힘'} (지금 {self.dialog()!r})", lambda: self.dialog() == kind and (not kind or self.visible("#dialog")))
+
+    def trust_in_code(self):
+        self.wait_dialog("asked")
+        return self.wait_code("#dlg-code")
+
+    def settings(self, page):
+        """설정의 세부 탭을 연다."""
+        if not self.a.js("return Stage.panel && Stage.sheet === 'set'"):
+            self.click("#settings-btn")
+        g = self.a.js("return GROUPS.findIndex((g) => g[1].includes(arguments[0]))", page)
+        self.click(f".subbar button:nth-child({g + 1})")
+        self.click(f".side [data-page={page}]")
+        wait_for(f"설정 {page}", lambda: self.a.js("return document.querySelector('.pane h1').textContent === PAGES[arguments[0]][0]", page))
+
+    def choose(self, menu, label):
+        """고르기 메뉴에서 하나를 누른다."""
+        self.click(f"[data-menu='{menu}'] > button")
+        wait_for("메뉴", lambda: self.a.js("const b = [...document.querySelectorAll(`[data-menu='${arguments[0]}'] .menu-list button`)].find((x) => x.textContent === arguments[1]); if (b) b.click(); return !!b", menu, label))
+
+    def switch(self, row):
+        self.click(f"[data-row='{row}'] .sw")
+
+    def type(self, sel, text):
+        self.a.js("const i = document.querySelector(arguments[0]); i.value = arguments[1]; i.dispatchEvent(new Event('input')); i.dispatchEvent(new Event('change'))", sel, text)
+
+    def confirm(self):
+        """창의 맨 오른쪽 버튼."""
+        self.click(".dlg-end button:last-child")
+
+    def cancel_dialog(self):
+        self.click(".dlg-end [data-first]")
+
 
 def ui_for(app):
     return Ui(app) if app.js("return typeof Stage !== 'undefined'") else OldUi(app)
@@ -451,7 +493,7 @@ class Env:
             if x.js("return S.sid !== null"):
                 x.invoke("cancel", id=x.js("return S.sid"))
                 wait_for("세션 끝", lambda: x.js("return S.sid === null"))
-            x.js("for (const m of document.querySelectorAll('.modal-back')) m.hidden = true")
+            x.js("if (typeof Dialog !== 'undefined') { Dialog.under = []; Dialog.close(); Stage.shut(); } else for (const m of document.querySelectorAll('.modal-back')) m.hidden = true")
             u.home()
             shutil.rmtree(x.out, ignore_errors=True)
 
@@ -914,6 +956,95 @@ def t_relay_only(e):
     e.refresh()
 
 
+def t_settings(e):
+    """설정 화면을 눌러서: 테마, 이름, 화면 움직임, 바로 받기 경고, 설정 초기화"""
+    if e.old_b:
+        return "이번 버전만"
+    ua, a = e.ua, e.a
+    ua.settings("look")
+    a.js("[...document.querySelectorAll('.chip-btn')].find((b) => b.textContent === '어둡게').click()")
+    wait_for("어두운 테마", lambda: a.js("return Stage.dark"), 5)
+    ua.switch("화면 움직임")
+    wait_for("움직임 끔", lambda: a.state()["prefs"]["look"]["animate"] is False)
+    ua.click("[data-page=about]") if ua.visible("[data-page=about]") else ua.settings("about")
+    a.js("for (let i = 0; i < 5; i++) document.querySelector('#egg').click()")
+    wait_for("발사", lambda: a.state()["prefs"]["look"]["motion"] == "shot")
+    ua.settings("nearby")
+    ua.type("#set-name", " 새  이름@ ")
+    wait_for("이름 저장", lambda: a.state()["nickname"] == "새 이름")
+    ua.choose("vis", "앱을 켜 둔 동안")
+    wait_for("보이기", lambda: a.js("return S.discover.mode") == "while-open")
+    ua.settings("trusted")
+    ua.choose("mode", "바로 받기")
+    ua.wait_dialog("auto")
+    expect(a.js("return document.activeElement.textContent") == "취소", "처음 초점이 [취소]가 아님")
+    ua.cancel_dialog()
+    ua.wait_dialog("")
+    expect(a.state()["prefs"]["trustAuto"] is False, "취소했는데 바뀜")
+    ua.choose("mode", "바로 받기")
+    ua.confirm()
+    wait_for("바로 받기", lambda: a.state()["prefs"]["trustAuto"] is True)
+    ua.choose("days", "무제한")
+    ua.wait_dialog("both")
+    ua.confirm()
+    wait_for("무제한", lambda: a.state()["prefs"]["trustDays"] == 0)
+    # 움직임을 끈 채로 보내기까지 (발사 켜짐)
+    e.see_each_other()
+    e.clean()
+    push_one(e, e.a, e.ua, e.b, e.ub, e.idb, e.files[:2])
+    e.clean()
+    ua.settings("general")
+    ua.click("#reset-settings")
+    ua.confirm()
+    wait_for("설정 초기화", lambda: a.state()["prefs"]["trustDays"] == 7)
+    look = a.state()["prefs"]["look"]
+    expect((look["motion"], look["animate"], a.state()["prefs"]["trustAuto"], a.state()["nickname"]) == ("line", True, False, "새 이름"), str(look))
+    wait_for("화면도 처음으로", lambda: a.js("return Stage.look.animate && Stage.look.motion === 'line'"))
+    a.invoke("set_nickname", name="시험A")
+    a.js("S.nickname = '시험A'; meChanged()")
+
+
+def t_trust_ui(e):
+    """신뢰 티켓을 화면으로: 만들기 → 붙여 넣기 → 신청 → 수락 → 목록, 사용법 다시 보기"""
+    if e.old_b:
+        return "이번 버전만"
+    forget(e)
+    for x in (e.a, e.b):
+        x.invoke("set_discover", mode="off")
+    e.ua.settings("trusted")
+    e.ua.click("#trust-make")
+    e.ua.wait_dialog("mk")
+    t = e.a.js("return Dialog.now.ticket")
+    e.ub.settings("trusted")
+    e.ub.click("#trust-add")
+    e.ub.wait_dialog("add")
+    e.ub.type("#ta-input", "없는 이름")
+    wait_for("못 찾음", lambda: "찾는 기기가 없어요" in e.ub.text("#ta-note"))
+    e.ub.type("#ta-input", t)
+    wait_for("티켓의 기기", lambda: "시험A" in e.ub.text(".cand"))
+    e.ub.click("#ta-send")
+    e.ub.wait_dialog("sent")
+    e.same_code(e.ub.wait_code("#dlg-code"), e.ua.trust_in_code())
+    expect("내가 만든 신뢰 티켓" in e.ua.text(".dlg-badge"), "티켓 표시")
+    e.ua.trust_answer(True)
+    for u, name in ((e.ua, "시험B"), (e.ub, "시험A")):
+        u.wait_dialog("")
+        wait_for("목록에 생김", lambda: name in u.text(".pane"))
+    e.ua.choose(f"m{e.idb}", "바로 받기")
+    e.ua.wait_dialog("auto")
+    e.ua.confirm()
+    wait_for("이 기기만 바로 받기", lambda: e.a.invoke("get_trusted")[0]["autoAccept"])
+    e.ua.settings("about")
+    e.ua.click("#tour-again")
+    for n in (1, 2, 3):
+        e.ua.wait_dialog(f"tour{n}")
+        e.ua.click("#tour-next")
+    e.ua.wait_dialog("tour4")
+    e.ua.click("#tour-end")
+    e.ua.wait_dialog("")
+    forget(e)
+
+
 def t_reset_settings(e):
     """설정 초기화: 설정만 처음으로, 이름 · 신뢰 · 기록은 그대로"""
     if e.old_b:
@@ -963,6 +1094,7 @@ def t_reset_all(e):
         expect((e.a.out / e.files[0].name).is_file(), "받은 파일이 지워짐")
         # 다시 켜진 앱은 드라이버와 끊기므로 같은 자료로 직접 켜서 본다.
         restart(e, e.a, fresh=False)
+        expect(e.a.js("return S.tourSeen") is False, "사용법을 다시 봐야 함")
         expect(e.ua.screen() == "firstrun", f"첫 실행 안내부터 시작해야 함: {e.ua.screen()}")
         same = (e.a.home / "desktop.key").read_bytes() == key
         expect(same != new_key and (e.a.js("return S.deviceFull") == old_id) != new_key, "기기 키")

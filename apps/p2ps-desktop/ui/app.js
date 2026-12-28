@@ -36,9 +36,11 @@ const S = {
   net: { state: 'off' },
   fw: null,
   hiddenBars: new Set(),
-  taSel: null,
-  taPending: false,
-  trustIn: null,
+  /** 내가 보낸 신뢰 신청의 답을 기다리는 중 */
+  trustWait: false,
+  /** 방화벽 상태 (ok · blocked · managed · unknown). 화면의 안내는 fw. */
+  fwState: null,
+  tourSeen: true,
   prefs: null,
   bench: [],
   benchRunning: false,
@@ -415,7 +417,7 @@ on('recv:connected', (p) => Stage.await(peerOf(p.device, p.knownName), p.code));
 T.event.listen('recv:incoming', (e) => {
   const p = e.payload;
   if (S.sid !== null || p.id <= S.lastSid) return;
-  $('modal-trust-add').hidden = true;
+  Dialog.clear();
   S.role = 'receive';
   S.pushIn = p;
   Stage.offer = { text: '', block: '', place: '', renamed: false, auto: p.auto, wait: '파일 목록 받는 중', warn: p.trusted ? (p.auto ? '신뢰하는 기기라 바로 받아요' : '신뢰하는 기기예요') : '보내는 PC와 코드가 다르면 받지 마세요' };
@@ -629,7 +631,7 @@ function recordPane() {
       ...look(r), title: r.title, state: r.ok ? `${send ? '보냈어요' : '받았어요'} · ${hb(r.bytes)}` : [failOf(r), whyAndTodo(r.reason).why].filter(Boolean).join(' · '), kv,
       again: !r.ok && send && !r.legacy ? () => resend(r) : null, folder: !send && dir ? () => openPath(dir, false) : null, log: r.log ? () => openPath(r.log, true) : null,
       files: [...files.map((f) => ({ name: f.name, size: f.ok || r.ok ? hb(f.size) : partly(r) ? '손상됨' : '멈춤', bad: !(f.ok || r.ok), see: !send && f.ok && f.savedAs ? () => openPath(f.savedAs, true) : null })), ...(n > files.length ? [{ name: `외 ${n - files.length}개`, size: '', bad: false, see: null }] : [])],
-      trust: trust ? '신뢰하는 기기예요' : canTrust ? '등록하면 티켓 없이 보내요' : '', trustGo: canTrust ? () => openTrustAdd({ id: r.peer.id, name: r.peer.name || '' }, true) : null,
+      trust: trust ? '신뢰하는 기기예요' : canTrust ? '등록하면 티켓 없이 보내요' : '', trustGo: canTrust ? () => Dialog.request({ id: r.peer.id, name: r.peer.name || '' }) : null,
       del: async () => { setRecords(await invoke('remove_record', { id: r.id })); go(null); },
     },
   };
@@ -640,7 +642,6 @@ function recordPane() {
 function setDiscover(info) {
   S.discover = info;
   S.discoverAt = Date.now();
-  renderDiscover();
   renderVis();
 }
 
@@ -661,7 +662,6 @@ async function setDiscoverMode(mode) {
     setDiscover(await invoke('set_discover', { mode }));
   } catch (e) {
     toast(errText(e), 7000);
-    renderDiscover();
     renderVis();
   }
 }
@@ -670,8 +670,6 @@ on('discover-mode', setDiscover);
 on('nearby', (list) => {
   S.nearby = (list || []).filter((d) => d.id !== S.deviceFull);
   renderDevices();
-  if (Stage.sheetNow === 'set') renderBenchTargets();
-  if (!$('modal-trust-add').hidden) renderSuggest();
 });
 on('notice-global', (msg) => toast(msg, 7000));
 
@@ -721,6 +719,7 @@ async function checkFirewall() {
   try { gotFirewall((await invoke('firewall_status')).state); } catch (_) { /* 모르면 아무 말도 안 한다 */ }
 }
 function gotFirewall(state) {
+  S.fwState = state;
   S.fw = state === 'blocked' ? 'blocked' : state === 'managed' ? 'managed' : null;
   renderBar();
 }
@@ -732,6 +731,7 @@ async function fixFirewall() {
   renderBar();
   try {
     const r = await invoke('firewall_fix'), ok = r.status.state === 'ok';
+    S.fwState = r.status.state;
     S.fw = r.outcome === 'canceled' ? 'cancel' : r.outcome === 'managed' ? 'managed' : ok ? 'fixed' : 'blocked';
     if (r.outcome === 'failed') toast('방화벽 설정을 바꾸지 못했어요');
   } catch (e) {
@@ -754,10 +754,7 @@ on('out-dir:moved', (p) => outDirMoved(p.to));
 
 // ───────────── 창 ─────────────
 
-on('confirm-close', () => {
-  $('modal-close').hidden = false;
-  $('close-no').focus();
-});
+on('confirm-close', () => { if (!Dialog.is('quit')) Dialog.ask('quit', {}, true); });
 
 // 파일 끌어다 놓기 (창 전체). 첫 화면에서는 동그라미가 물들고, 다른 화면에서는 창 전체가 놓는 자리가 된다.
 on('drag', (p) => {
@@ -811,10 +808,10 @@ Object.assign(Stage.on, {
   log: () => { if (S.log) openPath(S.log, true); },
   home: () => { Stage.shut(); leave(Stage.recvSide() ? 'recv' : 'send'); },
   vis: () => setDiscoverMode(S.discover.mode === 'off' ? 'ten-minutes' : 'off'),
-  begin: () => { Stage.to('fo', 0, 260); Stage.first = false; startNetwork(true); },
+  begin: () => { Stage.to('fo', 0, 260); Stage.first = false; startNetwork(true); startTour(520); },
+  extra: (t) => ({ ...Settings.values(t), ...Dialog.values(t) }),
   rec: recordPane,
   panel: (name) => { if (name === 'rec') S.record = null; panelChanged(name); },
-  painted: (st) => paintSettings(st),
   view: (v) => {
     if (v === 'recv') checkFirewall();
     // 답을 고르는 화면이면 초점을 안전한 쪽 버튼에 둔다 (Tab으로 바로 고를 수 있게).
@@ -835,24 +832,31 @@ async function startNetwork(ack) {
 
 const darkMedia = window.matchMedia('(prefers-color-scheme: dark)');
 
+/** 처음 켰을 때(또는 v0.7.0으로 올린 뒤) 사용법을 한 번 보여 준다. */
+function startTour(wait) {
+  if (!S.tourSeen) setTimeout(() => { if (!Dialog.now && S.sid === null) Dialog.ask('tour1'); }, wait);
+}
+
 function wire() {
-  $('close-no').addEventListener('click', () => { $('modal-close').hidden = true; invoke('keep_open'); });
-  $('close-yes').addEventListener('click', () => { $('modal-close').hidden = true; invoke('quit_app'); });
   document.addEventListener('keydown', (e) => {
+    if (Dialog.now) {
+      if (e.key === 'Tab') Dialog.tab(e);
+      if (e.key === 'Escape') { e.preventDefault(); Dialog.esc(); }
+      return;
+    }
     if (e.key !== 'Escape') return;
-    if (!$('modal-trust-add').hidden) closeTrustAdd();
-    else if (Stage.panel && !document.querySelector('.modal-back:not([hidden])')) { if (Stage.sheet === 'rec' && S.record) recordPane().back(); else Stage.shut(); }
+    if (Settings.open) { Settings.open = null; Stage.run(); } else if (Stage.panel && Stage.sheet === 'rec' && S.record) recordPane().back(); else Stage.shut();
   });
   // 파일을 창에 떨어뜨렸을 때 웹뷰가 그 파일을 열어 버리지 않게.
   window.addEventListener('dragover', (e) => e.preventDefault());
   window.addEventListener('drop', (e) => e.preventDefault());
   darkMedia.addEventListener('change', () => { Stage.dark = darkMedia.matches; Stage.run(); });
-  wireSettings();
 }
 
 async function init() {
   const i = await invoke('app_info');
   Object.assign(S, { info: i, outDir: i.outDir, nickname: i.nickname, handle: i.handle, deviceFull: i.deviceFull, trusted: i.trusted || [], nearby: i.nearby || [], prefs: i.prefs, bench: i.bench || [] });
+  S.tourSeen = i.tutorialSeen;
   Object.assign(Stage, { dark: darkMedia.matches, look: { ...Stage.look, ...i.prefs.look }, first: i.firstRun });
   Stage.k.fo = i.firstRun ? 1 : 0;
   Stage.start();
@@ -860,11 +864,11 @@ async function init() {
   meChanged();
   setRecords(i);
   setDiscover(i.discover || { mode: 'off', remaining: null });
-  setInterval(() => { if (S.discover.mode === 'ten-minutes') { renderDiscover(); renderVis(); } }, 15000);
+  setInterval(() => { if (S.discover.mode === 'ten-minutes') renderVis(); }, 15000);
   renderNet(i.net);
   if (i.outDirMoved) outDirMoved(i.outDir);
   if (i.keyNote) toast(i.keyNote, 8000);
-  if (!i.firstRun) startNetwork(false);
+  if (!i.firstRun) { startNetwork(false); startTour(700); }
 }
 
 document.addEventListener('DOMContentLoaded', () => init().catch((e) => {

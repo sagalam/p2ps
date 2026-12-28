@@ -120,8 +120,9 @@ const Stage = {
   // 움직이는 값(0~1). 뜻은 시안과 같다.
   //   보내기: hot 창 강조 · f 아이콘 채움 · u 업로드→파일 · p 가운데→왼쪽 · s 고른 PC 있음 · m 보내는 중으로 · cc 카드 · cl/cr 양쪽 선 · cb 테두리 · sh/kick 발사
   //   받기:   ru 다운로드→이 PC · q 가운데→오른쪽 · i 보내는 PC가 나타남 · r 칸 앞까지 · b 칸 테두리 · o 코드 카드 · a 받는 PC까지 · g 받는 중으로 · kb/kr 발사
+  //   설정과 창: gr 탭 줄의 밑줄 · pv 미리보기 · kl 로고 · md 창 · tr 튜토리얼의 선
   //   같이:   sw 보내기↔받기 · j 자리 옮김 · st 설정·최근 전송 · pg 안의 화면 바뀜 · fo 첫 실행 안내
-  k: { sw: 0, j: 0, fo: 1, st: 0, pg: 1, hot: 0, f: 0, u: 0, p: 0, s: 0, m: 0, cc: 0, cl: 0, cb: 0, cr: 0, sh: 1, kick: 0, ru: 0, q: 0, i: 0, r: 0, b: 0, o: 0, a: 0, g: 0, kb: 0, kr: 0 },
+  k: { sw: 0, j: 0, fo: 1, st: 0, pg: 1, hot: 0, f: 0, u: 0, p: 0, s: 0, m: 0, cc: 0, cl: 0, cb: 0, cr: 0, sh: 1, kick: 0, ru: 0, q: 0, i: 0, r: 0, b: 0, o: 0, a: 0, g: 0, kb: 0, kr: 0, gr: 0, pv: 1, kl: 0, md: 0, tr: 1 },
   from: { x: 0, y: 0, z: 104 },
 
   // ───────────── 움직임 ─────────────
@@ -136,7 +137,7 @@ const Stage = {
   bump(name, wait, ms = 560) { if (this.still()) return; this.jobs[name] = { damp: true, a: 0, b: 0, t: performance.now() + wait, ms }; this.run(); },
   put(values) { for (const [name, v] of Object.entries(values)) { this.k[name] = v; delete this.jobs[name]; } },
   /** 탭을 바꿀 때 하던 움직임을 멈춘다. 설정을 여닫는 움직임은 지우지 않는다 (지우면 반쯤 덮인 채 남는다, §4.11). */
-  calm() { for (const name of Object.keys(this.jobs)) if (!['st', 'pg', 'fo'].includes(name)) delete this.jobs[name]; },
+  calm() { for (const name of Object.keys(this.jobs)) if (!['st', 'pg', 'fo', 'gr', 'pv', 'kl', 'md', 'tr'].includes(name)) delete this.jobs[name]; },
   run() { if (this.raf) return; this.last = performance.now(); this.raf = requestAnimationFrame((t) => this.tick(t)); },
   tick(now) {
     this.raf = 0;
@@ -561,8 +562,7 @@ const Stage = {
   paint() {
     const t = this.theme(), key = JSON.stringify(t);
     if (key !== this.themeKey) { this.themeKey = key; for (const [n, v] of Object.entries(t)) document.documentElement.style.setProperty(`--${n}`, v); document.documentElement.style.colorScheme = this.dark ? 'dark' : 'light'; }
-    this.update(this.values(t));
-    if (this.on.painted) this.on.painted(this.k.st);
+    this.update({ ...this.values(t), ...this.on.extra(t) });
   },
 
   devices(t, curve, cx) {
