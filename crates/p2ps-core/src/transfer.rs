@@ -2309,11 +2309,38 @@ pub struct OfferView<'a> {
     pub peer_name: &'a str,
 }
 
+/// "받을까요?"의 답. `bool`에서 바로 바꿀 수 있다 (참 = 물어본 폴더에 받기).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Answer {
+    No,
+    Yes,
+    /// 받되, 물어본 폴더 말고 여기에 (v0.7.0 "저장 위치 바꾸기").
+    YesIn(PathBuf),
+}
+
+impl From<bool> for Answer {
+    fn from(yes: bool) -> Self {
+        if yes { Answer::Yes } else { Answer::No }
+    }
+}
+
+/// 받은 파일 목록을 `out_dir` 안의 안전한 경로로 바꾼다 (D17). 이미 있는 이름이면 뒤에 번호를 붙인다.
+pub fn targets_in<'a>(out_dir: &Path, rel_paths: impl Iterator<Item = &'a str>) -> Result<Vec<PathBuf>> {
+    let mut targets: Vec<PathBuf> = Vec::new();
+    for rel in rel_paths {
+        let rel = sanitize::sanitize_rel_path(rel)?;
+        let t = sanitize::unique_path(&out_dir.join(rel), &targets);
+        targets.push(t);
+    }
+    Ok(targets)
+}
+
 /// RP: 연결된 SP로부터 파일을 받는다. `decide`가 false를 돌려주면 받지 않는다.
 pub async fn receive<F, Fut>(conn: &Connection, out_dir: &Path, decide: F, progress: Arc<Progress>) -> Result<Report>
 where
     F: FnOnce(OfferView<'_>) -> Fut,
-    Fut: std::future::Future<Output = bool>,
+    Fut: std::future::Future,
+    Fut::Output: Into<Answer>,
 {
     match receive_inner(conn, out_dir, decide, progress).await {
         Ok(r) => Ok(r),
@@ -2324,7 +2351,8 @@ where
 async fn receive_inner<F, Fut>(conn: &Connection, out_dir: &Path, decide: F, progress: Arc<Progress>) -> Result<Report>
 where
     F: FnOnce(OfferView<'_>) -> Fut,
-    Fut: std::future::Future<Output = bool>,
+    Fut: std::future::Future,
+    Fut::Output: Into<Answer>,
 {
     prewarm_receive();
     // SP가 승인해야 제어 스트림을 연다. 거절하면 연결이 닫힌다.
@@ -2338,23 +2366,23 @@ where
         offer.data_streams
     );
 
-    // 파일 이름 안전 규칙 (D17)
-    let mut targets: Vec<PathBuf> = Vec::new();
     for f in &offer.files {
         ensure!(
             f.chunk_size.is_power_of_two() && (chunk::MIN_CHUNK..=chunk::MAX_CHUNK).contains(&(f.chunk_size as u64)),
             "청크 크기가 규칙에 맞지 않아요: {}",
             f.chunk_size
         );
-        let rel = sanitize::sanitize_rel_path(&f.rel_path)?;
-        let t = sanitize::unique_path(&out_dir.join(rel), &targets);
-        targets.push(t);
     }
+    // 파일 이름 안전 규칙 (D17)
+    let mut targets = targets_in(out_dir, offer.files.iter().map(|f| f.rel_path.as_str()))?;
 
     let peer_name = sanitize::sanitize_display_name(&peer.name);
     let mut report = Report { peer_app: peer.app.clone(), peer_name: peer_name.clone(), ..Default::default() };
-    let yes = decide(OfferView { offer: &offer, targets: &targets, peer_app: &peer.app, peer_name: &peer_name }).await;
-    if !yes {
+    let answer: Answer = decide(OfferView { offer: &offer, targets: &targets, peer_app: &peer.app, peer_name: &peer_name }).await.into();
+    if let Answer::YesIn(dir) = &answer {
+        targets = targets_in(dir, offer.files.iter().map(|f| f.rel_path.as_str()))?;
+    }
+    if answer == Answer::No {
         report.declined = true;
         progress.set_phase(Phase::Done);
         proto::write_msg(&mut ctl_tx, FrameType::Accept, &Accept { accepted_ids: vec![], have_ranges: Default::default() }).await?;

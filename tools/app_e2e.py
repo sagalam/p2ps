@@ -11,7 +11,7 @@
     sudo -E python3 -I tools/app_e2e.py --app-b ../wt-064/target/debug/p2ps-desktop --only push,ticket,cancel,trust
                                                               # 옛 버전과 호환 (A = 이번 버전, B = 옛 버전)
 
-화면을 바꾸면 `Ui` 클래스만 고친다. 시험(`t_…`)은 Rust 명령 · 이벤트와 `Ui`만 쓴다.
+화면을 바꾸면 `Ui` 클래스만 고친다(`OldUi`는 옛 버전과 짝지을 때). 시험(`t_…`)은 Rust 명령 · 이벤트와 `Ui`만 쓴다.
 한계: 리눅스 WebKit이라 WebView2의 모양, Windows 알림, 진짜 방화벽은 볼 수 없다(방화벽은 Windows CI가 시험한다).
 """
 
@@ -254,9 +254,11 @@ class App:
         return "\n".join(f.read_text() for f in sorted((self.home / "logs").glob(f"{prefix}*.txt")))
 
 
-# ───────────── 화면 (v0.6.4 모양) — 화면을 바꾸면 여기만 고친다 ─────────────
+# ───────────── 화면 ─────────────
 
-class Ui:
+class OldUi:
+    """v0.6.4까지의 화면 (--app-b로 옛 버전을 띄울 때)."""
+
     def __init__(self, app):
         self.a = app
 
@@ -341,12 +343,83 @@ class Ui:
         self.click("#ti-yes" if yes else "#ti-no")
 
 
+class Ui(OldUi):
+    """v0.7.0 화면 — 화면을 바꾸면 여기만 고친다. 화면 이름은 옛 이름으로 바꿔 돌려준다."""
+
+    NAMES = {"recv": "home", "send": "home", "pick": "send", "code": "send", "ask": "send", "moving": "transfer", "rmoving": "transfer", "rdone": "done", "rpart": "done", "declined": "done",
+             "fail": "error", "rfail": "error", "denied": "error"}
+
+    def view(self):
+        return self.a.js("return S.screen")
+
+    def screen(self):
+        v = self.view()
+        return self.NAMES.get(v, v)
+
+    def home(self):
+        if self.view() == "firstrun":
+            self.click("#first-go")
+            wait_for("첫 화면", lambda: self.view() != "firstrun")
+        if self.screen() != "home":
+            self.a.js("Stage.shut(); leave(Stage.recvSide() ? 'recv' : 'send')")
+        self.wait_screen("home")
+
+    def push_code(self):
+        """신뢰하는 기기로 보낼 때는 확인 코드가 없다 (None)."""
+        return None if self.view() == "moving" else self.wait_code("#send-code")
+
+    def wait_code(self, sel):
+        return wait_for(f"[{self.a.name}] 확인 코드 {sel}", lambda: (lambda t: t if t and "·" not in t else "")(self.text(sel)))
+
+    def approve_code(self):
+        wait_for("연결 요청", lambda: self.view() == "ask")
+        return self.wait_code("#send-code")
+
+    def approve(self, yes):
+        self.click("#ask-yes" if yes else "#ask-no")
+
+    def open_ticket(self):
+        """받기 탭 → 다운로드 아이콘 → 티켓 칸."""
+        self.home()
+        if self.view() != "recv":
+            self.click("#tab-recv")
+        self.click("#recv-orb")
+        wait_for("티켓 칸", lambda: self.visible("#ticket-input"))
+
+    def paste_ticket(self, t):
+        self.open_ticket()
+        self.a.js("const i = document.querySelector('#ticket-input'); i.value = arguments[0]; i.dispatchEvent(new Event('input'))", t)
+        self.click("#recv-go")
+
+    def recv_code(self):
+        return self.wait_code("#recv-code")
+
+    def wait_offer(self, secs=30):
+        wait_for(f"[{self.a.name}] 받을지 묻기", lambda: self.view() == "offer" and self.visible("#offer-yes"), secs)
+
+    def answer_offer(self, yes):
+        self.click("#offer-yes" if yes else "#offer-no")
+
+    def cancel(self):
+        self.click(wait_for("[그만두기]", lambda: next((s for s in ("#send-end", "#recv-end", "#push-stop", "#await-stop") if self.visible(s)), None), 5))
+
+    def done_title(self):
+        return self.text("#bad-title") or self.text("#send-big") or self.text("#recv-big")
+
+    def error(self):
+        return f"{self.text('#bad-title')} / {self.text('#bad-why')}"
+
+
+def ui_for(app):
+    return Ui(app) if app.js("return typeof Stage !== 'undefined'") else OldUi(app)
+
+
 # ───────────── 시험 ─────────────
 
 class Env:
     def __init__(self, a, b, files, old_b):
         self.a, self.b, self.files, self.old_b = a, b, files, old_b
-        self.ua, self.ub = Ui(a), Ui(b)
+        self.ua, self.ub = ui_for(a), ui_for(b)
         self.refresh()
 
     def refresh(self):
@@ -391,7 +464,9 @@ def push_one(e, src, usrc, dst, udst, dst_id, files):
     usrc.drop(*files)
     usrc.push(dst_id)
     udst.wait_offer()
-    e.same_code(usrc.push_code(), udst.recv_code())
+    code = usrc.push_code()
+    if code:
+        e.same_code(code, udst.recv_code())
     udst.answer_offer(True)
     usrc.wait_screen("done")
     udst.wait_screen("done")
@@ -429,7 +504,7 @@ def t_ticket(e):
     t = e.ua.ticket()
     e.ub.paste_ticket(t)
     code = e.ua.approve_code()
-    wait_for("받는 쪽 코드", lambda: "·" not in e.ub.recv_code())
+    wait_for("받는 쪽 코드", lambda: "·" not in (e.ub.recv_code() or "·"))
     e.same_code(code, e.ub.recv_code())
     e.ua.approve(False)
     e.ub.wait_screen("error")
@@ -444,6 +519,98 @@ def t_ticket(e):
     e.ua.wait_screen("done")
     e.ub.wait_screen("done")
     e.check_received(e.b, e.files[:2])
+
+
+def t_again(e):
+    """[다시 보내기]와 확인 코드에서 [그만두기]: 같은 파일을 같은 PC로, 코드도 다시"""
+    if e.old_b:
+        return "이번 버전만"
+    e.see_each_other()
+    e.ua.drop(*e.files[:2])
+    e.ua.push(e.idb)
+    e.ub.wait_offer()
+    e.ua.cancel()
+    e.ub.wait_screen("error")
+    wait_for("PC 고르기로 돌아감", lambda: e.ua.view() == "pick" and e.a.js("return S.sid !== null && !!Stage.sel"))
+    e.ub.home()
+    e.ua.click("#send-go")
+    e.ub.wait_offer()
+    e.ub.answer_offer(False)
+    e.ua.wait_screen("done")
+    e.ub.wait_screen("home")
+    e.ua.click("#bad-again")
+    e.ub.wait_offer()
+    e.same_code(e.ua.push_code(), e.ub.recv_code())
+    e.ub.answer_offer(True)
+    e.ua.wait_screen("done")
+    e.ub.wait_screen("done")
+    e.check_received(e.b, e.files[:2])
+
+
+def t_move_place(e):
+    """[저장 위치 바꾸기]: 받을지 묻는 동안 바꾼 폴더에 저장되고, 설정에도 남고, 앱 폴더는 거절"""
+    if e.old_b:
+        return "이번 버전만"
+    e.see_each_other()
+    new, old = e.b.home / "새 위치", e.b.out
+    new.mkdir()
+    (new / e.files[0].name).write_text("이미 있던 파일")
+    e.ua.drop(*e.files[:2])
+    e.ua.push(e.idb)
+    e.ub.wait_offer()
+    sid = e.b.js("return S.sid")
+    expect("앱이 있는 폴더" in e.b.refuses("offer_move", id=sid, dir=str(e.b.binary.parent)), "앱 폴더로 옮길 수 있음")
+    expect("저장할 수 없어요" in e.b.refuses("offer_move", id=sid, dir="/proc/없는 곳"), "못 쓰는 폴더")
+    # 폴더 고르기 창 대신, 고른 다음에 하는 일을 그대로 부른다.
+    e.b.invoke("set_out_dir", dir=str(new))
+    e.b.js("return moveOffer(arguments[0])", str(new))
+    wait_for("바꾼 위치가 보임", lambda: "이름을 바꿔" in e.ub.text("#offer-line") or "저장해요" in e.ub.text("#offer-line"))
+    e.ub.answer_offer(True)
+    e.ua.wait_screen("done")
+    e.ub.wait_screen("done")
+    first = e.files[0]
+    names = sorted(p.name for p in new.iterdir())
+    expect(len(names) == 3 and (new / first.name).read_text() == "이미 있던 파일", f"새 위치: {names}")
+    copy = next(p for p in new.iterdir() if p.name not in (first.name, e.files[1].name))
+    expect(sha(copy) == sha(first) and sha(new / e.files[1].name) == sha(e.files[1]), "내용이 다름")
+    expect(not old.exists() or not any(old.iterdir()), "예전 위치에 파일이 생김")
+    st = e.b.state()
+    expect(st["outDir"] == str(new) and st["recordsOk"][0]["folder"] == str(new), "설정이나 기록에 안 남음")
+    e.b.invoke("set_out_dir", dir=str(old))
+    e.b.js("S.outDir = arguments[0]", str(old))
+
+
+def t_clipboard(e):
+    """받기 아이콘을 누르면 복사해 둔 티켓만 들어감 (다른 글, 내 티켓은 안 들어감)"""
+    if e.old_b:
+        return "이번 버전만"
+    clip = e.b.home.parent / "clip.txt"
+    clip.write_text("아무 글")
+    restart(e, e.b, env={"P2PS_TEST_CLIP_FILE": str(clip)})
+    e.refresh()
+    e.ua.drop(e.files[0])
+    t = e.ua.ticket()
+    e.ub.drop(e.files[0])
+    mine = e.ub.ticket()
+    value = lambda: e.b.js("return Stage.ticket")
+    for text in ("아무 글", mine, "endpoint" + "a" * 50):
+        clip.write_text(text)
+        e.ub.open_ticket()
+        time.sleep(1.2)
+        expect(value() == "", f"들어가면 안 되는 글이 들어감: {text[:12]}")
+    clip.write_text(f" .\\p2ps.exe receive {t}\r\n")
+    e.ub.open_ticket()
+    wait_for("티켓이 들어감", lambda: value() == t, 5)
+    e.ub.click("#recv-go")
+    e.ua.approve_code()
+    e.ua.approve(True)
+    e.ub.wait_offer()
+    e.ub.answer_offer(True)
+    e.ub.wait_screen("done")
+    e.ua.wait_screen("done")
+    expect(t not in e.b.logs("p2ps-") and "아무 글" not in e.b.logs("p2ps-"), "클립보드 내용이 로그에 남음")
+    restart(e, e.b)
+    e.refresh()
 
 
 def t_cancel(e):

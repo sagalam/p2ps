@@ -100,6 +100,8 @@ pub struct Look {
     /// 다 보내거나 받으면 체크 표시 (기본 켬).
     pub check: bool,
     pub motion: Motion,
+    /// 화면 움직임 (기본 켬, UI-22). 끄면 바로 끝 모습. Windows에서 애니메이션을 꺼 뒀으면 이 값과 상관없이 안 움직인다.
+    pub animate: bool,
 }
 
 const SEND_COLOR: &str = "#7f9cd0";
@@ -107,7 +109,7 @@ const RECV_COLOR: &str = "#58ada5";
 
 impl Default for Look {
     fn default() -> Self {
-        Self { colors: Colors::Default, send: SEND_COLOR.into(), recv: RECV_COLOR.into(), check: true, motion: Motion::Line }
+        Self { colors: Colors::Default, send: SEND_COLOR.into(), recv: RECV_COLOR.into(), check: true, motion: Motion::Line, animate: true }
     }
 }
 

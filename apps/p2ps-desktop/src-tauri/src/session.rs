@@ -16,7 +16,7 @@ use iroh::endpoint::{Connection, ConnectionError};
 use iroh::{Endpoint, EndpointAddr};
 use p2ps_core::net::{self, PathChange, PathKind};
 use p2ps_core::progress::{self, Eta, EtaInput, EtaMeter, Phase, Progress, SPEED_WINDOW, SpeedMeter};
-use p2ps_core::transfer::{self, OfferView, Report};
+use p2ps_core::transfer::{self, Answer, OfferView, Report};
 use p2ps_core::{ALPN, chunk, confirm};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
@@ -93,6 +93,33 @@ struct RequestEv {
 struct ReasonEv {
     id: u64,
     reason: String,
+    /// 화면이 그림을 고르는 데 쓰는 이유 (`Why`). 글은 `reason`.
+    why: Why,
+}
+
+/// 왜 멈췄는지 (v0.7.0). 화면의 선 모양과 안내가 달라진다.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Why {
+    /// 상대가 거절함 (확인 코드 단계, 또는 받지 않는 상태).
+    Rejected,
+    /// 상대가 그만둠.
+    Canceled,
+    /// 처음부터 연결하지 못함.
+    NoAnswer,
+    /// 주고받다가 끊김, 그 밖의 오류.
+    Lost,
+}
+
+impl Why {
+    fn of(conn: Option<&Connection>) -> Self {
+        match conn.map(|c| c.close_reason()) {
+            None => Why::NoAnswer,
+            Some(Some(ConnectionError::ApplicationClosed(c))) if c.error_code == net::CLOSE_REJECTED => Why::Rejected,
+            Some(Some(ConnectionError::ApplicationClosed(c))) if c.error_code == net::CLOSE_CANCELED => Why::Canceled,
+            Some(_) => Why::Lost,
+        }
+    }
 }
 
 #[derive(Clone, Serialize)]
@@ -225,6 +252,9 @@ struct FailedEv {
     id: u64,
     role: Role,
     message: String,
+    /// 화면에 보일 한 줄 (`message`는 자세한 글).
+    reason: String,
+    why: Why,
     /// 이번 전송의 로그 파일 (화면의 "로그 보기"가 이 파일을 골라 둔 채 탐색기를 연다).
     log: Option<String>,
 }
@@ -265,6 +295,7 @@ pub fn spawn_session(
             Some(Err(e)) => {
                 let message = format!("{e:#}");
                 log.line(&format!("오류: {message}"));
+                let why = Why::of(conn.as_ref());
                 if let Some(c) = conn {
                     c.close(net::CLOSE_ERROR, b"error");
                 }
@@ -273,7 +304,7 @@ pub fn spawn_session(
                 let log_path = log.path().map(|p| p.display().to_string());
                 let title = if role == Role::Send { "보내기가 멈췄어요" } else { "받기가 멈췄어요" };
                 crate::shell::notify(&app, crate::shell::Kind::Failed, title, &short);
-                emit(&app, "failed", FailedEv { id, role, message, log: log_path });
+                emit(&app, "failed", FailedEv { id, role, message, reason: short, why, log: log_path });
             }
             Some(Ok(())) => {}
         }
@@ -807,7 +838,7 @@ async fn approve_pull(app: &AppHandle, id: u64, ep: &Endpoint, conn: &Connection
         Err(err) => {
             let reason = net::explain_close(&err);
             log.line(&format!("승인 전에 연결이 끊김: {reason}"));
-            emit(app, "send:request-gone", ReasonEv { id, reason });
+            emit(app, "send:request-gone", ReasonEv { id, reason, why: Why::of(Some(conn)) });
             false
         }
         Ok(false) => {
@@ -849,7 +880,7 @@ pub async fn send_body(
                     Err(reason) => {
                         log.line(&format!("밀어 보내기 실패: {reason}"));
                         st.with(id, |s| s.pushing = false);
-                        emit(&app, "send:push-failed", ReasonEv { id, reason });
+                        emit(&app, "send:push-failed", ReasonEv { id, reason, why: Why::NoAnswer });
                         continue;
                     }
                 }
@@ -928,7 +959,7 @@ pub async fn send_body(
                         s.pushing = false;
                         s.draft = records::Draft { log: s.draft.log.take(), resend_of: s.draft.resend_of, ..Default::default() };
                     });
-                    emit(&app, "send:push-failed", ReasonEv { id, reason });
+                    emit(&app, "send:push-failed", ReasonEv { id, reason, why: Why::Rejected });
                     continue;
                 }
                 // 남아 있던 끌어 받기 연결은 정리한다.
@@ -1198,26 +1229,34 @@ async fn receive_on(app: AppHandle, id: u64, ep: Endpoint, conn: Connection, sta
                 match answer {
                     Some(true) => {
                         let method = crate::prefs::method(&app);
-                        st.with(id, |s| {
-                            s.busy = true;
-                            s.draft.started = Some(records::now_full());
-                            s.draft.method = Some(method.clone());
-                        });
+                        let moved = st
+                            .with(id, |s| {
+                                s.busy = true;
+                                s.draft.started = Some(records::now_full());
+                                s.draft.method = Some(method.clone());
+                                s.moved_to.clone()
+                            })
+                            .flatten();
+                        if let Some(d) = &moved {
+                            log.line(&format!("저장 위치를 바꿈: {} (남은 공간, 파일 시스템 {:?})", d.display(), sys::disk_info(d)));
+                        }
                         log.line("받기 시작");
                         log.line(&format!("전송 방식: {method}"));
-                        true
+                        moved.map_or(Answer::Yes, Answer::YesIn)
                     }
                     Some(false) => {
                         declined.store(true, Ordering::Relaxed);
-                        false
+                        Answer::No
                     }
-                    None => false,
+                    None => Answer::No,
                 }
             }
         }
     };
     let result = transfer::receive(&conn, &out, decide, progress.clone()).await;
     ticker.abort();
+    // 받을지 묻는 동안 저장 위치를 바꿨으면 그 폴더.
+    let out = st.with(id, |s| s.moved_to.clone()).flatten().unwrap_or(out);
     match result {
         Ok(report) if report.declined && !user_declined.load(Ordering::Relaxed) => {
             let why = conn.close_reason().map(|r| net::explain_close(&r)).unwrap_or_else(|| "보내는 PC와 연결이 끊겼어요".into());
@@ -1237,6 +1276,42 @@ async fn receive_on(app: AppHandle, id: u64, ep: Endpoint, conn: Connection, sta
             }
         }
     }
+}
+
+/// 받을지 묻는 동안 고른 새 폴더의 상태 (v0.7.0, UI-17). 화면은 이 값으로 [받기]를 켜고 끈다.
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OfferPlace {
+    folder: String,
+    free: Option<u64>,
+    fs: Option<String>,
+    fat_problem: bool,
+    /// 파일마다 저장될 경로 (OFFER 순서).
+    targets: Vec<String>,
+}
+
+/// 확인 코드 화면에서 저장 위치 바꾸기. 만들고 써 본 다음 이 받기에 쓴다. 설정의 저장 위치를 바꾸는 것은 부르는 쪽(`pick_folder`).
+pub fn move_offer(app: &AppHandle, id: u64, dir: &Path) -> Result<OfferPlace, String> {
+    const NO_USE: &str = "이 폴더에는 저장할 수 없어요. 다른 폴더를 고르세요.";
+    if crate::folder::is_app_dir(dir) {
+        return Err(crate::folder::NOT_HERE.into());
+    }
+    let st = app.state::<App>();
+    let files = st.with(id, |s| s.offer.is_some().then(|| s.draft.files.clone())).flatten().ok_or("이미 끝난 전송이에요.")?;
+    let probe = dir.join(format!(".p2ps-{id}.p2ps-part"));
+    std::fs::create_dir_all(dir).and_then(|()| std::fs::write(&probe, b"")).and_then(|()| std::fs::remove_file(&probe)).map_err(|_| NO_USE)?;
+    let targets = transfer::targets_in(dir, files.iter().map(|f| f.name.as_str())).map_err(|e| format!("{e:#}"))?;
+    let (free, fs) = sys::disk_info(dir);
+    let fat_problem = sys::is_fat(fs.as_deref()) && files.iter().any(|f| f.size > sys::FAT32_MAX_FILE);
+    st.with(id, |s| {
+        s.moved_to = Some(dir.to_path_buf());
+        s.draft.folder = Some(dir.display().to_string());
+        for (f, t) in s.draft.files.iter_mut().zip(&targets) {
+            f.saved_as = Some(t.display().to_string());
+        }
+    })
+    .ok_or("이미 끝난 전송이에요.")?;
+    Ok(OfferPlace { folder: dir.display().to_string(), free, fs, fat_problem, targets: targets.iter().map(|t| t.display().to_string()).collect() })
 }
 
 #[cfg(test)]

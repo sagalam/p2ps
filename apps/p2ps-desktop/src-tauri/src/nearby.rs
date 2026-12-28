@@ -27,7 +27,7 @@ use crate::state::{self, App};
 
 /// P2PS 전용 mDNS 서비스 이름 (`_p2ps0._udp.local`).
 pub const SERVICE: &str = "p2ps0";
-/// 알림의 사용자 데이터 머리말: `p2ps1;desktop;<별명>`.
+/// 알림의 사용자 데이터 머리말: `p2ps1;<desktop|laptop>;<별명>`. 옛 버전은 가운데 칸을 보지 않는다 (laptop은 v0.7.0~).
 const UD_PREFIX: &str = "p2ps1;";
 /// 주변 기기 로그의 줄 수 상한 (오래 켜 두어도 파일이 끝없이 커지지 않게).
 const LOG_MAX_LINES: u64 = 5000;
@@ -51,6 +51,8 @@ pub struct NearbyDevice {
     pub name: String,
     pub handle: String,
     pub trusted: bool,
+    /// 배터리가 있는 PC라고 알려 옴 (그림만 바뀐다. 옛 버전은 늘 false).
+    pub laptop: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -63,6 +65,7 @@ pub struct ModeInfo {
 
 struct Found {
     name: String,
+    laptop: bool,
     addrs: Vec<SocketAddr>,
 }
 
@@ -141,15 +144,16 @@ fn publishable(addr: &SocketAddr, test_local: bool) -> bool {
 }
 
 fn user_data(name: &str) -> Option<UserData> {
-    format!("{UD_PREFIX}desktop;{name}").parse().ok()
+    let kind = if crate::sys::is_laptop() { "laptop" } else { "desktop" };
+    format!("{UD_PREFIX}{kind};{name}").parse().ok()
 }
 
-/// 알림의 사용자 데이터에서 별명을 꺼낸다. P2PS 알림이 아니면 None.
-fn parse_user_data(ud: Option<&UserData>) -> Option<String> {
+/// 알림의 사용자 데이터에서 별명과 노트북인지를 꺼낸다. P2PS 알림이 아니면 None.
+fn parse_user_data(ud: Option<&UserData>) -> Option<(String, bool)> {
     let s = ud?.as_ref();
     let rest = s.strip_prefix(UD_PREFIX)?;
-    let name = rest.split_once(';').map(|(_, n)| n).unwrap_or("");
-    Some(p2ps_core::sanitize::sanitize_display_name(name))
+    let (kind, name) = rest.split_once(';').unwrap_or((rest, ""));
+    Some((p2ps_core::sanitize::sanitize_display_name(name), kind == "laptop"))
 }
 
 impl Nearby {
@@ -197,12 +201,12 @@ impl Nearby {
 
 pub fn list(app: &AppHandle) -> Vec<NearbyDevice> {
     let st = app.state::<App>();
-    let found: Vec<(EndpointId, String)> = st.nearby.found.lock().expect("found").iter().map(|(k, v)| (*k, v.name.clone())).collect();
+    let found: Vec<(EndpointId, String, bool)> = st.nearby.found.lock().expect("found").iter().map(|(k, v)| (*k, v.name.clone(), v.laptop)).collect();
     let mut out: Vec<NearbyDevice> = found
         .into_iter()
-        .map(|(id, name)| {
+        .map(|(id, name, laptop)| {
             let id = id.to_string();
-            NearbyDevice { handle: state::handle(&name, &id), trusted: st.trusted_valid(&id).is_some(), id, name }
+            NearbyDevice { handle: state::handle(&name, &id), trusted: st.trusted_valid(&id).is_some(), id, name, laptop }
         })
         .collect();
     out.sort_by(|a, b| b.trusted.cmp(&a.trusted).then(a.handle.cmp(&b.handle)));
@@ -258,13 +262,13 @@ pub fn start(app: &AppHandle, ep: &Endpoint) {
                     if endpoint_info.endpoint_id == me {
                         continue;
                     }
-                    let Some(name) = parse_user_data(endpoint_info.data.user_data()) else { continue };
+                    let Some((name, laptop)) = parse_user_data(endpoint_info.data.user_data()) else { continue };
                     let addrs: Vec<SocketAddr> = endpoint_info.data.ip_addrs().copied().collect();
                     st.nearby.log(&format!("발견: {} {addrs:?}", state::handle(&name, &endpoint_info.endpoint_id.to_string())));
                     if addrs.is_empty() {
                         st.nearby.found.lock().expect("found").remove(&endpoint_info.endpoint_id);
                     } else {
-                        st.nearby.found.lock().expect("found").insert(endpoint_info.endpoint_id, Found { name, addrs });
+                        st.nearby.found.lock().expect("found").insert(endpoint_info.endpoint_id, Found { name, laptop, addrs });
                     }
                     emit_list(&app2);
                 }
@@ -408,13 +412,15 @@ mod tests {
     #[test]
     fn user_data_roundtrip() {
         let ud = user_data("민수 노트북").unwrap();
-        assert_eq!(parse_user_data(Some(&ud)).as_deref(), Some("민수 노트북"));
+        assert_eq!(parse_user_data(Some(&ud)).map(|x| x.0).as_deref(), Some("민수 노트북"));
         let other: UserData = "something-else".parse().unwrap();
         assert_eq!(parse_user_data(Some(&other)), None);
         assert_eq!(parse_user_data(None), None);
         // 상대가 이상한 별명을 보내도 정리한다
         let bad: UserData = "p2ps1;desktop;a@b\u{202e}c".parse().unwrap();
-        assert_eq!(parse_user_data(Some(&bad)).as_deref(), Some("abc"));
+        assert_eq!(parse_user_data(Some(&bad)), Some(("abc".into(), false)));
+        let laptop: UserData = "p2ps1;laptop;a;b".parse().unwrap();
+        assert_eq!(parse_user_data(Some(&laptop)), Some(("a;b".into(), true)));
     }
 
     #[test]

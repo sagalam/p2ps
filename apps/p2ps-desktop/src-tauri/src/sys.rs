@@ -45,6 +45,70 @@ pub fn disk_info(_dir: &Path) -> (Option<u64>, Option<String>) {
     (None, None)
 }
 
+/// 배터리가 있는 PC(노트북)인지. 모르면 false. 화면의 PC 그림만 바뀐다 (v0.7.0).
+pub fn is_laptop() -> bool {
+    static YES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *YES.get_or_init(has_battery)
+}
+
+#[cfg(windows)]
+fn has_battery() -> bool {
+    use windows_sys::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+    const NO_BATTERY: u8 = 128;
+    const UNKNOWN: u8 = 255;
+    // SAFETY: 모두 0인 값이 올바른 구조체이고, 출력 포인터는 유효하다.
+    unsafe {
+        let mut s: SYSTEM_POWER_STATUS = std::mem::zeroed();
+        GetSystemPowerStatus(&mut s) != 0 && s.BatteryFlag != UNKNOWN && s.BatteryFlag & NO_BATTERY == 0
+    }
+}
+
+#[cfg(not(windows))]
+fn has_battery() -> bool {
+    std::fs::read_dir("/sys/class/power_supply").is_ok_and(|d| d.flatten().any(|e| e.file_name().to_string_lossy().starts_with("BAT")))
+}
+
+/// 클립보드의 글. 글이 아니거나 못 읽으면 None. **받기 아이콘을 눌렀을 때만** 부른다 (v0.7.0, UI-10).
+#[cfg(windows)]
+pub fn clipboard_text() -> Option<String> {
+    use windows_sys::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
+    use windows_sys::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+    const CF_UNICODETEXT: u32 = 13;
+    // 다른 앱이 잠깐 잡고 있을 수 있다.
+    // SAFETY: 창 없이 여는 것은 허용된다. 연 경우에만 아래에서 닫는다.
+    let opened = (0..5).any(|i| {
+        if i > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        unsafe { OpenClipboard(std::ptr::null_mut()) != 0 }
+    });
+    if !opened {
+        return None;
+    }
+    // SAFETY: 클립보드가 열려 있는 동안 핸들은 유효하고, GlobalSize 안에서만 읽고, 잠근 것은 풀고 닫는다.
+    unsafe {
+        let mut out = None;
+        let h = GetClipboardData(CF_UNICODETEXT);
+        if !h.is_null() {
+            let p = GlobalLock(h) as *const u16;
+            if !p.is_null() {
+                let all = std::slice::from_raw_parts(p, GlobalSize(h) / 2);
+                let end = all.iter().position(|&c| c == 0).unwrap_or(all.len());
+                out = Some(String::from_utf16_lossy(&all[..end]));
+                GlobalUnlock(h);
+            }
+        }
+        CloseClipboard();
+        out
+    }
+}
+
+/// 리눅스는 개발·시험용이라 진짜 클립보드 대신 `P2PS_TEST_CLIP_FILE`이 가리키는 파일을 읽는다.
+#[cfg(not(windows))]
+pub fn clipboard_text() -> Option<String> {
+    std::fs::read_to_string(std::env::var_os("P2PS_TEST_CLIP_FILE")?).ok()
+}
+
 /// FAT32는 파일 하나가 4 GiB - 1 바이트까지만 된다.
 pub const FAT32_MAX_FILE: u64 = 4 * 1024 * 1024 * 1024 - 1;
 

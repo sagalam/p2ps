@@ -40,6 +40,8 @@ pub struct Session {
     pub approve: Option<oneshot::Sender<bool>>,
     /// RP: "받을까요?"에 대한 답.
     pub offer: Option<oneshot::Sender<bool>>,
+    /// RP: 확인 코드 화면에서 [저장 위치 바꾸기]로 고른 폴더 (v0.7.0). 없으면 시작할 때 정한 폴더.
+    pub moved_to: Option<PathBuf>,
     /// 지금 열려 있는 연결. 취소·오류·창 닫기 때 이유를 알리며 닫는다.
     pub conn: Option<Connection>,
     /// SP: 보낼 파일 경로. 받는 PC를 허용하기 전까지는 더하거나 뺄 수 있다.
@@ -187,7 +189,7 @@ impl App {
         }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
-        *g = Some(Session { id, role, cancel: Some(tx), approve: None, offer: None, conn: None, files, busy: false, draft: Draft::default(), push: None, pushing: false, pushed_in: false });
+        *g = Some(Session { id, role, cancel: Some(tx), approve: None, offer: None, moved_to: None, conn: None, files, busy: false, draft: Draft::default(), push: None, pushing: false, pushed_in: false });
         Ok((id, rx))
     }
 

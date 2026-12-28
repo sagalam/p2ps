@@ -58,6 +58,8 @@ struct AppInfo {
     version: &'static str,
     /// 짧은 ID (공개키 앞 6글자) / 전체 ID / 핸들.
     device: String,
+    /// 배터리가 있는 PC (화면의 이 PC 그림).
+    laptop: bool,
     device_full: String,
     nickname: String,
     handle: String,
@@ -98,6 +100,7 @@ fn app_info(app: AppHandle) -> AppInfo {
     AppInfo {
         version: p2ps_core::VERSION,
         device: st.short_id(),
+        laptop: sys::is_laptop(),
         handle: state::handle(&ui.nickname, &full),
         device_full: full,
         nickname: ui.nickname.clone(),
@@ -263,6 +266,22 @@ async fn receive_start(app: AppHandle, ticket: String, out_dir: String) -> Resul
     let body = session::receive_body(app.clone(), id, ep.clone(), addr, out, log.clone());
     session::spawn_session(app.clone(), id, Role::Receive, cancel, ep, log, body);
     Ok(id)
+}
+
+/// 확인 코드 화면의 [저장 위치 바꾸기]: 고른 폴더로 이번 받기를 옮기고 남은 공간을 다시 본다 (v0.7.0).
+#[tauri::command]
+fn offer_move(app: AppHandle, id: u64, dir: String) -> Result<session::OfferPlace, String> {
+    session::move_offer(&app, id, std::path::Path::new(&dir))
+}
+
+/// 클립보드에 받을 티켓이 있으면 그 티켓만 (v0.7.0, UI-10). 받기 아이콘을 눌렀을 때 한 번만 부른다.
+/// 티켓이 아니거나 이 PC가 만든 티켓이면 None이고, 내용은 버린다(로그에도 안 남긴다).
+#[tauri::command]
+async fn clipboard_ticket(app: AppHandle) -> Option<String> {
+    let text = tokio::task::spawn_blocking(sys::clipboard_text).await.ok()??;
+    let me = app.state::<App>().key.public();
+    session::parse_ticket_text(&text, me).ok()?;
+    session::extract_ticket(&text).map(str::to_string)
 }
 
 #[tauri::command]
@@ -658,6 +677,8 @@ fn main() {
             approve_answer,
             receive_start,
             offer_answer,
+            offer_move,
+            clipboard_ticket,
             cancel,
             open_path,
             open_logs,

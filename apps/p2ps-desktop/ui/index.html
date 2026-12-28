@@ -4,362 +4,191 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>P2PS</title>
+<link rel="stylesheet" href="old.css">
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
-<!-- 앱 안 로고 = E8 (타일 없는 S 징검다리). 색은 테마 변수(--logo-s, --logo-node)로 바뀐다. -->
+<!-- 화면 틀. 쓰는 법은 view.js, 값은 stage.js의 values(). 자리와 움직임은 시안(P2PS-ui-mockup-v1) 그대로. -->
+<template id="t-app">
 
-<header class="topbar">
-  <button type="button" class="brand" id="brand-home" title="처음 화면으로" aria-label="P2PS — 처음 화면으로">
-    <svg class="brand-logo" width="29" height="30" viewBox="12 10 42 44" aria-hidden="true"><path class="lg-s" d="M43 16H27.5a8 8 0 0 0 0 16h9a8 8 0 0 1 0 16H21"/><circle class="lg-n" cx="47.5" cy="16" r="5.5"/><circle class="lg-n" cx="16.5" cy="48" r="5.5"/></svg>
-    <div class="brand-text">
-      <span class="brand-name">P2PS</span>
-      <span class="brand-sub" id="top-sub">PC끼리 바로 주고받기</span>
-    </div>
-  </button>
-  <div class="top-right">
-    <button type="button" class="chip dev-chip" id="dev-chip" hidden><span class="dot"></span><span>시험 설정 켜짐</span></button>
-    <button type="button" class="chip disc-chip" id="disc-chip" hidden title="설정 → 주변 기기에서 끌 수 있어요"><span class="dot"></span><span id="disc-text">주변에 보이는 중</span></button>
-    <div class="chip" id="net-chip" data-state="off"><span class="dot"></span><span id="net-text">시작 전</span></div>
-    <button type="button" class="icon-btn" id="settings-btn" aria-label="설정" title="설정">
-      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg>
-    </button>
+<header class="top">
+  <button type="button" class="logo" @click="goHome" aria-label="P2PS 처음 화면"><svg width="23" height="24" viewBox="12 10 42 44" aria-hidden="true"><path class="lg-s" d="M43 16H27.5a8 8 0 0 0 0 16h9a8 8 0 0 1 0 16H21"/><circle class="lg-n" cx="47.5" cy="16" r="5.5"/><circle class="lg-n" cx="16.5" cy="48" r="5.5"/></svg></button>
+  <nav class="tabs" aria-label="보내기 또는 받기" v-if="tabs">
+    <button type="button" id="tab-send" @click="goSend" :aria-pressed="sendOn" :style="color: {{sendFg}}"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V6M7 11l5-5 5 5"/></svg>보내기</button>
+    <button type="button" id="tab-recv" @click="goRecv" :aria-pressed="recvOn" :style="color: {{recvFg}}"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v13M7 13l5 5 5-5"/></svg>받기</button>
+    <span class="tabline" aria-hidden="true" :style="transform: translateX({{tabX}}px); background: {{tabC}}; opacity: {{tabO}}"></span>
+  </nav>
+  <span v-if="noTabs"></span>
+  <div class="tools" :style="opacity: {{topDim}}">
+    <button type="button" id="open-rec" @click="openRec" :aria-disabled="stuck" :aria-pressed="recOn" aria-label="최근 전송" title="최근 전송" :style="color: {{recFg}}"><svg class="ic i19" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.5a8.5 8.5 0 1 0 0 17a8.5 8.5 0 1 0 0-17zM12 7.5V12l3 2"/></svg></button>
+    <button type="button" id="settings-btn" @click="openSet" :aria-disabled="stuck" :aria-pressed="setOn" aria-label="설정" title="설정" :style="color: {{setFg}}"><svg class="ic i19" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 9a3 3 0 1 0 0 6a3 3 0 1 0 0-6zM19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg></button>
   </div>
 </header>
 
-<main id="main">
+<!-- 머리 줄 아래 한 줄: 문제가 있을 때만 (방화벽은 받기 탭에서만) -->
+<div class="bar" id="bar" role="status" v-if="bar" :style="opacity: {{bar.o}}">
+  <svg class="ic i19" viewBox="0 0 24 24" aria-hidden="true" :style="color: {{bar.fg}}"><path d="M12 3l7.5 3v5.5c0 4.6-3.2 7.9-7.5 9.5-4.3-1.6-7.5-4.9-7.5-9.5V6z" v-if="bar.shield"/><path d="M12 3.5a8.5 8.5 0 1 0 0 17a8.5 8.5 0 1 0 0-17z" v-if="bar.round"/><path :d="bar.icon"/></svg>
+  <span>{{bar.text}}</span>
+  <button type="button" class="b line sm" id="bar-go" v-if="bar.btn" @click="bar.go">{{bar.btn}}</button>
+  <button type="button" class="x" v-if="bar.close" @click="bar.close" aria-label="안내 닫기" title="안내 닫기"><svg class="ic i16" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+</div>
 
-  <!-- 첫 실행 안내 (D29): 네트워크를 열기 전에 방화벽 창을 미리 알린다 -->
-  <section class="screen" id="screen-firstrun" hidden>
-    <div class="firstrun card">
-      <svg class="firstrun-logo" width="54" height="56" viewBox="12 10 42 44" aria-hidden="true"><path class="lg-s" d="M43 16H27.5a8 8 0 0 0 0 16h9a8 8 0 0 1 0 16H21"/><circle class="lg-n" cx="47.5" cy="16" r="5.5"/><circle class="lg-n" cx="16.5" cy="48" r="5.5"/></svg>
-      <h1>곧 Windows 보안 창이 뜰 수 있어요</h1>
-      <p class="lead">P2PS가 네트워크를 쓰기 시작하면 Windows 방화벽이 물어볼 수 있어요. 안 뜰 수도 있어요.</p>
-      <div class="two-col">
-        <div class="note-box">
-          <strong>관리자 권한이 있으면</strong>
-          <span><b>[액세스 허용]</b>을 눌러 주세요. 같은 공유기에 있는 PC끼리 가장 빠른 길(LAN 직통)이 열려요.</span>
-        </div>
-        <div class="note-box">
-          <strong>권한이 없으면</strong>
-          <span><b>[취소]</b>를 눌러도 괜찮아요. 전송은 그대로 돼요. 다만 직통이 안 열려 느릴 수 있어요.</span>
+<div class="hot" v-if="vHot" aria-hidden="true" :style="background: {{dragBg}}; opacity: {{hot}}"></div>
+<div class="hot over" id="drop-over" v-if="vDrop" aria-hidden="true"><div class="cap2" :style="top: {{L.dropY}}px"><b>여기에 놓으세요</b><span>{{drop}}</span></div></div>
+
+<main :style="left: {{L.ox}}px; top: {{L.oy}}px; width: {{L.cw}}px; height: {{L.ch}}px">
+
+  <!-- ───── 보내기 ───── -->
+  <section class="full" id="send-stage" v-if="vStage" @wheel="wheel" @pointerdown="down" @pointermove="move" @pointerup="up" @pointerleave="up" :style="cursor: {{cursor}}">
+    <svg class="lines" aria-hidden="true">
+      <defs><linearGradient id="gs" gradientUnits="userSpaceOnUse" :x1="gx1" y1="0" :x2="gx2" y2="0"><stop class="from" offset="0.12"/><stop class="to" offset="0.88"/></linearGradient></defs>
+      <path class="dots" :d="slot.d" :opacity="slot.o"/><path class="dots" :d="ticketLine.d" :opacity="ticketLine.o" :style="stroke: {{ticketLine.c}}"/><path class="dots" :d="noLine.d" :opacity="noLine.o"/>
+      <g v-for="d in devices" v-key="id">
+        <path :d="d.d" :opacity="d.o0" stroke="var(--line)" stroke-width="4"/>
+        <path :d="d.d" pathLength="100" :opacity="d.o1" stroke="var(--inline)" stroke-width="2" :stroke-dasharray="d.dash"/>
+        <path :d="d.dKick" pathLength="100" :opacity="d.o2" stroke="url(#gs)" :stroke-width="d.w2" :stroke-dasharray="d.dash" :style="transition: {{d.go}}"/>
+      </g>
+    </svg>
+    <div class="layer" v-if="vPick">
+      <h1 class="sr">누구에게 보낼까요?</h1>
+      <div class="layer" v-if="vList">
+        <div class="slot" :style="left: {{L.lx}}px; width: {{L.lw}}px; opacity: {{emptyO}}"><span></span><div><b>누구에게 보낼까요?</b><small>고른 PC가 여기로 올라와요</small></div></div>
+        <div class="abs" v-if="vChosen" :style="right: {{L.mr}}px; top: 101px; z-index: 6; opacity: {{chosenO}}"><button type="button" class="b send h40" id="send-go" @click="on.send" :style="min-width: {{L.sb}}px">보내기</button></div>
+        <div class="rule" :style="left: {{L.lx}}px; top: 188px; width: {{L.lw}}px; opacity: {{ui}}"></div>
+        <label class="search" :style="left: {{L.lx}}px; width: {{L.lw}}px; opacity: {{ui}}"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M10.5 4a6.5 6.5 0 1 0 0 13a6.5 6.5 0 1 0 0-13zM15.5 15.5L20 20"/></svg><input type="text" id="pc-search" :value="q" @input="search" @keydown="searchKey" aria-label="PC 찾기" placeholder="이름이나 코드로 PC 찾기" autocomplete="off" spellcheck="false"></label>
+        <div class="nohit" v-if="vNoHit" :style="left: {{L.lx}}px; width: {{L.lw}}px">{{noHit}}</div>
+        <div class="thumb" aria-hidden="true" :style="left: {{L.bar}}px; top: {{thumb.y}}px; height: {{thumb.h}}px; opacity: {{thumb.o}}"></div>
+        <button type="button" class="more" v-if="listUp.on" @click="listUp.go" :aria-label="listUp.label" :style="right: {{L.mr}}px; top: 256px; opacity: {{listUp.o}}">{{listUp.text}}<svg class="ic i13" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 15l6-6 6 6"/></svg></button>
+        <button type="button" class="more" v-if="listDown.on" @click="listDown.go" :aria-label="listDown.label" :style="right: {{L.mr}}px; top: {{L.moreY}}px; opacity: {{listDown.o}}">{{listDown.text}}<svg class="ic i13" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg></button>
+      </div>
+      <div class="layer" v-if="vNone">
+        <div class="nopc" aria-hidden="true" :style="left: {{L.lx}}px; top: {{L.dotIn}}px; opacity: {{ui}}"><span class="ring" :style="display: {{wait}}"></span><svg class="ic i24" viewBox="0 0 24 24"><path d="M12 12v.01M8.6 15.4a4.8 4.8 0 0 1 0-6.8M15.4 8.6a4.8 4.8 0 0 1 0 6.8M5.6 18.4a9 9 0 0 1 0-12.8M18.4 5.6a9 9 0 0 1 0 12.8"/></svg></div>
+        <div class="nopc-text" id="no-pc" :style="left: {{L.lx}}px; top: {{L.dotIn}}px; width: {{L.lw}}px; opacity: {{ui}}">
+          <h2>아직 보이는 기기가 없어요</h2><small>받는 PC에서 '주변에 이 PC 보이기'를 켜세요</small>
+          <button type="button" class="link" @click="toggleHelp" :aria-expanded="help">잘 안 보이나요?<svg class="ic i14" viewBox="0 0 24 24" aria-hidden="true"><path :d="helpIcon"/></svg></button>
+          <div class="help" v-if="help"><span>두 PC가 같은 공유기에 연결돼 있어야 해요</span><span>받는 PC의 방화벽이 막으면 안 보일 수 있어요</span><span>그래도 안 보이면 아래 티켓으로 보내세요</span></div>
         </div>
       </div>
-      <p class="muted small">이 안내는 처음 한 번만 나와요. 아래 버튼을 누르면 연결을 시작해요.</p>
-      <button type="button" class="btn primary lg" id="firstrun-ok">확인했어요, 시작하기</button>
+      <div class="tk" :style="left: {{L.lx}}px; top: {{L.ticket}}px; width: {{L.lw}}px; opacity: {{ui}}">
+        <span class="tk-text" role="status" :style="color: {{tk.fg}}"><span class="live" aria-hidden="true" v-if="tk.waiting"><span class="ring" :style="display: {{wait}}"></span></span>{{tk.text}}</span>
+        <button type="button" id="ticket-copy" @click="on.copy" :disabled="tk.off" :style="border-color: {{tk.bd}}"><span class="mono">{{tk.ticket}}</span><span class="tk-go"><svg class="ic i16" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 9h11v11H9zM5 15H4V4h11v1"/></svg>{{tk.copy}}</span></button>
+      </div>
+    </div>
+    <button type="button" class="dev" v-for="d in devices" v-key="id" @click="d.pick" @focus="d.focus" :aria-pressed="d.on" :aria-label="d.label" :data-id="d.id" :style="transform: translate({{d.x}}px, {{d.y}}px); width: {{d.w}}px; height: {{d.h}}px; -webkit-mask-image: {{d.mask}}; mask-image: {{d.mask}}; background: {{d.bg}}; z-index: {{d.z}}; opacity: {{d.o}}; visibility: {{d.v}}">
+      <span class="dot" :style="left: {{d.kick}}px; width: {{d.size}}px; height: {{d.size}}px; border-color: {{d.ring}}; background: {{d.fill}}; color: {{d.fg}}"><svg class="ic pc" viewBox="0 0 24 24" aria-hidden="true" :style="width: {{d.icon2}}px; height: {{d.icon2}}px"><path :d="d.icon"/></svg><span class="done" aria-hidden="true" v-if="d.check"><svg class="ic i15" viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg></span></span>
+      <span class="dev-text" :style="opacity: {{d.textO}}"><b>{{d.name}} <i class="mono">@{{d.code}}</i></b><small>{{d.sub}}</small></span>
+      <span class="dev-x" aria-hidden="true" v-if="d.x0" :style="opacity: {{d.xO}}"><svg class="ic" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></span>
+    </button>
+    <div class="layer" v-if="vMove">
+      <div class="cap" :style="left: {{L.bl}}px; top: {{L.name}}px; opacity: {{moveO}}"><b>{{peer}}</b><small>{{peerSub}}</small></div>
+      <div class="layer" v-if="vMid">
+        <div class="big" id="send-big" role="status" :style="left: {{L.mx}}px; top: {{L.big}}px; width: {{L.mw}}px; opacity: {{midO}}">{{big}}</div>
+        <div class="mid" :style="left: {{L.mx}}px; top: {{L.small}}px; width: {{L.mw}}px; opacity: {{midO}}"><span id="send-small">{{small}}</span><small v-if="note">{{note}}</small><button type="button" class="b line" id="send-end" @click="end">{{endText}}</button></div>
+      </div>
     </div>
   </section>
 
-  <!-- 메인: 칸(위젯)을 프리셋·사용자 지정 순서로 놓는다 (v0.4.0) -->
-  <section class="screen home-shell" id="screen-home" hidden>
-    <!-- v0.5.5: 창이 넓으면 양옆 "날개"에 좁은 칸을 놓는다 (설정 → 메인 화면에서 칸마다 자리를 고름) -->
-    <div class="home-grid">
-    <aside class="wing wing-left" id="wing-left" aria-label="왼쪽 날개"></aside>
-    <div class="home-center">
-    <div class="dash-head">
-      <button type="button" class="link-btn" id="dash-edit" title="설정 → 메인 화면">
-        <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="8" height="8" rx="2"/><rect x="13" y="3" width="8" height="5" rx="2"/><rect x="13" y="10" width="8" height="11" rx="2"/><rect x="3" y="13" width="8" height="8" rx="2"/></svg>
-        메인 화면 꾸미기
-      </button>
+  <!-- ───── 받기 ───── -->
+  <section class="full" id="recv-stage" v-if="recvSide">
+    <svg class="lines" aria-hidden="true">
+      <defs><linearGradient id="gr" gradientUnits="userSpaceOnUse" :x1="L.a" y1="0" :x2="L.b" y2="0"><stop class="from" offset="0.16"/><stop class="to" offset="0.84"/></linearGradient></defs>
+      <path :d="r.base" stroke="var(--line)" :stroke-width="r.bw" :opacity="r.bo"/><path :d="r.base2" stroke="var(--line)" stroke-width="2" :opacity="r.bo2"/><path :d="r.box" stroke="var(--inline)" stroke-width="1.5" :opacity="r.boxO"/>
+      <path :d="r.left.d" pathLength="100" stroke="url(#gr)" stroke-width="3" :stroke-dasharray="r.left.dash" :opacity="r.left.o"/><path :d="r.right.d" pathLength="100" stroke="url(#gr)" stroke-width="3" :stroke-dasharray="r.right.dash" :opacity="r.right.o"/>
+      <path :d="r.top.d" pathLength="100" stroke="url(#gr)" stroke-width="2.5" :stroke-dasharray="r.top.dash" :opacity="r.top.o"/><path :d="r.bottom.d" pathLength="100" stroke="url(#gr)" stroke-width="2.5" :stroke-dasharray="r.bottom.dash" :opacity="r.bottom.o"/>
+      <path :d="r.go.d" pathLength="100" stroke="url(#gr)" stroke-width="4" :stroke-dasharray="r.go.dash" :opacity="r.go.o" :style="transition: {{r.go.move}}"/>
+    </svg>
+    <div class="node blue" aria-hidden="true" :style="left: {{r.lx}}px; top: {{L.dotY}}px; opacity: {{r.io}}"><span class="fill" :style="transform: scale({{r.fill}})"></span><svg class="ic i38" viewBox="0 0 24 24"><path :d="from.icon"/></svg></div>
+    <button type="button" class="orb" id="recv-orb" @click="tapRecv" :aria-label="r.label" :style="left: {{r.nx}}px; top: {{r.ny}}px; width: {{r.ns}}px; height: {{r.ns}}px; border-color: {{r.nring}}; color: {{r.nfg}}"><span class="fill teal" :style="transform: scale({{r.rfill}})"></span><svg class="ic i38" viewBox="0 0 24 24" aria-hidden="true"><path :d="dnBox"/><path :d="dnBase"/><path :d="dnArrow" :opacity="dnFly"/></svg></button>
+    <span class="badge amber" aria-hidden="true" v-if="r.part" :style="left: {{L.chkX}}px; top: {{L.chkY}}px"><svg class="ic" viewBox="0 0 24 24"><path d="M12 6v7M12 17.5v.01"/></svg></span>
+    <span class="badge" aria-hidden="true" v-if="r.check" :style="left: {{L.chkX}}px; top: {{L.chkY}}px"><svg class="ic i15" viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg></span>
+    <div class="cap" :style="left: {{L.al}}px; top: {{L.name}}px; opacity: {{r.first}}"><b>보내는 PC</b></div>
+    <div class="cap" id="recv-from" :style="left: {{L.al}}px; top: {{L.name}}px; opacity: {{r.known}}"><b>{{from.name}}</b><small>{{from.sub}}</small></div>
+    <div class="cap" :style="left: {{r.nlx}}px; top: {{r.nly}}px; opacity: {{r.nname}}"><b>{{me.name}}</b><small>이 PC</small></div>
+    <div class="tbox" v-if="r.vBox" :style="left: {{r.x}}px; top: {{r.y}}px; width: {{r.w}}px; height: {{r.h}}px; background: {{r.bg}}; opacity: {{r.boxO}}">
+      <div class="tline" v-if="r.vTicket" :style="opacity: {{r.ticketO}}"><h1 class="sr">티켓으로 받기</h1><input type="text" id="ticket-input" ref="ticket" :value="ticket" @input="typeTicket" @keydown="ticketKey" :readonly="stuck" aria-label="받은 티켓" placeholder="여기에 티켓 붙여 넣기" autocomplete="off" spellcheck="false"><button type="button" class="b recv" id="recv-go" @click="on.receive" :aria-disabled="stuck" :style="opacity: {{r.dim}}">{{r.btn}}</button></div>
+      <div class="codebox" v-if="r.vCode" :style="opacity: {{r.codeO}}"><strong class="code" id="recv-code">{{code}}</strong><span>{{r.warn}}</span></div>
     </div>
-    <div class="dash" id="dash">
-      <section class="card action-card widget" data-widget="send" id="send-card">
-        <div class="card-head">
-          <div class="badge-icon send"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 16V4"/><path d="M7 9l5-5 5 5"/><path d="M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3"/></svg></div>
-          <div>
-            <h2>파일 보내기</h2>
-            <p class="muted">파일을 고른 뒤 받는 PC를 고르거나 티켓을 보내요</p>
-          </div>
-        </div>
-        <div class="dropzone" id="dropzone">
-          <span>여기에 파일을 끌어다 놓거나</span>
-          <button type="button" class="btn primary" id="pick-files">파일 고르기</button>
-          <span class="muted small">폴더는 아직 안 돼요 · 압축해서 보내 주세요</span>
-        </div>
-      </section>
+    <div class="hint" id="recv-hint" role="status" v-if="r.hint" :style="left: {{L.mx}}px; width: {{L.mw}}px; top: {{L.hint}}px; opacity: {{r.hintO}}; color: {{r.hintFg}}">{{r.hint}}<button type="button" class="b line sm" id="link-stop" v-if="r.vStop" @click="on.stop">그만두기</button></div>
+    <div class="under" v-if="r.vCode" :style="top: {{L.under}}px; opacity: {{r.codeO}}">
+      <div class="under-in" v-if="r.vAwait"><span class="muted" role="status">보내는 PC에서 허용을 누르면 시작해요</span><button type="button" class="b line" id="await-stop" @click="on.stop">그만두기</button></div>
+      <div class="under-in" v-if="r.vOffer">
+        <span class="muted" role="status" v-if="offer.wait">{{offer.wait}}</span>
+        <h1 id="offer-text" v-if="offer.text">{{offer.text}}</h1>
+        <span class="offer-line" id="offer-line" role="status" v-if="offer.line" :style="color: {{offer.fg}}"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path :d="offer.icon"/></svg>{{offer.line}}</span>
+        <div class="row" v-if="offer.ask"><button type="button" class="b line h40" id="offer-no" @click="on.refuse">안 받기</button><button type="button" class="b line h40" id="offer-move" v-if="offer.blocked" @click="on.movePlace">저장 위치 바꾸기</button><button type="button" class="b recv h40 w96" id="offer-yes" @click="on.allow" :aria-disabled="offer.blocked" :style="opacity: {{offer.allowO}}">받기</button></div>
+      </div>
+    </div>
+    <div class="layer" v-if="r.vMid">
+      <div class="big" id="recv-big" role="status" :style="left: {{L.mx}}px; top: {{L.big}}px; width: {{L.mw}}px; opacity: {{r.goO}}">{{gotBig}}</div>
+      <div class="mid" :style="left: {{L.mx}}px; top: {{L.small}}px; width: {{L.mw}}px; opacity: {{r.goO}}"><span id="recv-small">{{small}}</span><small v-if="note">{{note}}</small><div class="row"><button type="button" class="b line" id="recv-folder" v-if="r.done" @click="on.folder">폴더 열기</button><button type="button" class="b line" id="recv-end" @click="gotGo">{{gotEnd}}</button></div></div>
+    </div>
+  </section>
 
-      <section class="card action-card widget" data-widget="recv" id="recv-card">
-        <div class="card-head">
-          <div class="badge-icon recv"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v12"/><path d="M7 11l5 5 5-5"/><path d="M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3"/></svg></div>
-          <div>
-            <h2>파일 받기</h2>
-            <p class="muted">보내는 PC에서 받은 티켓을 붙여 넣으세요</p>
-          </div>
-        </div>
-        <form id="recv-form" class="stack" autocomplete="off">
-          <label class="field-label" for="ticket-input">티켓</label>
-          <textarea id="ticket-input" class="ticket-input" rows="3" spellcheck="false" placeholder="endpoint…로 시작하는 긴 글자 (Ctrl+V)"></textarea>
-          <span class="muted small">명령어 한 줄을 통째로 붙여 넣어도 티켓만 골라내요</span>
-          <div class="folder-row">
-            <span class="field-label">저장 위치</span>
-            <span class="folder-path" id="out-dir" title=""></span>
-            <button type="button" class="btn ghost sm" id="change-dir">바꾸기</button>
-          </div>
-          <div class="form-error" id="recv-error" role="alert" hidden></div>
-          <button type="submit" class="btn recv" id="recv-go">받기</button>
-        </form>
-      </section>
+  <div class="layer" v-if="vTxtR">
+    <div class="cap2" v-if="r.vHome" :style="top: {{L.homeT}}px; opacity: {{r.homeO}}; transform: translateY({{txtRy}}px)"><b>티켓 붙여 넣기</b><span>복사해 둔 티켓을 바로 넣어요</span></div>
+    <div class="vis" v-if="r.vVis" :style="left: {{L.vx}}px; top: {{L.visY}}px; opacity: {{r.visO}}"><svg class="ic" viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12zM12 9.3a2.7 2.7 0 1 0 0 5.4a2.7 2.7 0 1 0 0-5.4z"/></svg><div><b>주변에 이 PC 보이기</b><small id="vis-note">{{vis.note}}</small></div><button type="button" class="sw" id="vis-switch" role="switch" @click="on.vis" :aria-checked="vis.on" aria-label="주변에 이 PC 보이기" :style="background: {{visBg}}"><span></span></button></div>
+  </div>
 
-      <section class="card recent-card widget" data-widget="recent" id="recent-card">
-        <div class="row-between">
-          <h2 class="h-sm">최근 전송</h2>
-          <div class="seg" role="tablist" aria-label="최근 전송 종류">
-            <button type="button" role="tab" class="seg-btn" id="rec-tab-ok" data-which="ok" aria-selected="true">성공 <span id="rec-count-ok"></span></button>
-            <button type="button" role="tab" class="seg-btn" id="rec-tab-fail" data-which="fail" aria-selected="false">실패 <span id="rec-count-fail"></span></button>
-          </div>
-        </div>
-        <div id="recent-list" class="recent-list" role="tabpanel"></div>
-      </section>
+  <!-- ───── 보내기의 동그라미 (첫 화면부터 완료까지 하나) ───── -->
+  <div class="cap2" v-if="vTxtS" :style="top: {{L.homeT}}px; opacity: {{sendO}}; transform: translateY({{txtSy}}px)"><b>파일 고르기</b><span>창 어디에나 끌어다 놓아도 돼요</span></div>
+  <div class="layer up" v-if="vSendSide">
+    <div class="cap2" :style="top: {{L.homeT}}px; opacity: {{dragO}}"><b>여기에 놓으세요</b><span>{{drop}}</span></div>
+    <div class="cap" id="send-file" :style="left: {{fl}}px; top: {{flt}}px; opacity: {{fileO}}"><b>{{file.name}}</b><small>{{file.sub}}</small></div>
+    <div class="cap" :style="left: {{L.al}}px; top: {{L.name}}px; opacity: {{moveO}}"><b>{{me.name}}</b><small>이 PC</small></div>
+    <button type="button" class="orb" id="send-orb" @click="on.file" :aria-label="fileLabel" :style="left: {{fx}}px; top: {{fy}}px; width: {{fs}}px; height: {{fs}}px; border-color: {{fring}}; color: {{ffg}}"><span class="fill" :style="transform: scale({{fill}})"></span><svg class="ic i38" viewBox="0 0 24 24" aria-hidden="true" :style="opacity: {{ficon}}"><path :d="upBox"/><path d="M14 3v4h4" :opacity="upFold"/><path :d="upArrow" :opacity="upFly"/></svg><svg class="ic i38" viewBox="0 0 24 24" aria-hidden="true" :style="opacity: {{picon}}"><path :d="meIcon"/></svg></button>
+  </div>
 
-      <section class="card widget" data-widget="nearby" id="w-nearby">
-        <div class="card-head">
-          <div class="badge-icon near"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="2"/><path d="M7.8 7.8a6 6 0 0 0 0 8.4M16.2 7.8a6 6 0 0 1 0 8.4M4.9 4.9a10 10 0 0 0 0 14.2M19.1 4.9a10 10 0 0 1 0 14.2"/></svg></div>
-          <div>
-            <h2>주변 기기</h2>
-            <p class="muted">같은 네트워크에서 탐색을 켠 P2PS예요. [보내기]를 누르면 파일을 고르고 바로 보내요</p>
-          </div>
-        </div>
-        <ul class="dev-list" id="w-nearby-list"></ul>
-      </section>
-
-      <section class="card widget" data-widget="trusted" id="w-trusted">
-        <div class="card-head">
-          <div class="badge-icon trust"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l7 3v6c0 4.5-3 7.5-7 9-4-1.5-7-4.5-7-9V6z"/><path d="M9 12l2 2 4-4"/></svg></div>
-          <div class="grow">
-            <h2>신뢰하는 기기</h2>
-            <p class="muted">상대가 탐색을 꺼 둬도 티켓 없이 보내요</p>
-          </div>
-          <button type="button" class="btn ghost sm" id="w-trusted-manage">관리</button>
-        </div>
-        <ul class="dev-list" id="w-trusted-list"></ul>
-      </section>
-
-      <section class="card widget" data-widget="thispc" id="w-thispc">
-        <div class="card-head">
-          <div class="badge-icon pc"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg></div>
-          <div>
-            <h2>이 PC</h2>
-            <p class="muted">다른 PC 화면에 보이는 이름과 지금 상태예요</p>
-          </div>
-        </div>
-        <div class="kv-grid compact">
-          <span class="muted">이름</span><span class="mono strong" id="w-pc-handle">-</span>
-          <span class="muted">네트워크</span><span id="w-pc-net">-</span>
-          <span class="muted">주변 기기로 탐색</span>
-          <span><select id="w-pc-discover" aria-label="주변 기기로 탐색">
-            <option value="off">꺼짐</option>
-            <option value="ten-minutes">10분 동안</option>
-            <option value="while-open">앱을 켜 둔 동안</option>
-          </select> <span class="muted small" id="w-pc-discover-left"></span></span>
-          <span class="muted">신뢰하는 기기</span><span id="w-pc-trusted">-</span>
-          <span class="muted">전송 방식</span><span id="w-pc-xfer">-</span>
-        </div>
-      </section>
+  <!-- ───── 보내는 쪽 확인 코드 ───── -->
+  <div class="layer up" v-if="card.on">
+    <div class="cbox" :style="left: {{card.x}}px; top: {{card.y}}px; width: {{L.box}}px; height: {{card.h}}px; opacity: {{card.bo}}"><div class="codebox" :style="margin-top: {{card.mt}}px; opacity: {{card.o}}"><strong class="code" id="send-code">{{code}}</strong><span>{{card.line1}}<br>{{card.line2}}</span></div></div>
+    <svg class="lines" aria-hidden="true"><path :d="card.box" stroke="var(--inline)" stroke-width="1.5" :opacity="card.bo"/><path :d="card.left.d" pathLength="100" stroke="url(#gs)" stroke-width="3" :stroke-dasharray="card.left.dash" :opacity="card.left.o"/><path :d="card.top.d" pathLength="100" stroke="url(#gs)" stroke-width="2.5" :stroke-dasharray="card.top.dash" :opacity="card.top.o"/><path :d="card.bottom.d" pathLength="100" stroke="url(#gs)" stroke-width="2.5" :stroke-dasharray="card.bottom.dash" :opacity="card.bottom.o"/><path :d="card.right.d" pathLength="100" stroke="url(#gs)" stroke-width="3" :stroke-dasharray="card.right.dash" :opacity="card.right.o"/></svg>
+    <div class="under" :style="top: {{L.under}}px; opacity: {{card.o}}">
+      <div class="under-in" v-if="card.pushing"><span class="muted" id="push-text" role="status">{{card.text}}</span><button type="button" class="b line" id="push-stop" @click="on.stopPush">그만두기</button></div>
+      <div class="under-in" v-if="card.asking"><h1>{{peer}} 연결 요청</h1><div class="row"><button type="button" class="b line h40 w84" id="ask-no" @click="on.deny">거절</button><button type="button" class="b send h40 w96" id="ask-yes" @click="on.permit">허용</button></div></div>
     </div>
   </div>
-    <aside class="wing wing-right" id="wing-right" aria-label="오른쪽 날개"></aside>
-    </div>
-  </section>
 
-  <!-- 보내기: 파일 + 티켓 + 기다리기 -->
-  <section class="screen" id="screen-send" hidden>
-    <div class="screen-head">
-      <div>
-        <h1>파일 보내기</h1>
-        <p class="muted" id="send-status-line">주소를 준비하는 중…</p>
-      </div>
-      <button type="button" class="btn ghost" id="send-cancel">그만두기</button>
-    </div>
-    <div class="send-grid">
-      <section class="card">
-        <div class="row-between">
-          <h2 class="h-sm" id="send-files-title">보낼 파일</h2>
-          <span class="muted" id="send-total"></span>
-        </div>
-        <ul class="file-list" id="send-files"></ul>
-        <button type="button" class="btn ghost sm" id="send-add">+ 파일 더하기</button>
-      </section>
-      <section class="card ticket-card" id="target-card">
-        <h2 class="h-sm">받는 PC 고르기</h2>
-        <div class="tabs small-tabs" role="tablist" aria-label="받는 PC 고르는 방법" id="send-tabs">
-          <button type="button" role="tab" class="tab" data-stab="nearby" aria-selected="true">주변 기기 <span class="tab-count" id="stab-count-nearby"></span></button>
-          <button type="button" role="tab" class="tab" data-stab="trusted" aria-selected="false">신뢰하는 기기 <span class="tab-count" id="stab-count-trusted"></span></button>
-          <button type="button" role="tab" class="tab" data-stab="ticket" aria-selected="false">티켓</button>
-        </div>
+  <!-- ───── 실패 · 안 받음 · 일부 손상 ───── -->
+  <div class="layer up" id="bad" v-if="bad.on" :style="opacity: {{bad.o}}">
+    <svg class="lines" aria-hidden="true"><path :d="bad.base" stroke-width="6" :style="stroke: {{bad.under}}"/><path :d="bad.base" :stroke-width="bad.baseW" :style="stroke: {{bad.baseC}}; stroke-dasharray: {{bad.baseD}}"/><path :d="bad.line" stroke="var(--red)" stroke-width="4" :opacity="bad.lineO"/></svg>
+    <span class="cross" aria-hidden="true" v-if="bad.mark" :style="left: {{bad.x}}px; top: {{bad.y}}px"><svg class="ic" viewBox="0 0 24 24" width="22" height="22"><path d="M6 6l12 12M18 6L6 18"/></svg></span>
+    <div class="bad-title" id="bad-title" role="alert" :style="left: {{L.mx}}px; top: {{L.big}}px; width: {{L.mw}}px">{{bad.title}}</div>
+    <div class="bad-text" :style="left: {{L.mx}}px; top: {{L.small}}px; width: {{L.mw}}px"><span id="bad-why">{{bad.why}}</span><span class="muted">{{bad.todo}}</span>
+      <div class="row"><button type="button" class="b text" id="bad-log" v-if="bad.log" @click="on.log">로그 보기</button><button type="button" class="b line" v-if="bad.folder" @click="on.folder">폴더 열기</button><button type="button" class="b line" id="bad-home" @click="on.home">처음으로</button><button type="button" class="b send" id="bad-again" v-if="bad.again" @click="on.again">다시 보내기</button></div></div>
+  </div>
+</main>
 
-        <div class="stab-panel" data-spanel="nearby">
-          <p class="muted small">같은 네트워크에서 <b>주변 기기로 탐색</b>을 켠 P2PS예요. 누르면 티켓 없이 바로 보내요.</p>
-          <ul class="dev-list" id="send-nearby"></ul>
-        </div>
-        <div class="stab-panel" data-spanel="trusted" hidden>
-          <p class="muted small">서로 신뢰하는 기기는 상대가 탐색을 꺼 둬도 보낼 수 있어요. 상대 P2PS가 켜져 있어야 해요.</p>
-          <ul class="dev-list" id="send-trusted"></ul>
-        </div>
-        <div class="stab-panel" data-spanel="ticket" hidden>
-          <p class="muted small">받는 PC에 이 티켓을 보내 주세요. 카톡·메신저로 보내도 돼요. 엉뚱한 사람이 받아도 확인 코드로 막아요.</p>
-          <div class="ticket-box" id="ticket-box" aria-live="polite"><span class="spinner"></span> 주소를 준비하는 중…</div>
-          <div class="row-wrap">
-            <button type="button" class="btn primary" id="copy-ticket" disabled>티켓 복사</button>
-            <button type="button" class="btn ghost" id="copy-cli" disabled>CLI 명령어로 복사</button>
-          </div>
-        </div>
+<!-- ───── 최근 전송 ───── -->
+<section class="sheet" id="rec" aria-label="최근 전송" v-if="vRec" :style="opacity: {{stO}}"><div class="scroll" ref="recPane"><div class="rec" :style="width: {{L.recW}}px; opacity: {{pgO}}; transform: translateY({{pgY}}px)">
+  <div v-if="rc.list"><h1>최근 전송</h1>
+    <button type="button" class="rec-row" v-for="q in rc.rows" v-key="id" @click="q.open" :data-id="q.id" :data-bad="q.bad"><span class="rec-dot" :style="border-color: var(--{{q.tone}}); color: var(--{{q.tone}})"><svg class="ic i18" viewBox="0 0 24 24" aria-hidden="true"><path :d="q.icon"/></svg></span><span class="rec-text"><b>{{q.title}}</b><small>{{q.sub}}</small></span><time>{{q.at}}</time><svg class="ic i16 muted" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6l6 6-6 6"/></svg></button></div>
+  <div class="rec-empty" v-if="rc.empty" :style="padding-top: {{L.recE}}px"><svg class="ic" viewBox="0 0 24 24" width="44" height="44" aria-hidden="true"><path d="M12 3.5a8.5 8.5 0 1 0 0 17a8.5 8.5 0 1 0 0-17zM12 7.5V12l3 2"/></svg><h1>주고받은 파일이 여기에 남아요</h1></div>
+  <div v-if="rc.one" id="rec-one">
+    <button type="button" class="rec-back" @click="rc.back"><svg class="ic i18" viewBox="0 0 24 24" aria-hidden="true"><path d="M15 6l-6 6 6 6"/></svg>최근 전송</button>
+    <div class="rec-top" :data-bad="rc.one.bad"><span class="rec-dot big46" :style="border-color: var(--{{rc.one.tone}}); color: var(--{{rc.one.tone}})"><svg class="ic" viewBox="0 0 24 24" width="21" height="21" aria-hidden="true"><path :d="rc.one.icon"/></svg></span><span class="rec-text"><h1 :title="rc.one.title">{{rc.one.title}}</h1><span class="state">{{rc.one.state}}</span></span><button type="button" class="b send" id="rec-again" v-if="rc.one.again" @click="rc.one.again">다시 보내기</button><button type="button" class="b line" v-if="rc.one.folder" @click="rc.one.folder">폴더 열기</button></div>
+    <div class="rec-kv"><div v-for="q in rc.one.kv" v-key="k"><span>{{q.k}}</span><span>{{q.v}}<i class="mono">{{q.code}}</i></span></div></div>
+    <div class="rec-file" v-for="q in rc.one.files" :data-bad="q.bad"><span :title="q.name">{{q.name}}</span><small>{{q.size}}</small><button type="button" class="b line sm" v-if="q.see" @click="q.see">보기</button></div>
+    <div class="rec-trust" v-if="rc.one.trust"><small>{{rc.one.trust}}</small><button type="button" class="b line sm" id="rec-trust" v-if="rc.one.trustGo" @click="rc.one.trustGo">신뢰하는 기기로 등록</button></div>
+    <div class="rec-end"><button type="button" class="b text" v-if="rc.one.log" @click="rc.one.log">로그 보기</button><button type="button" class="b text" id="rec-del" @click="rc.one.del">기록 지우기</button></div>
+  </div>
+</div></div></section>
 
-        <div class="push-panel" id="push-panel" hidden>
-          <div class="wait-line"><span class="spinner"></span><strong id="push-title">연결하는 중…</strong></div>
-          <div class="kv"><span class="muted small">받는 PC</span><span class="mono strong" id="push-handle">-</span></div>
-          <span class="muted small" id="push-code-label">확인 코드</span>
-          <div class="big-code" id="push-code">··· ···</div>
-          <p class="small" id="push-help"></p>
-        </div>
+<!-- ───── 첫 실행 안내 ───── -->
+<section class="first" id="first" aria-label="첫 실행 안내" v-if="vFirst" :style="opacity: {{firstO}}">
+  <div class="fake" aria-hidden="true"><div><svg class="ic i38" viewBox="0 0 24 24"><path d="M12 3l7.5 3v5.5c0 4.6-3.2 7.9-7.5 9.5-4.3-1.6-7.5-4.9-7.5-9.5V6z"/></svg><span><i></i><i></i></span></div><div class="fake-row"><span class="yes">허용</span><span>취소</span></div></div>
+  <h1>Windows 방화벽 창이 뜨면 허용을 눌러 주세요</h1><span>같은 공유기의 PC와 가장 빠르게 주고받아요.</span><small>관리자 암호를 모르면 취소하세요. 조금 느려도 전송은 돼요.</small>
+  <button type="button" class="b send" id="first-go" @click="on.begin">시작</button>
+</section>
 
-        <div class="wait-line" id="send-wait"><span class="spinner"></span><span id="send-wait-text">받는 PC를 고르거나, 티켓으로 연결을 기다리는 중…</span></div>
-        <div class="warn-box" id="send-vpn" hidden>VPN 주소가 보여요. 연결이 느리거나 안 되면 VPN을 끄고 다시 해 보세요.</div>
-        <p class="muted small">다 보낼 때까지 이 화면을 켜 두세요.</p>
-      </section>
-    </div>
-  </section>
+</template>
 
-  <!-- 받기: 연결 → 확인 코드 → 받을 파일 확인 -->
-  <section class="screen" id="screen-recv" hidden>
-    <div class="screen-head">
-      <div>
-        <h1 id="recv-h1">파일 받기</h1>
-        <p class="muted" id="recv-status-line">보내는 PC에 연결하는 중…</p>
-      </div>
-      <button type="button" class="btn ghost" id="recv-cancel">그만두기</button>
-    </div>
-    <ol class="steps" id="recv-steps">
-      <li data-step="1"><span class="step-dot">1</span><span class="step-label">연결</span></li>
-      <li data-step="2"><span class="step-dot">2</span><span class="step-label">보내는 PC가 허용</span></li>
-      <li data-step="3"><span class="step-dot">3</span><span class="step-label">받을 파일 확인</span></li>
-    </ol>
-    <div class="recv-grid">
-      <section class="card code-card" id="recv-code-card">
-        <span class="muted small">확인 코드</span>
-        <div class="big-code" id="recv-code">··· ···</div>
-        <p class="small" id="recv-code-help">연결되면 확인 코드가 나와요.</p>
-        <div class="kv"><span class="muted small">보내는 기기</span><span class="mono" id="recv-device">-</span></div>
-        <div class="trust-badge" id="recv-trusted" hidden>신뢰하는 기기</div>
-        <div class="kv"><span class="muted small">지금 경로</span><span id="recv-path">-</span></div>
-        <div class="warn-box" id="recv-vpn" hidden>VPN 주소가 보여요. 느리거나 끊기면 VPN을 끄고 다시 해 보세요.</div>
-      </section>
-      <section class="card" id="recv-main-card">
-        <div id="recv-wait" class="center-wait">
-          <span class="spinner lg"></span>
-          <strong id="recv-wait-title">보내는 PC에 연결하는 중…</strong>
-          <span class="muted small" id="recv-wait-sub">보통 몇 초면 돼요</span>
-        </div>
-        <div id="recv-offer" hidden>
-          <div class="row-between">
-            <h2 class="h-sm" id="offer-title">보내는 PC가 보낸 파일</h2>
-            <span class="muted" id="offer-total"></span>
-          </div>
-          <ul class="file-list" id="offer-files"></ul>
-          <div class="kv folder-kv"><span class="muted small">저장 위치</span><span class="folder-path" id="offer-folder"></span></div>
-          <ul class="checks" id="offer-checks"></ul>
-          <div class="row-end">
-            <button type="button" class="btn ghost" id="offer-no">안 받기</button>
-            <button type="button" class="btn recv" id="offer-yes">받기</button>
-          </div>
-        </div>
-      </section>
-    </div>
-  </section>
-
-  <!-- 전송 중 (보내기·받기 공통) -->
-  <section class="screen" id="screen-transfer" hidden>
-    <div class="screen-head">
-      <div>
-        <h1 id="xfer-title">받는 중</h1>
-        <p class="muted" id="xfer-sub"></p>
-      </div>
-      <button type="button" class="btn ghost" id="xfer-cancel">그만두기</button>
-    </div>
-    <div class="xfer-grid">
-      <div class="stack-lg">
-        <section class="card">
-          <div class="row-between baseline">
-            <span class="big-pct" id="xfer-pct">0<small>%</small></span>
-            <span class="text-2" id="xfer-bytes">-</span>
-          </div>
-          <div class="bar" role="progressbar" aria-label="전체 진행률" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="xfer-bar"><div class="bar-fill" id="xfer-fill"></div></div>
-          <div class="stats3">
-            <div><span class="muted small">속도 (최근 평균)</span><strong id="xfer-speed">-</strong><span class="muted small" id="xfer-mbps"></span><span class="muted small" id="xfer-wire" hidden></span></div>
-            <div><span class="muted small">남은 시간</span><strong id="xfer-eta">-</strong></div>
-            <div><span class="muted small">지난 시간</span><strong id="xfer-elapsed">-</strong></div>
-          </div>
-          <svg class="spark" id="xfer-spark" viewBox="0 0 300 56" preserveAspectRatio="none" role="img" aria-label="속도 그래프">
-            <line x1="0" y1="2" x2="300" y2="2" class="spark-max"/>
-            <polyline id="xfer-spark-line" points=""/>
-          </svg>
-          <p class="phase-line" id="xfer-phase" aria-live="polite"></p>
-        </section>
-        <section class="card">
-          <ul class="file-list compact" id="xfer-files"></ul>
-          <span class="muted small">조각마다 해시를 확인하면서 받고, 끝나면 파일 전체 해시를 비교해요.</span>
-        </section>
-      </div>
-      <section class="card path-card">
-        <span class="muted small">지금 경로</span>
-        <div class="path-now" id="path-now" data-kind="none">
-          <svg width="34" height="34" viewBox="0 0 34 34" fill="none" aria-hidden="true"><circle cx="7" cy="17" r="5"/><circle cx="27" cy="17" r="5"/><path d="M12 17h10"/></svg>
-          <span id="path-now-label">확인 중</span>
-        </div>
-        <p class="small text-2" id="path-now-desc">연결 경로를 확인하는 중이에요.</p>
-        <div class="path-legend">
-          <div data-kind="lan"><span class="lg-dot"></span>LAN 직통 연결</div>
-          <div data-kind="direct"><span class="lg-dot"></span>기기 간 직통</div>
-          <div data-kind="relay"><span class="lg-dot square"></span>중계 서버 경유</div>
-        </div>
-        <div class="path-log">
-          <span class="small strong">경로 기록</span>
-          <div id="path-log"></div>
-        </div>
-      </section>
-    </div>
-  </section>
-
-  <!-- 완료 -->
-  <section class="screen" id="screen-done" hidden>
-    <div class="done-wrap">
-      <section class="card done-card">
-        <div class="done-head">
-          <div class="done-icon" id="done-icon" data-ok="1">
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>
-          </div>
-          <div>
-            <h1 id="done-title">다 받았어요</h1>
-            <p class="muted" id="done-sub">모든 파일이 해시까지 일치해요.</p>
-            <p class="small" id="done-peer" hidden></p>
-          </div>
-        </div>
-        <div class="stats4" id="done-stats">
-          <div><span class="muted small" id="done-bytes-label">받은 양</span><strong id="done-bytes">-</strong></div>
-          <div><span class="muted small">걸린 시간</span><strong id="done-time">-</strong><span class="muted small" id="done-split" hidden></span></div>
-          <div><span class="muted small">평균 속도</span><strong id="done-speed">-</strong><span class="muted small" id="done-mbps"></span><span class="muted small" id="done-wire" hidden></span></div>
-          <div><span class="muted small">경로</span><strong id="done-path">-</strong><span class="muted small" id="done-path-sub"></span></div>
-        </div>
-        <ul class="file-list" id="done-files"></ul>
-        <p class="muted small" id="done-motw" hidden>받은 파일에는 '인터넷에서 받은 파일' 표시가 붙어요. 실행 파일을 열면 Windows가 한 번 더 확인할 수 있어요.</p>
-        <p class="muted small" id="done-scan" hidden>Windows 백신 검사는 '완료' 뒤에 이어서 돌아요(보통 몇 초 안). 받은 파일을 바로 열면 그 파일 검사가 끝날 때까지 잠깐 기다릴 수 있어요.</p>
-        <p class="muted small" id="done-drop">다른 파일을 보내려면 이 창에 바로 끌어다 놓아도 돼요.</p>
-        <div class="row-end">
-          <button type="button" class="btn ghost" id="done-detail" hidden>기록 자세히</button>
-          <button type="button" class="btn ghost" id="done-home">처음으로</button>
-          <button type="button" class="btn recv" id="done-open" hidden>폴더 열기</button>
-        </div>
-      </section>
-    </div>
-  </section>
-
-  <!-- 설정 (앱 창 안, 왼쪽 세로 메뉴 — v0.4.0) -->
-  <section class="screen" id="screen-settings" hidden>
+<!-- 설정: 다음 묶음에서 새 모양으로 바뀐다 -->
+  <section class="screen sheet" id="old-settings" hidden>
     <div class="settings-layout">
       <nav class="settings-nav" role="tablist" aria-label="설정" aria-orientation="vertical">
         <div class="nav-title">설정</div>
         <div class="nav-group">앱</div>
         <button type="button" role="tab" class="tab nav-item" data-tab="general" aria-selected="true"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h10"/></svg><span>일반</span></button>
-        <button type="button" role="tab" class="tab nav-item" data-tab="home" aria-selected="false"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="8" height="8" rx="2"/><rect x="13" y="3" width="8" height="5" rx="2"/><rect x="13" y="10" width="8" height="11" rx="2"/><rect x="3" y="13" width="8" height="8" rx="2"/></svg><span>메인 화면</span></button>
         <button type="button" role="tab" class="tab nav-item" data-tab="notify" aria-selected="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 16V11a6 6 0 0 1 12 0v5l2 2H4z"/><path d="M10 20a2 2 0 0 0 4 0"/></svg><span>알림·트레이</span></button>
         <div class="nav-group">기기</div>
         <button type="button" role="tab" class="tab nav-item" data-tab="nearby" aria-selected="false"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="2"/><path d="M7.8 7.8a6 6 0 0 0 0 8.4M16.2 7.8a6 6 0 0 1 0 8.4M4.9 4.9a10 10 0 0 0 0 14.2M19.1 4.9a10 10 0 0 1 0 14.2"/></svg><span>주변 기기</span></button>
@@ -391,30 +220,6 @@
           <div class="set-row">
             <div class="set-label"><strong>최근 전송 기록</strong><span class="muted small">성공·실패 각각 20개까지 남아요. 공용 PC는 끝나고 지워 주세요</span></div>
             <div class="set-value"><button type="button" class="btn ghost sm" id="set-clear-ok">성공 기록 지우기</button><button type="button" class="btn ghost sm" id="set-clear-fail">실패 기록 지우기</button></div>
-          </div>
-        </section>
-
-        <section class="settings-panel" data-panel="home" hidden>
-          <div class="home-edit">
-          <div class="home-edit-main">
-          <p class="muted small panel-intro">메인 화면에 둘 칸과 순서를 정해요. 프리셋을 고른 뒤 아래에서 칸마다 켜고 끄거나 옮기면 "사용자 지정"이 돼요.</p>
-          <div class="preset-grid" id="preset-grid" role="radiogroup" aria-label="메인 화면 프리셋"></div>
-          <div class="set-row column">
-            <div class="set-label"><strong>칸</strong><span class="muted small">위에 있을수록 먼저 보여요. 가운데 "반"인 칸 두 개가 한 줄에 나란히 놓여요(창이 좁으면 모두 한 줄씩). <b>날개</b>는 창이 넓을 때(가로 1560px 이상, 보통 최대화) 가운데 양옆에 좁게 보이고, 창이 좁으면 가운데 맨 아래로 들어가요</span></div>
-            <ul class="widget-list" id="widget-list"></ul>
-          </div>
-          </div>
-          <aside class="home-preview" aria-label="메인 화면 미리보기">
-            <div class="row-between">
-              <strong>미리보기</strong>
-              <div class="seg" role="tablist" aria-label="미리보기 창 크기">
-                <button type="button" class="seg-btn" role="tab" data-pv="wide" aria-selected="true">넓은 창</button>
-                <button type="button" class="seg-btn" role="tab" data-pv="narrow" aria-selected="false">보통 창</button>
-              </div>
-            </div>
-            <div class="pv-frame" id="pv-frame"><div class="pv-stage" id="pv-stage" inert aria-hidden="true"></div></div>
-            <p class="muted small" id="pv-note">지금 칸을 그대로 줄여서 보여 줘요. 바꾸면 바로 반영돼요.</p>
-          </aside>
           </div>
         </section>
 
@@ -646,76 +451,6 @@
     </div>
   </section>
 
-  <!-- 오류 -->
-  <section class="screen" id="screen-error" hidden>
-    <div class="done-wrap">
-      <section class="card done-card">
-        <div class="done-head">
-          <div class="done-icon" data-ok="0">
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 7v6"/><path d="M12 16.5v.5"/></svg>
-          </div>
-          <div>
-            <h1 id="error-title">전송이 멈췄어요</h1>
-            <p class="muted">아래 이유를 확인하고 다시 해 보세요.</p>
-          </div>
-        </div>
-        <div class="error-msg" id="error-msg"></div>
-        <div class="row-end">
-          <button type="button" class="btn ghost" id="error-log" hidden>로그 보기</button>
-          <button type="button" class="btn primary" id="error-home">처음으로</button>
-        </div>
-      </section>
-    </div>
-  </section>
-</main>
-
-<footer class="footer">
-  <span>이 PC <span class="mono text-2" id="device-id">-</span></span>
-  <span id="footer-right">테스트 빌드 · 서명 없음</span>
-</footer>
-
-<!-- 승인 창 (보내는 PC) -->
-<div class="modal-back" id="modal-approve" hidden>
-  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="approve-title">
-    <h2 id="approve-title">새 기기가 연결을 요청했어요</h2>
-    <div class="kv"><span class="muted small">기기 ID</span><span class="mono" id="approve-device">-</span></div>
-    <span class="muted small">확인 코드</span>
-    <div class="big-code" id="approve-code">··· ···</div>
-    <p class="strong">받는 PC 화면의 코드와 같을 때만 허용하세요</p>
-    <p class="muted small">모르는 기기이거나 코드가 다르면 거절하세요. 티켓이 다른 사람에게 갔을 수 있어요.</p>
-    <p class="small" id="approve-path"></p>
-    <div class="row-end">
-      <button type="button" class="btn ghost" id="approve-no">거절</button>
-      <button type="button" class="btn primary" id="approve-yes">허용</button>
-    </div>
-  </div>
-</div>
-
-<!-- 최근 전송 상세 정보 -->
-<div class="modal-back" id="modal-record" hidden>
-  <div class="modal wide" role="dialog" aria-modal="true" aria-labelledby="rec-title">
-    <div class="rec-head">
-      <span class="tag" id="rec-tag"></span>
-      <h2 id="rec-title" class="rec-title"></h2>
-      <button type="button" class="file-x" id="rec-close" aria-label="닫기" title="닫기">×</button>
-    </div>
-    <div class="rec-status" id="rec-status"></div>
-    <div class="kv-grid" id="rec-kv"></div>
-    <div class="rec-files-head small strong" id="rec-files-head"></div>
-    <ul class="file-list compact" id="rec-files"></ul>
-    <div class="error-msg small" id="rec-detail" hidden></div>
-    <div class="row-end">
-      <button type="button" class="btn ghost sm" id="rec-delete">기록 지우기</button>
-      <button type="button" class="btn ghost sm" id="rec-log">로그 보기</button>
-      <button type="button" class="btn ghost sm" id="rec-folder">폴더 열기</button>
-      <button type="button" class="btn primary sm" id="rec-resend">다시 보내기</button>
-    </div>
-    <div class="rec-trust" id="rec-trust" hidden>
-      <span class="small" id="rec-trust-text"></span>
-      <button type="button" class="btn ghost sm" id="rec-trust-btn">대상 PC를 신뢰하는 기기로 설정</button>
-    </div>
-  </div>
-</div>
 
 <!-- 신뢰하는 기기 추가 -->
 <div class="modal-back" id="modal-trust-add" hidden>
@@ -765,18 +500,20 @@
 <!-- 창 닫기 확인 -->
 <div class="modal-back" id="modal-close" hidden>
   <div class="modal" role="dialog" aria-modal="true" aria-labelledby="close-title">
-    <h2 id="close-title">아직 주고받는 중이에요</h2>
-    <p>지금 닫으면 전송이 멈춰요. 받다 만 파일은 지우고, 상대 PC에는 그만뒀다고 알려요.</p>
+    <h2 id="close-title">전송 중이에요. 그만둘까요?</h2>
+    <p>받다 만 파일은 지워져요</p>
     <div class="row-end">
       <button type="button" class="btn ghost" id="close-no">계속하기</button>
-      <button type="button" class="btn danger" id="close-yes">그만두고 닫기</button>
+      <button type="button" class="btn danger" id="close-yes">그만두기</button>
     </div>
   </div>
 </div>
 
-<div class="drop-overlay" id="drop-overlay" hidden><div>여기에 놓으면 보낼 파일로 넣어요</div></div>
 <div class="toast" id="toast" role="status" hidden></div>
 
+<script src="view.js"></script>
+<script src="stage.js"></script>
 <script src="app.js"></script>
+<script src="settings.js"></script>
 </body>
 </html>
