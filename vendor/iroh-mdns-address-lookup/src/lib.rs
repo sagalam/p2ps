@@ -458,24 +458,21 @@ impl MdnsAddressLookup {
                             ?peer_info,
                             "adding endpoint to Mdns address book"
                         );
-                        let mut resolved = false;
                         if let Some(senders) = senders.get(&discovered_endpoint_id) {
                             trace!(?item, senders = senders.len(), "sending AddressLookupItem");
-                            resolved = true;
                             for sender in senders.values() {
                                 sender.send(Ok(item.clone())).await.ok();
                             }
                         }
 
-                        // only send endpoints to the `subscriber` if they weren't explicitly resolved
-                        // in other words, endpoints sent to the `subscribers` should only be the ones that
-                        // have been "passively" discovered
-                        if !resolved {
-                            subscribers.send(DiscoveryEvent::Discovered {
-                                endpoint_info: item.endpoint_info().clone(),
-                                last_updated: item.last_updated(),
-                            });
-                        }
+                        // (P2PS) Subscribers are always told. The original skipped them while a lookup for this endpoint was
+                        // running, but the endpoint is cached above, so a subscriber never heard of it for as long as it
+                        // stayed visible: dial a hidden peer, let it fail, and the peer is missing from the list once it
+                        // starts advertising.
+                        subscribers.send(DiscoveryEvent::Discovered {
+                            endpoint_info: item.endpoint_info().clone(),
+                            last_updated: item.last_updated(),
+                        });
                     }
                     Message::Resolve(endpoint_id, sender) => {
                         let id = last_id + 1;
