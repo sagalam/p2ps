@@ -21,3 +21,6 @@ apps/p2ps-desktop/src-tauri/gen/
 
 # 두 PC 흉내(tools/mdns)는 저장소의 Cargo.lock을 복사해 쓴다
 /tools/mdns/Cargo.lock
+
+# 파이썬이 만드는 캐시
+__pycache__/
