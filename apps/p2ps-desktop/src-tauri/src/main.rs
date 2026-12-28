@@ -9,6 +9,8 @@
 mod bench;
 mod connect;
 mod engine;
+mod firewall;
+mod folder;
 mod nearby;
 mod prefs;
 mod records;
@@ -71,6 +73,8 @@ struct AppInfo {
     prefs: prefs::Prefs,
     bench: Vec<bench::BenchResult>,
     out_dir: String,
+    /// 저장 폴더가 앱 폴더로 되어 있어서 방금 `out_dir`로 바꿈 (v0.7.0). 화면이 한 번 알린다.
+    out_dir_moved: bool,
     log_dir: String,
     net: NetStatus,
     /// 이번 실행에 적용된 연결 방식 (v0.6.3-1). 설정 값과 다르면 다시 시작해야 한다.
@@ -84,16 +88,10 @@ struct KeyNote(Option<String>);
 /// "전송 중이에요, 닫을까요?"를 이미 물어봤는지.
 static CLOSE_ASKED: AtomicBool = AtomicBool::new(false);
 
-pub(crate) fn default_out_dir(app: &AppHandle) -> PathBuf {
-    app.path()
-        .download_dir()
-        .map(|d| d.join("P2PS"))
-        .unwrap_or_else(|_| std::env::temp_dir().join("P2PS"))
-}
-
 #[tauri::command]
 fn app_info(app: AppHandle) -> AppInfo {
     let st = app.state::<App>();
+    let (out_dir, out_dir_moved) = folder::current(&app);
     let ui = st.ui.lock().expect("ui").clone();
     let full = st.key.public().to_string();
     AppInfo {
@@ -114,7 +112,8 @@ fn app_info(app: AppHandle) -> AppInfo {
         now: trust::now(),
         prefs: ui.prefs,
         bench: ui.bench,
-        out_dir: ui.out_dir.unwrap_or_else(|| default_out_dir(&app).display().to_string()),
+        out_dir: out_dir.display().to_string(),
+        out_dir_moved,
         log_dir: st.log_dir().display().to_string(),
         net: st.net.lock().expect("net").clone(),
         net_mode: prefs::NetPref::from_mode(st.mode),
@@ -153,7 +152,7 @@ async fn pick_files(app: AppHandle) -> Vec<String> {
 }
 
 #[tauri::command]
-async fn pick_folder(app: AppHandle, start: Option<String>) -> Option<String> {
+async fn pick_folder(app: AppHandle, start: Option<String>) -> Result<Option<String>, String> {
     let (tx, rx) = oneshot::channel();
     let mut dlg = app.dialog().file().set_title("받은 파일을 저장할 폴더");
     if let Some(s) = start.filter(|s| std::path::Path::new(s).is_dir()) {
@@ -165,10 +164,18 @@ async fn pick_folder(app: AppHandle, start: Option<String>) -> Option<String> {
     dlg.pick_folder(move |r| {
         let _ = tx.send(r);
     });
-    let picked = rx.await.ok().flatten()?.into_path().ok()?;
-    let s = picked.display().to_string();
-    app.state::<App>().update_ui(|u| u.out_dir = Some(s.clone()));
-    Some(s)
+    let Some(picked) = rx.await.ok().flatten().and_then(|p| p.into_path().ok()) else { return Ok(None) };
+    set_out_dir(app, picked.display().to_string()).map(Some)
+}
+
+/// 저장 폴더 바꾸기. 앱이 있는 폴더면 저장하지 않고 이유를 돌려준다 (v0.7.0).
+#[tauri::command]
+fn set_out_dir(app: AppHandle, dir: String) -> Result<String, String> {
+    if folder::is_app_dir(std::path::Path::new(&dir)) {
+        return Err(folder::NOT_HERE.into());
+    }
+    app.state::<App>().update_ui(|u| u.out_dir = Some(dir.clone()));
+    Ok(dir)
 }
 
 fn to_paths(paths: &[String]) -> Vec<PathBuf> {
@@ -247,6 +254,7 @@ async fn receive_start(app: AppHandle, ticket: String, out_dir: String) -> Resul
     }
     let st = app.state::<App>();
     let (id, cancel) = st.begin(Role::Receive, Vec::new())?;
+    let out = folder::for_receive(&app, Some(out));
     let log = SessionLog::open(&st.log_dir(), "receive");
     let log_path = log.path().map(|p| p.display().to_string());
     st.with(id, |s| s.draft.log = log_path);
@@ -473,6 +481,37 @@ fn bench_clear(app: AppHandle) {
     app.state::<App>().update_ui(|u| u.bench.clear());
 }
 
+/// 방화벽 고치기·지우기가 진행 중인지 (관리자 확인 창은 한 번에 하나).
+static FIREWALL_BUSY: AtomicBool = AtomicBool::new(false);
+
+/// 이 앱으로 들어오는 연결이 Windows 방화벽에 막혀 있는지 (v0.7.0). 읽기만 한다.
+#[tauri::command]
+async fn firewall_status() -> firewall::Status {
+    tokio::task::spawn_blocking(firewall::status).await.expect("firewall")
+}
+
+/// [고치기] / [지우기]. 관리자 확인 창이 뜬다. 결과는 다시 읽은 상태와 함께.
+#[tauri::command]
+async fn firewall_fix(app: AppHandle) -> Result<firewall::Changed, String> {
+    firewall_change(app, "고치기", firewall::fix).await
+}
+
+#[tauri::command]
+async fn firewall_remove(app: AppHandle) -> Result<firewall::Changed, String> {
+    firewall_change(app, "지우기", firewall::remove).await
+}
+
+async fn firewall_change(app: AppHandle, what: &str, f: fn() -> firewall::Changed) -> Result<firewall::Changed, String> {
+    if FIREWALL_BUSY.swap(true, Ordering::AcqRel) {
+        return Err("Windows 확인 창에 먼저 답해 주세요.".into());
+    }
+    let r = tokio::task::spawn_blocking(f).await;
+    FIREWALL_BUSY.store(false, Ordering::Release);
+    let r = r.map_err(|e| format!("방화벽 설정을 바꾸지 못했어요: {e}"))?;
+    app.state::<App>().nearby.log(&format!("방화벽 {what}: {:?} → {}", r.outcome, r.status.line()));
+    Ok(r)
+}
+
 /// 별명 바꾸기. 정리한 별명과 새 핸들을 돌려준다.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -562,6 +601,7 @@ fn main() {
             start_network,
             pick_files,
             pick_folder,
+            set_out_dir,
             send_start,
             send_set_files,
             approve_answer,
@@ -592,6 +632,9 @@ fn main() {
             keep_open,
             quit_app,
             restart_app,
+            firewall_status,
+            firewall_fix,
+            firewall_remove,
         ])
         .setup(move |app| {
             // HELLO로 알릴 앱 이름·별명

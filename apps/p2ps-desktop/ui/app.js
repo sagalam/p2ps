@@ -458,6 +458,23 @@ async function resend(id) {
   }
 }
 
+async function pickOutDir() {
+  try {
+    const p = await invoke('pick_folder', { start: S.outDir });
+    if (p) { S.outDir = p; renderOutDir(); }
+  } catch (e) {
+    toast(errText(e), 6000);
+  }
+}
+
+/** 저장 폴더가 앱 폴더라 Rust가 다른 곳으로 바꿨다 (v0.7.0). */
+function outDirMoved(to) {
+  S.outDir = to;
+  renderOutDir();
+  toast(`앱이 있는 폴더에는 저장할 수 없어서 저장 위치를 바꿨어요: ${shortPath(to)}`, 8000);
+}
+on('out-dir:moved', (p) => outDirMoved(p.to));
+
 function renderOutDir() {
   const so = $('set-out-dir');
   so.textContent = shortPath(S.outDir);
@@ -1139,10 +1156,7 @@ function wire() {
     if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); $('recv-form').requestSubmit(); }
   });
   $('ticket-input').addEventListener('input', () => { $('recv-error').hidden = true; });
-  $('change-dir').addEventListener('click', async () => {
-    const p = await invoke('pick_folder', { start: S.outDir });
-    if (p) { S.outDir = p; renderOutDir(); }
-  });
+  $('change-dir').addEventListener('click', pickOutDir);
 
   for (const id of ['send-cancel', 'recv-cancel', 'xfer-cancel']) {
     $(id).addEventListener('click', () => { if (S.sid !== null) invoke('cancel', { id: S.sid }); });
@@ -1234,10 +1248,7 @@ function wire() {
   });
   $('ti-yes').addEventListener('click', () => answerTrust(true));
   $('ti-no').addEventListener('click', () => answerTrust(false));
-  $('set-change-dir').addEventListener('click', async () => {
-    const p = await invoke('pick_folder', { start: S.outDir });
-    if (p) { S.outDir = p; renderOutDir(); }
-  });
+  $('set-change-dir').addEventListener('click', pickOutDir);
   $('set-open-logs').addEventListener('click', () => invoke('open_logs').catch((er) => toast(errText(er))));
   $('set-clear-ok').addEventListener('click', async () => { setRecords(await invoke('clear_records', { which: 'ok' })); toast('성공 기록을 지웠어요.'); });
   $('set-clear-fail').addEventListener('click', async () => { setRecords(await invoke('clear_records', { which: 'fail' })); toast('실패 기록을 지웠어요.'); });
@@ -2090,6 +2101,7 @@ async function init() {
   $('w-pc-handle').textContent = i.handle;
   $('footer-right').textContent = `v${i.version} · 테스트 빌드 · 서명 없음${i.tempKey ? ' · 임시 키' : ''}`;
   renderOutDir();
+  if (i.outDirMoved) outDirMoved(i.outDir);
   setRecords(i);
   S.trusted = i.trusted || [];
   S.nearby = i.nearby || [];

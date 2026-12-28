@@ -48,8 +48,10 @@ jobs:
         if: steps.tauri-cli.outputs.cache-hit != 'true'
         run: cargo install tauri-cli --version 2.13.0 --locked
 
-      - name: 테스트 (앱)
-        run: cargo test -p p2ps-desktop --locked
+      - name: 테스트 (앱, 진짜 Windows 방화벽에 규칙을 넣고 지우는 시험 포함)
+        env:
+          P2PS_TEST_FIREWALL: "1"
+        run: cargo test -p p2ps-desktop --locked -- --nocapture --test-threads=1
 
       - name: 지난 빌드의 설치 파일 지우기 (캐시에 남은 옛 버전이 섞이지 않게)
         shell: pwsh

@@ -5,7 +5,7 @@
 //!   알리는 내용: P2PS 전용 서비스 이름 + **같은 LAN 주소만**(공인 IP·중계 서버 주소 빼기) + 별명.
 //!   handoff D34가 걱정한 "공인 IP 노출", "모든 iroh 앱이 같은 서비스 이름"을 둘 다 피한다.
 //! - (v0.6.4) 찾기·알리기 모두 **LAN에 연결된 어댑터 전부**로 한다([`net::lan_v4`]). 어댑터가 바뀌면 켜진 채로 따라간다.
-//!   앱을 켤 때마다 `logs`에 `p2ps-nearby-….txt`를 하나 남긴다(어댑터, 켬·끔, 발견·사라짐, 방화벽 차단 규칙 수).
+//!   앱을 켤 때마다 `logs`에 `p2ps-nearby-….txt`를 하나 남긴다(어댑터, 켬·끔, 발견·사라짐, 방화벽 상태).
 //! - 별명은 엔드포인트의 주소 찾기용 사용자 데이터(n0 DNS에도 올라감)에 넣지 않고, mDNS 알림에만 넣는다.
 
 use std::collections::HashMap;
@@ -227,8 +227,7 @@ pub fn start(app: &AppHandle, ep: &Endpoint) {
     let app4 = app.clone();
     // 규칙이 수백 개라 화면을 막지 않게 따로 읽는다.
     std::thread::spawn(move || {
-        let n = crate::sys::firewall_blocks().map_or("모름".to_string(), |n| format!("{n}개"));
-        app4.state::<App>().nearby.log(&format!("이 앱에 걸린 방화벽 차단 규칙(들어오는 쪽): {n}"));
+        app4.state::<App>().nearby.log(&crate::firewall::status().line());
     });
     let browse = match open_mdns(ep.id(), false, interfaces) {
         Ok(m) => m,

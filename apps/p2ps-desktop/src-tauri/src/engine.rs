@@ -127,14 +127,7 @@ fn accept_push(app: AppHandle, ep: Endpoint, conn: Connection) {
         conn.close(net::CLOSE_REJECTED, net::REJECT_BUSY);
         return;
     };
-    let out = st
-        .ui
-        .lock()
-        .expect("ui")
-        .out_dir
-        .clone()
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| crate::default_out_dir(&app));
+    let out = crate::folder::for_receive(&app, None);
     let log = crate::slog::SessionLog::open(&st.log_dir(), "receive");
     let log_path = log.path().map(|p| p.display().to_string());
     st.with(id, |s| s.draft.log = log_path);
