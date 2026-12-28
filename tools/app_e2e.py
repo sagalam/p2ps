@@ -122,19 +122,23 @@ class App:
         self.log = open(work / f"{name}.log", "ab")
 
     # 켜고 끄기
-    def start(self, args=("--local-only",), state=None, fresh=True):
+    def start(self, args=("--local-only",), state=None, fresh=True, env=None):
         if fresh:
             shutil.rmtree(self.home, ignore_errors=True)
             self.home.mkdir(parents=True)
             st = {"noticeAck": True, "nickname": f"시험{self.name.upper()}", "outDir": str(self.home / "받은 파일")}
             st.update(state or {})
             (self.home / "ui-state.json").write_text(json.dumps(st, ensure_ascii=False))
+            # 진짜 다운로드 폴더 대신 자료 폴더 안을 쓰게 한다.
+            (self.home / "Downloads").mkdir()
+            (self.home / ".config").mkdir()
+            (self.home / ".config/user-dirs.dirs").write_text('XDG_DOWNLOAD_DIR="$HOME/Downloads"\n')
         env = {
             **os.environ, "HOME": str(self.home), "P2PS_HOME": str(self.home), "DISPLAY": f":{self.display}",
             "XDG_CONFIG_HOME": str(self.home / ".config"), "XDG_CACHE_HOME": str(self.home / ".cache"),
             "XDG_DATA_HOME": str(self.home / ".local"), "LIBGL_ALWAYS_SOFTWARE": "1",
             "WEBKIT_DISABLE_COMPOSITING_MODE": "1", "WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS": "1",
-            "TAURI_AUTOMATION": "true", "TAURI_WEBVIEW_AUTOMATION": "true",
+            "TAURI_AUTOMATION": "true", "TAURI_WEBVIEW_AUTOMATION": "true", **(env or {}),
         }
         for k in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "all_proxy"):
             env.pop(k, None)
@@ -343,8 +347,12 @@ class Env:
     def __init__(self, a, b, files, old_b):
         self.a, self.b, self.files, self.old_b = a, b, files, old_b
         self.ua, self.ub = Ui(a), Ui(b)
-        self.ida = a.js("return S.deviceFull")
-        self.idb = b.js("return S.deviceFull")
+        self.refresh()
+
+    def refresh(self):
+        """앱을 다시 켠 뒤: 기기 ID가 바뀌었을 수 있다."""
+        self.ida = self.a.js("return S.deviceFull")
+        self.idb = self.b.js("return S.deviceFull")
 
     def see_each_other(self):
         for x, u, other in ((self.a, self.ua, self.idb), (self.b, self.ub, self.ida)):
@@ -465,6 +473,20 @@ def t_cancel(e):
         e.a.invoke("set_prefs", prefs=p)
 
 
+def t_show_again(e):
+    """안 보이는 기기로 보내기에 실패한 직후 상대가 보이기를 켜면 목록에 뜸 (v0.6.4까지는 끝내 안 떴음)"""
+    if e.old_b:
+        return "이번 버전만"
+    for x in (e.a, e.b):
+        x.invoke("set_discover", mode="off")
+    wait_for("B가 목록에서 사라짐", lambda: e.idb not in e.ua.nearby_ids(), 15)
+    e.ua.drop(e.files[0])
+    e.ua.push(e.idb)
+    time.sleep(1)  # 주소를 묻는 중
+    e.b.invoke("set_discover", mode="while-open")
+    wait_for("B가 다시 보임", lambda: e.idb in e.ua.nearby_ids(), 8)
+
+
 def forget(e):
     for x, other in ((e.a, e.idb), (e.b, e.ida)):
         x.invoke("trust_remove", peer=other)
@@ -504,7 +526,282 @@ def t_trust(e):
     e.check_received(e.b, e.files[:1])
     e.clean()
     e.a.invoke("trust_remove", peer=e.idb)
-    wait_for("상대 목록에서도 빠짐", lambda: not e.b.invoke("get_trusted"))
+    wait_for("상대 목록에서도 빠짐", lambda: e.ida not in [t["id"] for t in e.b.invoke("get_trusted")])
+
+
+# ── v0.7.0 1단계: 화면은 2단계에서 바뀌므로 Rust 명령으로 확인한다. 옛 버전(--app-b)에는 없는 기능이라 그때는 건너뛴다.
+
+def expect(ok, why):
+    if not ok:
+        raise Fail(why)
+
+
+def restart(e, app, **kw):
+    """앱을 껐다가 다시 켠다."""
+    app.close_app()
+    app.start(**kw)
+
+
+def t_folder(e):
+    """앱이 있는 폴더에는 저장하지 않음: 고르기, 옛 설정, 밀어 받기, 티켓으로 받기"""
+    if e.old_b:
+        return "이번 버전만"
+    app_dir, safe = e.b.binary.parent, e.b.home / "Downloads/P2PS"
+    names = set(os.listdir(app_dir))
+    expect("앱이 있는 폴더" in e.b.refuses("set_out_dir", dir=str(app_dir)), "앱 폴더를 고를 수 있음")
+    expect("앱이 있는 폴더" in e.b.refuses("set_out_dir", dir=f"{app_dir}/deps/.."), "돌려 쓴 앱 폴더를 고를 수 있음")
+    expect(e.b.state()["outDir"] == str(e.b.out), "거절했는데 설정이 바뀜")
+    # 옛 버전이 앱 폴더를 저장해 둔 채로 켜짐 → 기본 폴더로 바꾸고 한 번 알림
+    st = {**e.b.state(), "outDir": str(app_dir)}
+    restart(e, e.b, state=st)
+    expect(e.b.js("return S.outDir") == str(safe) == e.b.state()["outDir"], f"기본 폴더로 안 바뀜: {e.b.state()['outDir']}")
+    expect("저장 위치를 바꿨어요" in e.ub.text("#toast"), "알림이 없음")
+    expect(e.b.invoke("app_info")["outDirMoved"] is False, "두 번 알림")
+    # 켜진 뒤에 앱 폴더가 된 경우까지: 화면이 앱 폴더로 받으라고 해도 안전한 곳에
+    e.ua.drop(e.files[0])
+    t = e.ua.ticket()
+    e.b.js("S.outDir = arguments[0]", str(app_dir))
+    e.b.watch("out-dir:moved")
+    e.ub.paste_ticket(t)
+    e.ua.approve_code()
+    e.ua.approve(True)
+    e.ub.wait_offer()
+    e.ub.answer_offer(True)
+    e.ub.wait_screen("done")
+    e.ua.wait_screen("done")
+    expect(e.b.event("out-dir:moved")["to"] == str(safe), "바꿨다는 이벤트")
+    expect(sha(safe / e.files[0].name) == sha(e.files[0]), "안전한 폴더에 없음")
+    expect(set(os.listdir(app_dir)) == names, "앱 폴더에 파일이 생김")
+    restart(e, e.b)
+    e.refresh()
+
+
+def ask_with_ticket(e, ticket):
+    e.b.js("window.__ev = {}")
+    e.a.watch("trust:incoming", "trust:ticket")
+    e.b.watch("trust:pending")
+    start_js(e.b, "trust_request", {"ticket": ticket})
+
+
+def t_trust_ticket(e):
+    """신뢰 티켓: 처음 보는 PC가 신청 → 표시 → 수락, 한 번만, 만료, 새 티켓, 칸을 바꿔 넣었을 때"""
+    if e.old_b:
+        return "이번 버전만 (옛 버전과는 trust_old)"
+    forget(e)
+    for x in (e.a, e.b):
+        x.invoke("set_discover", mode="off")
+    first = e.a.invoke("trust_ticket_new")
+    expect(first["ticket"].startswith("p2pstrust") and 590 <= first["remaining"] <= 600, str(first["remaining"]))
+    expect(e.a.invoke("trust_ticket_mine")["ticket"] == first["ticket"], "창을 다시 열면 같은 티켓")
+    mine = e.a.invoke("trust_ticket_new")
+    peer = e.b.invoke("trust_ticket_read", text=f"  붙여 넣어 줘: {mine['ticket']}\n")
+    expect(peer["id"] == e.ida and peer["name"] == "시험A" and not peer["expired"], str(peer))
+    expect("이 PC에서 만든" in e.a.refuses("trust_ticket_read", text=mine["ticket"]), "내 티켓")
+    # 앞 티켓은 무효
+    ask_with_ticket(e, first["ticket"])
+    r = js_result(e.b)["ok"]
+    expect(not r["accepted"] and "지난 신뢰 티켓" in r["message"], str(r))
+    # 새 티켓: 표시가 붙고 코드가 같음 → 수락
+    ask_with_ticket(e, mine["ticket"])
+    e.same_code(e.ua.trust_in_code(), e.b.event("trust:pending")["code"])
+    expect(e.a.event("trust:incoming")["viaTicket"] is True, "티켓 표시")
+    e.ua.trust_answer(True)
+    expect(js_result(e.b)["ok"]["accepted"], "수락")
+    for x, other in ((e.a, e.idb), (e.b, e.ida)):
+        wait_for("양쪽 신뢰 목록", lambda: any(t["id"] == other for t in x.invoke("get_trusted")))
+    expect(e.a.invoke("trust_ticket_mine") is None, "쓴 티켓이 남아 있음")
+    # 쓴 티켓 다시 쓰기
+    ask_with_ticket(e, mine["ticket"])
+    expect("지난 신뢰 티켓" in js_result(e.b)["ok"]["message"], "쓴 티켓이 또 됨")
+    # 거절해도 그 티켓은 끝. 새 티켓이면 거절 뒤 30초를 기다리지 않음
+    forget(e)
+    t = e.a.invoke("trust_ticket_new")["ticket"]
+    ask_with_ticket(e, t)
+    e.ua.trust_in_code()
+    e.ua.trust_answer(False)
+    expect("거절" in js_result(e.b)["ok"]["message"], "거절")
+    expect(e.a.invoke("trust_ticket_mine") is None, "거절한 티켓이 남아 있음")
+    ask_with_ticket(e, e.a.invoke("trust_ticket_new")["ticket"])
+    e.ua.trust_in_code()
+    e.ua.trust_answer(True)
+    expect(js_result(e.b)["ok"]["accepted"], "새 티켓으로 다시")
+    # 티켓 없는 신청에는 표시가 없음
+    forget(e)
+    e.see_each_other()
+    e.a.js("window.__ev = {}")
+    e.a.watch("trust:incoming")
+    start_js(e.b, "trust_request", {"peer": e.ida, "name": None})
+    e.ua.trust_in_code()
+    expect(e.a.event("trust:incoming")["viaTicket"] is False, "티켓 없는 신청에 표시가 붙음")
+    e.ua.trust_answer(True)
+    js_result(e.b)
+    # 칸을 바꿔 넣음
+    trust = e.a.invoke("trust_ticket_new")["ticket"]
+    expect("신뢰 티켓이에요" in e.b.refuses("receive_start", ticket=trust, outDir=str(e.b.out)), "받기 칸에 신뢰 티켓")
+    e.ua.drop(e.files[0])
+    expect("파일 티켓이에요" in e.b.refuses("trust_ticket_read", text=e.ua.ticket()), "기기 추가 칸에 파일 티켓")
+    e.clean()
+    # 만료
+    restart(e, e.a, fresh=False, env={"P2PS_TEST_TRUST_SECS": "1"})
+    e.refresh()
+    t = e.a.invoke("trust_ticket_new")["ticket"]
+    time.sleep(2.1)
+    expect(e.b.invoke("trust_ticket_read", text=t)["expired"], "시간이 지났다는 표시")
+    ask_with_ticket(e, t)
+    expect("지난 신뢰 티켓" in js_result(e.b)["ok"]["message"], "만료된 티켓이 됨")
+    restart(e, e.a)
+    e.refresh()
+
+
+def t_trust_old(e):
+    """옛 버전과 신뢰 신청 양방향 + 티켓 칸이 든 신청도 옛 앱이 보통 신청으로 받음"""
+    if not e.old_b:
+        return "--app-b가 있을 때만"
+    e.see_each_other()
+    forget(e)
+    for src, dst, udst, dst_id in ((e.a, e.b, e.ub, e.idb), (e.b, e.a, e.ua, e.ida)):
+        start_js(src, "trust_request", {"peer": dst_id, "name": None})
+        udst.trust_in_code()
+        udst.trust_answer(True)
+        expect(js_result(src)["ok"]["accepted"], "수락")
+        forget(e)
+    # 옛 버전은 신뢰 티켓을 못 만든다. 이번 버전이 만든 티켓의 기기 ID만 옛 앱의 것으로 바꿔, 티켓 칸이 든 신청을 보낸다.
+    raw = e.a.invoke("trust_ticket_new")["ticket"].removeprefix("p2pstrust").upper()
+    raw = base64.b32decode(raw + "=" * (-len(raw) % 8))
+    cbor = lambda h: b"".join(bytes([x]) if x < 24 else bytes([0x18, x]) for x in bytes.fromhex(h))
+    for enc in (bytes.fromhex, cbor):
+        if enc(e.ida) in raw:
+            raw = raw.replace(enc(e.ida), enc(e.idb))
+            break
+    else:
+        raise Fail("티켓에서 기기 ID를 못 찾음")
+    start_js(e.a, "trust_request", {"ticket": "p2pstrust" + base64.b32encode(raw).decode().rstrip("=").lower()})
+    e.ub.trust_in_code()
+    e.ub.trust_answer(True)
+    expect(js_result(e.a)["ok"]["accepted"], "옛 앱이 티켓 칸이 든 신청을 못 받음")
+    forget(e)
+
+
+def t_prefs(e):
+    """설정 값: 테마가 화면에 바로 적용, 기본 받는 방식, 껐다 켜도 남음"""
+    if e.old_b:
+        return "이번 버전만"
+    p = e.a.invoke("app_info")["prefs"]
+    dark = "return matchMedia('(prefers-color-scheme: dark)').matches"
+    for theme in ("dark", "light"):
+        e.a.invoke("set_prefs", prefs={**p, "theme": theme})
+        wait_for(f"테마 {theme}", lambda: e.a.js(dark) == (theme == "dark"), 5)
+    got = e.a.invoke("set_prefs", prefs={**p, "theme": "dark", "trustAuto": True, "look": {**p["look"], "colors": "custom", "send": "#ABCDEF", "recv": "빨강"}})
+    expect((got["look"]["send"], got["look"]["recv"]) == ("#abcdef", "#58ada5"), str(got["look"]))
+    restart(e, e.a, fresh=False)
+    e.refresh()
+    wait_for("다시 켜도 어두운 테마", lambda: e.a.js(dark), 5)
+    e.a.invoke("trust_remove", peer=e.idb)
+    e.see_each_other()
+    start_js(e.a, "trust_request", {"peer": e.idb, "name": None})
+    e.ub.trust_in_code()
+    e.ub.trust_answer(True)
+    expect(js_result(e.a)["ok"]["accepted"], "수락")
+    a, b = (next(t for t in x.invoke("get_trusted")) for x in (e.a, e.b))
+    expect(a["autoAccept"] is True and b["autoAccept"] is False, "기본 받는 방식이 새 기기에 안 쓰임")
+    forget(e)
+    e.a.invoke("set_prefs", prefs=p)
+
+
+def t_notify(e):
+    """알림: 종류별 시험, 2초에 한 번, 언제 넘겼는지 로그에"""
+    if e.old_b:
+        return "이번 버전만"
+    e.a.watch("notify")
+    time.sleep(2.1)
+    n = len(e.a.events("notify"))
+    expect(e.a.invoke("notify_test", kind="request") is True, "시험 알림")
+    expect(e.a.invoke("notify_test", kind="done") is False, "2초 안에 또 뜸")
+    ev = e.a.event("notify", n=n + 1)
+    expect((ev["kind"], ev["title"]) == ("request", "연결 요청"), str(ev))
+    log = e.a.logs("p2ps-nearby-")
+    expect("알림 [연결 요청] Windows에 넘김" in log, "로그에 없음")
+    # 진짜 알림도 이유와 함께 남고, 이름은 안 남음
+    p = e.a.invoke("app_info")["prefs"]
+    e.a.invoke("set_prefs", prefs={**p, "notify": {**p["notify"], "done": False}})
+    e.see_each_other()
+    push_one(e, e.a, e.ua, e.b, e.ub, e.idb, e.files[:1])
+    e.a.invoke("set_prefs", prefs=p)
+    log = e.a.logs("p2ps-nearby-")
+    expect("알림 [전송이 끝났을 때] 안 띄움: 이 종류가 꺼져 있음" in log, "안 띄운 이유가 없음")
+    expect(not [x for x in log.splitlines() if "알림 [" in x and "시험B" in x], "알림 줄에 이름이 남음")
+
+
+def t_relay_only(e):
+    """'중계 서버만'이어도 LAN 어댑터를 알고 주변 기기를 찾음"""
+    if e.old_b:
+        return "이번 버전만"
+    st = {**e.a.state(), "prefs": {"xfer": {"net": "relay-only"}}}
+    restart(e, e.a, args=(), state=st)
+    e.refresh()
+    e.b.invoke("set_discover", mode="while-open")
+    wait_for("B 발견", lambda: e.idb in e.ua.nearby_ids(), 30)
+    log = e.a.logs("p2ps-nearby-")
+    expect(f"LAN 어댑터 1개 [{IPS['a']}]" in log, log.splitlines()[1])
+    restart(e, e.a)
+    e.refresh()
+
+
+def t_reset_settings(e):
+    """설정 초기화: 설정만 처음으로, 이름 · 신뢰 · 기록은 그대로"""
+    if e.old_b:
+        return "이번 버전만"
+    p = e.a.invoke("app_info")["prefs"]
+    e.a.invoke("set_prefs", prefs={**p, "trustDays": 30, "theme": "dark", "look": {**p["look"], "check": False}, "xfer": {**p["xfer"], "limitMbps": 50}})
+    e.a.invoke("set_discover", mode="while-open")
+    before = e.a.state()
+    r = e.a.invoke("reset_settings")
+    expect((r["prefs"]["trustDays"], r["prefs"]["theme"], r["prefs"]["look"]["check"], r["prefs"]["xfer"]["limitMbps"]) == (7, "system", True, 0), str(r))
+    expect(r["outDir"] == str(e.a.home / "Downloads/P2PS") and r["restartNeeded"] is False, str(r))
+    after = e.a.state()
+    for k in ("nickname", "recordsOk", "recordsFail", "trusted", "noticeAck"):
+        expect(before[k] == after[k], f"{k}가 바뀜")
+    expect(e.a.invoke("app_info")["discover"]["mode"] == "off", "주변에 보이기가 켜져 있음")
+    # 보내는 중에는 안 됨
+    e.ua.drop(e.files[0])
+    expect("전송이 끝난 뒤" in e.a.refuses("reset_settings"), "보내는 중에 초기화됨")
+    expect("전송이 끝난 뒤" in e.a.refuses("reset_all", newKey=False), "보내는 중에 완전 초기화됨")
+    e.clean()
+    e.a.invoke("set_out_dir", dir=str(e.a.out))
+
+
+def t_reset_all(e):
+    """완전 초기화: 모두 지우고 상대 목록에서도 빠짐, 받은 파일은 그대로, 기기 키는 고른 때만 새로"""
+    if e.old_b:
+        return "이번 버전만"
+    for new_key in (False, True):
+        e.see_each_other()
+        start_js(e.a, "trust_request", {"peer": e.idb, "name": None})
+        e.ub.trust_in_code()
+        e.ub.trust_answer(True)
+        expect(js_result(e.a)["ok"]["accepted"], "수락")
+        push_one(e, e.b, e.ub, e.a, e.ua, e.ida, e.files[:1])
+        key, old_id = (e.a.home / "desktop.key").read_bytes(), e.ida
+        expect(e.a.state()["recordsOk"] and e.a.logs("p2ps-app-"), "준비: 기록과 로그")
+        start_js(e.a, "reset_all", {"newKey": new_key})
+        try:
+            wait_for("상대 목록에서도 빠짐", lambda: old_id not in [t["id"] for t in e.b.invoke("get_trusted")], 10)
+        except Fail as x:
+            raise Fail(f"{x} · 명령 결과 {e.a.js('return window.__r')}")
+        wait_for("상태 파일이 비워짐", lambda: not e.a.state()["noticeAck"], 10)
+        time.sleep(2)  # 앱이 스스로 다시 켜질 시간
+        st = e.a.state()
+        expect((st["nickname"], st["recordsOk"], st["trusted"], st["outDir"]) == ("", [], [], None), str(st)[:300])
+        expect(not e.a.logs("p2ps-app-"), "전송 로그가 남음")
+        expect((e.a.out / e.files[0].name).is_file(), "받은 파일이 지워짐")
+        # 다시 켜진 앱은 드라이버와 끊기므로 같은 자료로 직접 켜서 본다.
+        restart(e, e.a, fresh=False)
+        expect(e.ua.screen() == "firstrun", f"첫 실행 안내부터 시작해야 함: {e.ua.screen()}")
+        same = (e.a.home / "desktop.key").read_bytes() == key
+        expect(same != new_key and (e.a.js("return S.deviceFull") == old_id) != new_key, "기기 키")
+        e.clean()
+        restart(e, e.a)
+        e.refresh()
 
 
 TESTS = {n[2:]: f for n, f in list(globals().items()) if n.startswith("t_")}

@@ -435,10 +435,6 @@
             <label class="check"><input type="checkbox" data-nk="failed"><span><b>전송이 멈췄을 때</b><span class="muted small">오류, 상대가 그만둠, 받지 않음, 해시 불일치</span></span></label>
             <label class="check"><input type="checkbox" data-nk="whenFocused"><span><b>창이 앞에 있어도 알림</b><span class="muted small">끄면 창이 뒤에 있거나 트레이에 있을 때만 알려요</span></span></label>
           </div>
-          <div class="set-row">
-            <div class="set-label"><strong>알림 시험</strong><span class="muted small">Windows 설정 → 시스템 → 알림에서 P2PS(포터블 실행 파일은 "Windows PowerShell")가 꺼져 있으면 안 떠요</span></div>
-            <div class="set-value"><button type="button" class="btn ghost sm" id="pf-notify-test">알림 띄워 보기</button></div>
-          </div>
         </section>
 
         <section class="settings-panel" data-panel="nearby" hidden>
@@ -511,6 +507,19 @@
           <div class="set-row">
             <div class="set-label"><strong>압축 레벨 천천히 바꾸기</strong><span class="muted small mono-tag">NO_FAST_SWITCH</span><span class="muted small">레벨을 바로 바꾸지 않고 v0.6.0처럼 두 번 확인한 뒤 바꿔요</span></div>
             <div class="set-value"><label class="switch"><input type="checkbox" id="pf-no-fast" aria-label="압축 레벨 천천히 바꾸기"><span></span></label></div>
+          </div>
+          <div class="set-row">
+            <div class="set-label"><strong>알림 시험</strong><span class="muted small">종류마다 어떻게 보이는지 띄워 봐요. 안 뜨면 Windows 설정 → 시스템 → 알림에서 P2PS(포터블 실행 파일은 "Windows PowerShell")가 꺼져 있는지 보세요. 언제 Windows로 넘겼는지는 주변 기기 로그에 남아요</span></div>
+            <div class="set-value">
+              <select id="pf-notify-kind" aria-label="시험할 알림">
+                <option value="incoming">파일이 왔을 때</option>
+                <option value="request">연결 요청</option>
+                <option value="trust">신뢰 신청</option>
+                <option value="done">전송이 끝났을 때</option>
+                <option value="failed">전송이 실패했을 때</option>
+              </select>
+              <button type="button" class="btn ghost sm" id="pf-notify-test">시험하기</button>
+            </div>
           </div>
           <div class="set-row">
             <div class="set-label"><strong>압축</strong><span class="muted small">문서·코드처럼 잘 줄어드는 파일을 줄여서 보내요. 자동이면 회선 속도와 이 PC의 CPU를 재서 lz4·zstd 중 가장 빠른 쪽을 골라요. 사진·영상·ZIP처럼 안 줄어드는 파일은 원본 그대로 보내요. 끄면 <b>보내지도 받지도 않아요</b>. 상대가 v0.4.0 이하이거나 압축을 껐으면 원본으로 보내요</span></div>

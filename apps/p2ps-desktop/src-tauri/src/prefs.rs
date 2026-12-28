@@ -1,4 +1,4 @@
-//! 사용자 설정 (v0.4.0~): 신뢰 기본 기간, 트레이, 알림, 전송 방식(v0.5.0~ 압축 포함), 메인 화면 배치.
+//! 사용자 설정 (v0.4.0~): 신뢰 기본 기간·받는 방식, 테마·색(v0.7.0), 트레이, 알림, 전송 방식(v0.5.0~ 압축 포함), 메인 화면 배치.
 //! `ui-state.json`의 `prefs`에 들어간다. 빠진 칸은 기본값으로 채운다(옛 파일과 호환).
 
 use std::sync::Arc;
@@ -26,14 +26,94 @@ pub struct Prefs {
     pub tray: bool,
     pub notify: Notify,
     pub xfer: Xfer,
+    /// 새로 신뢰하는 기기를 "바로 받기"로 시작할지 (v0.7.0, 기본은 받을 때 묻기).
+    pub trust_auto: bool,
+    /// 밝게·어둡게·Windows와 같게 (v0.7.0).
+    #[serde(deserialize_with = "or_default")]
+    pub theme: ThemePref,
+    /// 설정의 "화면" (v0.7.0): 색, 체크 표시, 움직임.
+    #[serde(deserialize_with = "or_default")]
+    pub look: Look,
     /// 메인 화면 배치. 화면 쪽이 모양을 정한다 (프리셋 이름 + 칸 목록).
     pub layout: Option<serde_json::Value>,
 }
 
 impl Default for Prefs {
     fn default() -> Self {
-        Self { trust_days: 7, tray: false, notify: Notify::default(), xfer: Xfer::default(), layout: None }
+        Self { trust_days: 7, tray: false, notify: Notify::default(), xfer: Xfer::default(), trust_auto: false, theme: ThemePref::default(), look: Look::default(), layout: None }
     }
+}
+
+/// 모르는 값이면 기본값으로 읽는다. 더 새 버전이 쓴 값 하나 때문에 설정 파일 전체(기록·신뢰하는 기기 포함)를 못 읽게 되지 않도록.
+fn or_default<'de, D: serde::Deserializer<'de>, T: serde::de::DeserializeOwned + Default>(d: D) -> Result<T, D::Error> {
+    Ok(serde_json::from_value(serde_json::Value::deserialize(d)?).unwrap_or_default())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum ThemePref {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl ThemePref {
+    /// 창에 고정할 테마. `None` = Windows 설정을 따름.
+    pub fn window(self) -> Option<tauri::Theme> {
+        match self {
+            ThemePref::System => None,
+            ThemePref::Light => Some(tauri::Theme::Light),
+            ThemePref::Dark => Some(tauri::Theme::Dark),
+        }
+    }
+}
+
+/// 보내는 쪽 / 받는 쪽 색 짝.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum Colors {
+    #[default]
+    Default,
+    VioletPink,
+    GreenYellow,
+    OrangeSky,
+    /// `send`·`recv` 값을 쓴다.
+    Custom,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum Motion {
+    #[default]
+    Line,
+    Shot,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Look {
+    pub colors: Colors,
+    /// 직접 고른 색 `#rrggbb`. 배경과의 대비는 화면이 맞춘다.
+    pub send: String,
+    pub recv: String,
+    /// 다 보내거나 받으면 체크 표시 (기본 켬).
+    pub check: bool,
+    pub motion: Motion,
+}
+
+const SEND_COLOR: &str = "#7f9cd0";
+const RECV_COLOR: &str = "#58ada5";
+
+impl Default for Look {
+    fn default() -> Self {
+        Self { colors: Colors::Default, send: SEND_COLOR.into(), recv: RECV_COLOR.into(), check: true, motion: Motion::Line }
+    }
+}
+
+fn hex_color(s: &str, default: &str) -> String {
+    let ok = s.len() == 7 && s.starts_with('#') && s[1..].bytes().all(|b| b.is_ascii_hexdigit());
+    if ok { s.to_ascii_lowercase() } else { default.into() }
 }
 
 /// 시스템 알림. 기본: 켜짐, 창이 앞에 있을 때는 안 띄움.
@@ -364,6 +444,8 @@ pub fn sanitize(mut p: Prefs) -> Prefs {
         p.trust_days = 7;
     }
     p.xfer.limit_mbps = p.xfer.limit_mbps.min(10_000);
+    p.look.send = hex_color(&p.look.send, SEND_COLOR);
+    p.look.recv = hex_color(&p.look.recv, RECV_COLOR);
     if let Some(v) = &p.layout
         && serde_json::to_vec(v).map(|b| b.len()).unwrap_or(0) > 16 * 1024
     {
@@ -403,6 +485,24 @@ mod tests {
         assert_eq!((r.xfer.finish.mode(), r.xfer.motw.when()), (FinishMode::Early, MotwWhen::Done));
         // v0.6.3 설정 파일(연결 방식·시험 스위치 칸 없음) → 보통, 모두 꺼짐
         assert_eq!((r.xfer.net, r.xfer.switches().len()), (NetPref::Normal, 0));
+    }
+
+    /// (v0.7.0) 옛 설정 파일, 모르는 값, 잘못된 색.
+    #[test]
+    fn look_and_theme() {
+        let p: Prefs = serde_json::from_str(r#"{"trustDays":30,"layout":{"preset":"simple"}}"#).unwrap();
+        assert_eq!((p.theme, p.trust_auto, &p.look), (ThemePref::System, false, &Look::default()));
+        assert!(p.look.check && p.look.motion == Motion::Line);
+        let p: Prefs = serde_json::from_str(r##"{"theme":"dark","look":{"colors":"violet-pink","check":false,"motion":"shot","send":"#ABCDEF"}}"##).unwrap();
+        assert_eq!((p.theme.window(), p.look.colors, p.look.check, p.look.motion), (Some(tauri::Theme::Dark), Colors::VioletPink, false, Motion::Shot));
+        assert_eq!(serde_json::to_value(&p).unwrap()["look"]["colors"], "violet-pink");
+        assert_eq!(sanitize(p).look.send, "#abcdef");
+        // 더 새 버전이 쓴 값이 있어도 나머지는 그대로 읽는다
+        let p: Prefs = serde_json::from_str(r#"{"trustDays":30,"theme":"sepia","look":{"colors":"rainbow"}}"#).unwrap();
+        assert_eq!((p.trust_days, p.theme, &p.look), (30, ThemePref::System, &Look::default()));
+        for bad in ["red", "#12345", "#12345g", "url(x)", "#한글색"] {
+            assert_eq!(hex_color(bad, SEND_COLOR), SEND_COLOR, "{bad}");
+        }
     }
 
     /// (v0.6.3-1) 화면(app.js)이 보내는 글자 그대로 읽고, 보통이 아닐 때만 전송 방식 줄에 붙는다.

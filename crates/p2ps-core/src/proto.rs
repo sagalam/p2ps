@@ -87,6 +87,10 @@ pub struct TrustMsg {
     /// 거절 이유 등.
     #[serde(default)]
     pub reason: String,
+    /// (v0.7.0) `request`만: 신뢰 티켓의 무작위 값. 없으면 칸을 쓰지 않아 v0.6.4와 바이트까지 같다.
+    /// 옛 앱은 모르는 칸이라 무시하고 티켓 없는 신청으로 받는다.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ticket: Option<Vec<u8>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

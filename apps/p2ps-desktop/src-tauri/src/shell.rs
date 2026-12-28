@@ -2,9 +2,10 @@
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager};
@@ -121,13 +122,13 @@ pub fn hide_to_tray(app: &AppHandle) -> bool {
         let _ = w.hide();
     }
     if !TRAY_HINT.swap(true, Ordering::Relaxed) {
-        notify_now(app, "P2PS는 알림 영역에서 계속 실행 중이에요", "파일을 받을 수 있어요. 끝내려면 알림 영역의 P2PS 아이콘 → 끝내기.");
+        let _ = notify_now(app, "P2PS는 알림 영역에서 계속 실행 중이에요", "파일을 받을 수 있어요. 끝내려면 알림 영역의 P2PS 아이콘 → 끝내기.");
     }
     true
 }
 
 /// 알림 종류 (설정에서 하나씩 끌 수 있다).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Kind {
     Incoming,
@@ -146,33 +147,95 @@ struct NotifyEv {
     shown: bool,
 }
 
+impl Kind {
+    fn label(self) -> &'static str {
+        match self {
+            Kind::Incoming => "파일이 왔을 때",
+            Kind::Request => "연결 요청",
+            Kind::Trust => "신뢰 신청",
+            Kind::Done => "전송이 끝났을 때",
+            Kind::Failed => "전송이 실패했을 때",
+        }
+    }
+
+    /// 시험 알림의 예시 (제목, 내용). 진짜 알림과 같은 모양이고, 이름과 코드는 지어낸 것.
+    fn sample(self) -> (&'static str, &'static str) {
+        match self {
+            Kind::Incoming => ("파일이 왔어요", "거실 데스크톱: 여행 사진.zip"),
+            Kind::Request => ("연결 요청", "거실 데스크톱 · 코드 123 456"),
+            Kind::Trust => ("신뢰 신청", "거실 데스크톱 · 코드 123 456"),
+            Kind::Done => ("다 받았어요", "여행 사진.zip · 거실 데스크톱"),
+            Kind::Failed => ("받지 못했어요", "여행 사진.zip · 거실 데스크톱"),
+        }
+    }
+}
+
+/// 띄우지 않는 이유. `None`이면 띄운다.
+fn why_silent(n: &crate::prefs::Notify, kind: Kind, window_active: bool) -> Option<&'static str> {
+    let on = match kind {
+        Kind::Incoming => n.incoming,
+        Kind::Request => n.request,
+        Kind::Trust => n.trust,
+        Kind::Done => n.done,
+        Kind::Failed => n.failed,
+    };
+    if !n.enabled {
+        Some("알림이 꺼져 있음")
+    } else if !on {
+        Some("이 종류가 꺼져 있음")
+    } else if window_active && !n.when_focused {
+        Some("창이 앞에 있음")
+    } else {
+        None
+    }
+}
+
 /// 설정을 보고 알림을 띄운다. 창이 앞에 있으면(설정에서 "창이 앞에 있어도"를 켜지 않았으면) 띄우지 않는다.
 /// 띄웠는지와 상관없이 `notify` 이벤트를 보내 둔다 (시험·디버그용, 화면은 보여 주지 않음).
 pub fn notify(app: &AppHandle, kind: Kind, title: &str, body: &str) {
-    let n = crate::prefs::get(app).notify;
-    let on = n.enabled
-        && match kind {
-            Kind::Incoming => n.incoming,
-            Kind::Request => n.request,
-            Kind::Trust => n.trust,
-            Kind::Done => n.done,
-            Kind::Failed => n.failed,
-        };
-    let shown = on && (n.when_focused || !window_active(app));
-    if shown {
-        notify_now(app, title, body);
+    let asked = Instant::now();
+    let silent = why_silent(&crate::prefs::get(app).notify, kind, window_active(app));
+    if silent.is_none() {
+        toast(app, kind, title, body, asked);
+    } else if let Some(why) = silent {
+        app.state::<App>().nearby.log(&format!("알림 [{}] 안 띄움: {why}", kind.label()));
     }
-    let _ = app.emit("notify", NotifyEv { kind, title: title.into(), body: body.into(), shown });
+    let _ = app.emit("notify", NotifyEv { kind, title: title.into(), body: body.into(), shown: silent.is_none() });
 }
 
-pub fn notify_test(app: &AppHandle) {
-    notify_now(app, "P2PS 알림 시험", "이렇게 알려 줘요. 누르면 P2PS 창이 열려요.");
-    let _ = app.emit("notify", NotifyEv { kind: Kind::Done, title: "P2PS 알림 시험".into(), body: String::new(), shown: true });
+/// Windows에 넘기고, 넘기는 데 걸린 시간을 로그에 남긴다 (v0.7.0). "알림이 늦다"는 피드백에서 앱이 늦은 건지 Windows가 늦게
+/// 보여 준 건지 가리려는 것 — 여기 적힌 시각에 이미 Windows로 넘어갔다. 이름·파일은 적지 않는다.
+fn toast(app: &AppHandle, kind: Kind, title: &str, body: &str, asked: Instant) {
+    let r = notify_now(app, title, body);
+    let ms = asked.elapsed().as_secs_f64() * 1000.0;
+    app.state::<App>().nearby.log(&match r {
+        Ok(()) => format!("알림 [{}] Windows에 넘김: 요청 뒤 {ms:.0} ms", kind.label()),
+        Err(e) => format!("알림 [{}] 띄우지 못함 ({ms:.0} ms): {e}", kind.label()),
+    });
+}
+
+/// 시험 알림을 이 간격보다 자주 띄우지 않는다 (체크를 연달아 눌러도).
+const TEST_EVERY: Duration = Duration::from_secs(2);
+static LAST_TEST: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// 그 종류의 예시 알림을 띄운다. 창이 앞에 있어도, 그 종류가 꺼져 있어도 띄운다. 방금 띄웠으면 안 띄우고 false.
+pub fn notify_test(app: &AppHandle, kind: Kind) -> bool {
+    {
+        let mut last = LAST_TEST.lock().expect("test");
+        if last.is_some_and(|t| t.elapsed() < TEST_EVERY) {
+            return false;
+        }
+        *last = Some(Instant::now());
+    }
+    let (title, body) = kind.sample();
+    toast(app, kind, title, body, Instant::now());
+    let _ = app.emit("notify", NotifyEv { kind, title: title.into(), body: body.into(), shown: true });
+    true
 }
 
 /// Windows 토스트 알림. 누르면 창을 띄운다.
 #[cfg(windows)]
-fn notify_now(app: &AppHandle, title: &str, body: &str) {
+fn notify_now(app: &AppHandle, title: &str, body: &str) -> Result<(), String> {
     use tauri_winrt_notification::{Duration, Toast};
     // 설치한 앱(NSIS·MSI)은 바로 가기에 앱 ID(identifier)가 등록돼 있다. 포터블 실행 파일은 등록이 없어서
     // 그 ID로는 알림이 안 뜨므로 PowerShell ID를 빌려 쓴다 (알림 머리에 "Windows PowerShell"로 보임).
@@ -182,7 +245,7 @@ fn notify_now(app: &AppHandle, title: &str, body: &str) {
         .unwrap_or(false);
     let app_id = if installed { app.config().identifier.clone() } else { Toast::POWERSHELL_APP_ID.to_string() };
     let app2 = app.clone();
-    let r = Toast::new(&app_id)
+    Toast::new(&app_id)
         .title(title)
         .text1(body)
         .duration(Duration::Short)
@@ -191,18 +254,32 @@ fn notify_now(app: &AppHandle, title: &str, body: &str) {
             let _ = app2.run_on_main_thread(move || show_main(&a));
             Ok(())
         })
-        .show();
-    if let Err(e) = r {
-        eprintln!("알림을 띄우지 못했어요: {e}");
-    }
+        .show()
+        .map_err(|e| e.to_string())
 }
 
 #[cfg(not(windows))]
-fn notify_now(_app: &AppHandle, _title: &str, _body: &str) {}
+fn notify_now(_app: &AppHandle, _title: &str, _body: &str) -> Result<(), String> {
+    Ok(())
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn when_a_notification_stays_silent() {
+        let n = crate::prefs::Notify::default();
+        assert_eq!(why_silent(&n, Kind::Done, false), None);
+        assert_eq!(why_silent(&n, Kind::Done, true), Some("창이 앞에 있음"));
+        let n = crate::prefs::Notify { done: false, when_focused: true, ..n };
+        assert_eq!(why_silent(&n, Kind::Done, false), Some("이 종류가 꺼져 있음"));
+        assert_eq!(why_silent(&n, Kind::Failed, true), None);
+        let n = crate::prefs::Notify { enabled: false, ..n };
+        assert_eq!(why_silent(&n, Kind::Failed, false), Some("알림이 꺼져 있음"));
+        // 화면이 보내는 이름 그대로
+        assert_eq!(serde_json::from_str::<Kind>(r#""incoming""#).unwrap(), Kind::Incoming);
+    }
 
     #[test]
     fn restart_mark_is_used_once_and_expires() {

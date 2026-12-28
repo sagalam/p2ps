@@ -10,6 +10,7 @@
 //! - [`progress`]: 진행률·단계, 이동 평균 속도, 남은 시간 (CLI·UI 공용)
 //! - [`sanitize`]: 받은 파일 안전 규칙(D17)
 //! - [`device_key`]: 기기 키 저장(D45)
+//! - [`trust_ticket`]: 신뢰하는 기기 등록용 티켓 (v0.7.0)
 //! - [`relays`]: TS 원격 설정 파일(D47)
 //!
 //! UI(CLI, 나중에 Tauri)와 무관하게 동작하도록 만든다.
@@ -26,6 +27,7 @@ pub mod relays;
 pub mod sanitize;
 pub mod testsw;
 pub mod transfer;
+pub mod trust_ticket;
 
 /// 전송 프로토콜의 ALPN. major 버전이 들어간다. (§9.3)
 ///

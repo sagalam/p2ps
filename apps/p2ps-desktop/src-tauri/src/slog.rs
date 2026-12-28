@@ -69,6 +69,17 @@ impl SessionLog {
     }
 }
 
+/// 이 앱이 남긴 로그를 모두 지운다 (완전 초기화, v0.7.0). 같은 폴더의 다른 파일은 건드리지 않는다.
+pub fn remove_all(dir: &Path) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    for p in rd.filter_map(|e| e.ok().map(|e| e.path())) {
+        let ours = p.file_name().and_then(|n| n.to_str()).is_some_and(|n| (n.starts_with(PREFIX) || n.starts_with(NEARBY_PREFIX)) && n.ends_with(".txt"));
+        if ours {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
 fn prune(dir: &Path, prefix: &str, keep: usize) {
     let Ok(rd) = std::fs::read_dir(dir) else { return };
     let mut logs: Vec<PathBuf> = rd
@@ -110,6 +121,9 @@ mod tests {
         let send = SessionLog::open(&dir, "send");
         assert!(send.path().unwrap().to_str().unwrap().ends_with("-send.txt"));
         assert_eq!((names(&dir, PREFIX), names(&dir, NEARBY_PREFIX)), (KEEP, NEARBY_KEEP));
+        std::fs::write(dir.join("내 메모.txt"), "x").unwrap();
+        remove_all(&dir);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "내 파일만 남는다");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

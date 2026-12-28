@@ -952,6 +952,8 @@ pub fn parse_ticket_text(text: &str, my_id: iroh::EndpointId) -> Result<Endpoint
     let token = extract_ticket(text).ok_or_else(|| {
         if text.trim().is_empty() {
             "티켓을 붙여 넣어 주세요.".to_string()
+        } else if p2ps_core::trust_ticket::find(text).is_some() {
+            "신뢰 티켓이에요. 설정의 기기 추가에 넣으세요.".to_string()
         } else {
             "티켓 모양이 아니에요. 보내는 PC 화면의 \"티켓 복사\"로 복사한 글을 통째로 붙여 넣어 주세요.".to_string()
         }
@@ -1249,5 +1251,8 @@ mod tests {
         assert_eq!(extract_ticket(&format!("  {t}\r\n")), Some(t));
         assert_eq!(extract_ticket("p2ps receive"), None);
         assert_eq!(extract_ticket(""), None);
+        let me = iroh::SecretKey::generate().public();
+        let trust = p2ps_core::trust_ticket::TrustTicket::new(EndpointAddr::new(me), [1; 16], 0, String::new()).text();
+        assert!(parse_ticket_text(&trust, me).unwrap_err().starts_with("신뢰 티켓이에요"), "받기 칸에 신뢰 티켓을 넣으면 어디에 넣을지 알려 준다");
     }
 }

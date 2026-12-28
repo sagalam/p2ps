@@ -1721,11 +1721,19 @@ function wirePrefs() {
     await savePrefs({ tray: $('pf-tray').checked });
     toast(S.prefs.tray ? '이제 창을 닫으면 알림 영역(트레이)에 남아요.' : '이제 창을 닫으면 P2PS가 끝나요.');
   });
-  $('pf-notify').addEventListener('change', () => savePrefs({ notify: { ...S.prefs.notify, enabled: $('pf-notify').checked } }));
+  // 켜는 순간 어떤 알림인지 한 번 보여 준다 (v0.7.0, 피드백 10번). 연달아 켜면 2초에 한 번만 뜬다.
+  const sample = (kind) => invoke('notify_test', { kind }).catch((e) => toast(errText(e)));
+  $('pf-notify').addEventListener('change', async () => {
+    await savePrefs({ notify: { ...S.prefs.notify, enabled: $('pf-notify').checked } });
+    if (S.prefs.notify.enabled) sample('done');
+  });
   for (const c of document.querySelectorAll('#notify-kinds input[data-nk]')) {
-    c.addEventListener('change', () => savePrefs({ notify: { ...S.prefs.notify, [c.dataset.nk]: c.checked } }));
+    c.addEventListener('change', async () => {
+      await savePrefs({ notify: { ...S.prefs.notify, [c.dataset.nk]: c.checked } });
+      if (c.checked && c.dataset.nk !== 'whenFocused') sample(c.dataset.nk);
+    });
   }
-  $('pf-notify-test').addEventListener('click', () => invoke('notify_test').then(() => toast('알림을 보냈어요. 안 보이면 Windows 알림 설정을 확인해 주세요.')).catch((e) => toast(errText(e))));
+  $('pf-notify-test').addEventListener('click', () => sample($('pf-notify-kind').value));
   $('pf-trust-days').addEventListener('change', () => savePrefs({ trustDays: Number($('pf-trust-days').value) }));
   const xfer = (patch) => savePrefs({ xfer: { ...S.prefs.xfer, ...patch } });
   $('pf-cc').addEventListener('change', () => xfer({ cc: $('pf-cc').value }));

@@ -14,6 +14,7 @@ mod folder;
 mod nearby;
 mod prefs;
 mod records;
+mod reset;
 mod session;
 mod slog;
 mod state;
@@ -409,11 +410,34 @@ fn get_trusted(app: AppHandle) -> Vec<trust::TrustEntry> {
     app.state::<App>().ui.lock().expect("ui").trusted.clone()
 }
 
-/// 신뢰 신청 보내기. 상대가 답할 때까지 기다린다(최대 약 2분).
+/// 신뢰 신청 보내기. 상대가 답할 때까지 기다린다(최대 약 2분). `ticket`이 있으면 그 티켓의 기기로 (v0.7.0).
 #[tauri::command]
-async fn trust_request(app: AppHandle, peer: String, name: Option<String>) -> Result<trust::TrustResult, String> {
+async fn trust_request(app: AppHandle, peer: Option<String>, name: Option<String>, ticket: Option<String>) -> Result<trust::TrustResult, String> {
     let ep = engine::ensure_endpoint(&app).await?;
-    trust::request(&app, &ep, &peer, name.as_deref().unwrap_or("")).await
+    match (ticket, peer) {
+        (Some(t), _) => trust::request_by_ticket(&app, &ep, &t).await,
+        (None, Some(p)) => trust::request(&app, &ep, &p, name.as_deref().unwrap_or(""), None).await,
+        (None, None) => Err("신청할 기기를 고르세요.".into()),
+    }
+}
+
+/// 신뢰 티켓 만들기 (v0.7.0). 앞에 만든 티켓은 무효가 된다.
+#[tauri::command]
+async fn trust_ticket_new(app: AppHandle) -> Result<trust::TicketInfo, String> {
+    let ep = engine::ensure_endpoint(&app).await?;
+    trust::make_ticket(&app, &ep).await
+}
+
+/// 아직 살아 있는 내 신뢰 티켓 (창을 닫았다가 다시 열 때).
+#[tauri::command]
+fn trust_ticket_mine(app: AppHandle) -> Option<trust::TicketInfo> {
+    app.state::<App>().trust.my_ticket()
+}
+
+/// 붙여 넣은 신뢰 티켓이 누구 것인지. 연결은 하지 않는다.
+#[tauri::command]
+fn trust_ticket_read(app: AppHandle, text: String) -> Result<trust::TicketPeer, String> {
+    trust::read_ticket(&app, &text)
 }
 
 #[tauri::command]
@@ -434,15 +458,42 @@ fn trust_set_auto(app: AppHandle, peer: String, auto: bool) -> Vec<trust::TrustE
     st.ui.lock().expect("ui").trusted.clone()
 }
 
-/// 설정 저장 (신뢰 기본 기간·트레이·알림·전송 방식·메인 화면). 정리한 값을 돌려준다.
+/// 설정을 앱에 적용한다 (저장은 따로).
+pub(crate) fn apply_prefs(app: &AppHandle, p: &prefs::Prefs) -> Result<(), String> {
+    prefs::apply_xfer(&p.xfer);
+    apply_theme(app, p.theme);
+    shell::set_tray(app, p.tray)
+}
+
+/// 창 테마(제목 표시줄, 화면의 `prefers-color-scheme`)와 창 아이콘 (v0.7.0).
+fn apply_theme(app: &AppHandle, theme: prefs::ThemePref) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.set_theme(theme.window());
+        if let Some(img) = w.theme().ok().and_then(theme_icon) {
+            let _ = w.set_icon(img);
+        }
+    }
+}
+
+/// 설정 저장 (신뢰 기본값·테마·색·트레이·알림·전송 방식·메인 화면). 정리한 값을 돌려준다.
 #[tauri::command]
 fn set_prefs(app: AppHandle, prefs: prefs::Prefs) -> Result<prefs::Prefs, String> {
     let p = prefs::sanitize(prefs);
-    let st = app.state::<App>();
-    st.update_ui(|u| u.prefs = p.clone());
-    prefs::apply_xfer(&p.xfer);
-    shell::set_tray(&app, p.tray)?;
+    app.state::<App>().update_ui(|u| u.prefs = p.clone());
+    apply_prefs(&app, &p)?;
     Ok(p)
+}
+
+/// 설정 초기화 (v0.7.0). 이 PC 이름·기록·신뢰하는 기기는 그대로.
+#[tauri::command]
+fn reset_settings(app: AppHandle) -> Result<reset::SettingsReset, String> {
+    reset::settings(&app)
+}
+
+/// 완전 초기화 (v0.7.0). 끝나면 앱이 다시 시작한다. `new_key`: 기기 키도 새로 만들기.
+#[tauri::command]
+async fn reset_all(app: AppHandle, new_key: bool) -> Result<(), String> {
+    reset::all(app, new_key).await
 }
 
 /// 신뢰 기간 바꾸기: 1·7·30일 또는 0(무제한). 지금부터 그 기간.
@@ -465,10 +516,10 @@ async fn bench_run(app: AppHandle, target: String, bytes: u64, secs: u64, cc: Op
     bench::run(&app, &ep, &target, bytes, secs, cc).await
 }
 
-/// 알림 시험 (설정 → 알림·트레이). 창이 앞에 있어도 띄운다.
+/// 알림 시험. 그 종류의 예시를 창이 앞에 있어도 띄운다. 연달아 누르면 2초에 한 번만, 안 띄웠으면 false.
 #[tauri::command]
-fn notify_test(app: AppHandle) {
-    shell::notify_test(&app);
+fn notify_test(app: AppHandle, kind: shell::Kind) -> bool {
+    shell::notify_test(&app, kind)
 }
 
 #[tauri::command]
@@ -620,11 +671,16 @@ fn main() {
             set_discover,
             get_trusted,
             trust_request,
+            trust_ticket_new,
+            trust_ticket_mine,
+            trust_ticket_read,
             trust_answer,
             trust_remove,
             trust_set_auto,
             trust_set_days,
             set_prefs,
+            reset_settings,
+            reset_all,
             bench_run,
             bench_cancel,
             bench_clear,
@@ -640,19 +696,13 @@ fn main() {
             // HELLO로 알릴 앱 이름·별명
             let nick = app.state::<App>().nickname();
             p2ps_core::transfer::set_local_identity("p2ps-desktop", &nick);
-            // 전송 방식(속도 상한)과 트레이
+            // 전송 방식(속도 상한), 테마와 창 아이콘, 트레이
             let p = prefs::get(app.handle());
-            prefs::apply_xfer(&p.xfer);
-            if p.tray && let Err(e) = shell::set_tray(app.handle(), true) {
+            if let Err(e) = apply_prefs(app.handle(), &p) {
                 eprintln!("{e}");
             }
-            if let Some(w) = app.get_webview_window("main") {
-                if temp_key || test_local {
-                    let _ = w.set_title("P2PS (시험용 실행)");
-                }
-                if let Some(img) = w.theme().ok().and_then(theme_icon) {
-                    let _ = w.set_icon(img);
-                }
+            if (temp_key || test_local) && let Some(w) = app.get_webview_window("main") {
+                let _ = w.set_title("P2PS (시험용 실행)");
             }
             // (v0.6.4) [지금 다시 시작]으로 켜졌으면 창을 맨 앞으로.
             if shell::take_restarted(&app.state::<App>().data_dir) {

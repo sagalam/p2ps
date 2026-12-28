@@ -9,12 +9,13 @@
 //!   앱 폴더에 있는 DLL이 관리자 권한으로 읽히는 일이 없게. 명령에 들어가는 값은 지금 켜진 exe의 경로뿐이고, 화면에서 받은 값은 쓰지 않는다.
 //! - 규칙은 exe 경로 단위라 늘 **지금 켜진 exe**로 본다. 설치 위치를 짐작하지 않는다.
 
+// Windows가 아니면 상태를 늘 "모름"으로 돌려주고, 나머지는 단위 시험에서만 쓴다.
+#![cfg_attr(not(windows), allow(dead_code))]
+
 use serde::Serialize;
 
 /// 규칙 이름과 그룹. 그룹으로 지우므로 그룹 이름은 바꾸지 않는다.
-#[cfg_attr(not(windows), allow(dead_code))]
 const RULE: &str = "P2PS 기기 연결 (UDP)";
-#[cfg_attr(not(windows), allow(dead_code))]
 const GROUP: &str = "P2PS";
 
 /// 네트워크 종류 비트 (`NET_FW_PROFILE_TYPE2`).
@@ -24,7 +25,6 @@ const PUBLIC: i32 = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
-#[cfg_attr(not(windows), allow(dead_code))]
 pub enum State {
     /// 지금 네트워크에서 들어오는 UDP가 허용돼 있고 차단 규칙이 없음.
     Ok,
@@ -64,7 +64,6 @@ impl Status {
 /// 고치기·지우기의 결과.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
-#[cfg_attr(not(windows), allow(dead_code))]
 pub enum Outcome {
     Done,
     /// 관리자 확인 창에서 [아니요].
@@ -179,7 +178,6 @@ fn judge<S: AsRef<str>>(rules: &[S], exe: &str, active: i32, expand: impl Fn(&st
 // ───────────────────────── 관리자 명령 ─────────────────────────
 
 /// PowerShell 작은따옴표 글자. PowerShell은 둥근 작은따옴표(‘’‚‛)도 따옴표로 보므로 같이 두 번 적는다.
-#[cfg_attr(not(windows), allow(dead_code))]
 fn ps_quote(s: &str) -> String {
     let mut out = String::from("'");
     for c in s.chars() {
@@ -194,16 +192,13 @@ fn ps_quote(s: &str) -> String {
 
 /// 방화벽 API를 여는 앞부분. 모듈을 읽는 명령(`New-Object`, `Get-NetFirewallRule` …)을 쓰지 않는다 — 사용자 환경 변수
 /// `PSModulePath`에 끼워 넣은 모듈이 관리자 권한으로 읽히지 않게. `$del`은 이름이 같은 다른 규칙을 지우지 않도록 이름을 새로 바꾼 뒤 지운다.
-#[cfg_attr(not(windows), allow(dead_code))]
 const PS_HEAD: &str = "$ErrorActionPreference='Stop';try{\
 $p=[Activator]::CreateInstance([Type]::GetTypeFromCLSID([Guid]'E2B3C97F-6AE1-41AC-817A-F6F92166D7DD'));$rs=$p.Rules;\
 $del={param($r)$n='P2PS-'+[Guid]::NewGuid();$r.Name=$n;$rs.Remove($n)};";
-#[cfg_attr(not(windows), allow(dead_code))]
 const PS_TAIL: &str = "exit 0}catch{exit 1}";
 
 /// 고치기: ① 이 exe로 들어오는 차단 규칙과 전에 우리가 넣은 규칙을 지우고 ② 허용 규칙 하나를 넣는다.
 /// 차단이 허용보다 우선이라 지우는 것이 먼저다. 개인 + 공용, UDP, 같은 서브넷만 (12/28 사용자 결정).
-#[cfg_attr(not(windows), allow(dead_code))]
 fn fix_script(exe: &str) -> String {
     format!(
         "{PS_HEAD}$e={};\
@@ -220,7 +215,6 @@ $rs.Add($n);{PS_TAIL}",
 }
 
 /// 지우기: 그룹 `P2PS`의 들어오는 규칙 모두 (앱을 옮기기 전 위치의 것도).
-#[cfg_attr(not(windows), allow(dead_code))]
 fn remove_script() -> String {
     format!("{PS_HEAD}foreach($r in @($rs)){{if($r.Direction -eq 1 -and $r.Grouping -eq {}){{& $del $r}}}};{PS_TAIL}", ps_quote(GROUP))
 }

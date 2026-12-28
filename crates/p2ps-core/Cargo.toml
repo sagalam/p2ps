@@ -19,6 +19,8 @@ tokio.workspace = true
 anyhow.workspace = true
 tracing.workspace = true
 n0-future.workspace = true
+# 이 PC의 네트워크 어댑터 주소 (v0.7.0). iroh 1.6.0이 쓰는 것과 같은 버전.
+netwatch = "0.20.3"
 unicode-normalization.workspace = true
 reqwest.workspace = true
 # 청크 압축 (v0.5.0). zstd는 C 라이브러리(zstd-sys), lz4_flex는 안전한 Rust만. 프레임 형식·옛 zstd 형식은 쓰지 않는다.

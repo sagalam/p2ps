@@ -161,8 +161,11 @@ pub fn lan_v4_of(addrs: impl IntoIterator<Item = IpAddr>) -> Vec<std::net::Ipv4A
 /// 이 PC가 LAN에 붙어 있는 IPv4 주소들 = 주변 기기 알림(mDNS)을 보내고 들을 어댑터 (v0.6.4).
 ///
 /// 운영체제가 고른 어댑터 하나만 쓰면, 모바일 핫스팟을 켠 노트북은 알림이 핫스팟 쪽으로만 나가 같은 공유기의 PC가 못 본다.
+///
+/// (v0.7.0) "중계 서버만"이면 IP 전송을 꺼서 엔드포인트에 주소가 없다. 그때는 운영체제에 직접 묻는다(iroh가 쓰는 것과 같은 함수).
 pub fn lan_v4(ep: &Endpoint) -> Vec<std::net::Ipv4Addr> {
-    lan_v4_of(ep.addr().ip_addrs().map(|a| a.ip()))
+    let of_ep = lan_v4_of(ep.addr().ip_addrs().map(|a| a.ip()));
+    if of_ep.is_empty() { lan_v4_of(netwatch::ip::LocalAddresses::new().regular) } else { of_ep }
 }
 
 /// `100.64.0.0/10` (통신사 공유 주소 CGNAT). Tailscale, Cloudflare WARP(Zero Trust) 같은
@@ -346,6 +349,15 @@ mod tests {
             ["10.0.0.2", "169.254.3.4", "192.168.0.7", "192.168.137.1"].iter().map(|s| s.parse().unwrap()).collect();
         assert_eq!(got, want, "핫스팟과 Wi-Fi 둘 다, 루프백·VPN·공인·IPv6는 빼고, 한 번씩");
         assert!(lan_v4_of([]).is_empty());
+    }
+
+    /// "중계 서버만"이어도 LAN 어댑터를 안다 (v0.6.4에서는 0개로 나와 주변 기기 찾기가 기본 어댑터만 썼다).
+    #[tokio::test]
+    async fn relay_only_still_knows_lan_adapters() {
+        let relays = RelayChoice::Builtin { why: "시험".into() };
+        let ep = bind_with_alpns(SecretKey::generate(), NetMode::ForceRelay, &relays, vec![b"t".to_vec()]).await.unwrap();
+        assert_eq!(ep.addr().ip_addrs().count(), 0);
+        assert_eq!(lan_v4(&ep), lan_v4_of(netwatch::ip::LocalAddresses::new().regular));
     }
 
     #[test]

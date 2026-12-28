@@ -220,7 +220,7 @@ pub async fn shutdown(app: AppHandle) {
     app.exit(0);
 }
 
-async fn close_network(app: &AppHandle) {
+pub async fn close_network(app: &AppHandle) {
     let st = app.state::<App>();
     if st.cancel_current() {
         // 세션 작업이 상대에게 알리고 .p2ps-part를 지울 시간을 조금 준다.

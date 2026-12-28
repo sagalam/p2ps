@@ -284,11 +284,11 @@ impl App {
         self.ui.lock().expect("ui lock").trusted.iter().find(|t| t.id == id && t.expires > now).cloned()
     }
 
-    /// 신뢰하는 기기로 넣거나(새로, 기본 기간) 그 기기의 기간만큼 다시 늘린다. 받는 방식·기간 설정은 그대로.
+    /// 신뢰하는 기기로 넣거나(새로, 기본 기간·기본 받는 방식) 그 기기의 기간만큼 다시 늘린다. 받는 방식·기간 설정은 그대로.
     pub fn trust_upsert(&self, id: &str, name: &str, app: &str) {
         let now = trust::now();
         self.update_ui(|u| {
-            let default_days = u.prefs.trust_days;
+            let (default_days, default_auto) = (u.prefs.trust_days, u.prefs.trust_auto);
             if let Some(t) = u.trusted.iter_mut().find(|t| t.id == id) {
                 t.expires = trust::expiry_from(now, t.days);
                 if !name.is_empty() {
@@ -306,7 +306,7 @@ impl App {
                         app: app.into(),
                         since: now,
                         expires: trust::expiry_from(now, default_days),
-                        auto_accept: false,
+                        auto_accept: default_auto,
                         days: default_days,
                     },
                 );

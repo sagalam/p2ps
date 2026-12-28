@@ -171,6 +171,11 @@ impl Nearby {
         }
     }
 
+    /// 로그 파일을 놓는다 (완전 초기화에서 지우기 전에).
+    pub fn close_log(&self) {
+        *self.log.lock().expect("nearby log") = None;
+    }
+
     /// 찾기에 쓰는, 실제로 열린 LAN 어댑터 수 (전송 로그용).
     pub fn open_interfaces(&self) -> usize {
         self.browse.lock().expect("browse").as_ref().map_or(0, |b| b.interface_status().open_v4().len())
@@ -241,7 +246,7 @@ pub fn start(app: &AppHandle, ep: &Endpoint) {
         lookup.add(browse.clone());
     }
     *st.nearby.browse.lock().expect("browse") = Some(browse.clone());
-    tauri::async_runtime::spawn(watch_interfaces(app.clone(), browse.interface_status()));
+    tauri::async_runtime::spawn(watch_interfaces(app.clone(), ep.clone(), browse.interface_status()));
 
     let (app2, me) = (app.clone(), ep.id());
     tauri::async_runtime::spawn(async move {
@@ -307,12 +312,16 @@ fn follow_interfaces(app: &AppHandle, ep: &Endpoint) {
 }
 
 /// 어댑터가 실제로 열렸는지 보고, 달라질 때마다 로그에 적는다 (Windows에서 어댑터마다 5353을 여는지 확인하는 용도).
-async fn watch_interfaces(app: AppHandle, browse: InterfaceStatus) {
+async fn watch_interfaces(app: AppHandle, ep: Endpoint, browse: InterfaceStatus) {
     let mut last = (String::new(), String::new());
     let mut heard_logged = false;
     let begin = Instant::now();
     loop {
         let st = app.state::<App>();
+        // "중계 서버만"이면 엔드포인트가 IP 주소 변화를 알려 주지 않으므로 여기서 살핀다 (v0.7.0).
+        if st.mode == net::NetMode::ForceRelay {
+            follow_interfaces(&app, &ep);
+        }
         let b = status_line("찾기", &browse.open_v4(), &browse.failing_v4());
         let a = st.nearby.adv.lock().expect("adv").as_ref().map(|m| m.interface_status());
         let a = a.map_or("알리기 꺼짐".to_string(), |s| status_line("알리기", &s.open_v4(), &s.failing_v4()));
