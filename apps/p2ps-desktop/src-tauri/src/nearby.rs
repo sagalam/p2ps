@@ -1,7 +1,7 @@
 //! 주변 기기 (같은 LAN, mDNS) — 2026-12-11 사용자 결정 U8·U9.
 //!
 //! - **찾기**는 앱이 켜져 있는 동안 늘 한다(알리지 않는 mDNS 인스턴스, 엔드포인트 주소 찾기에도 등록).
-//! - **알리기**는 "주변 기기로 탐색"을 켰을 때만 한다(따로 만든 인스턴스, 끄면 없앤다).
+//! - **알리기**는 "주변에 이 PC 보이기"를 켰을 때만 한다(따로 만든 인스턴스, 끄면 없앤다).
 //!   알리는 내용: P2PS 전용 서비스 이름 + **같은 LAN 주소만**(공인 IP·중계 서버 주소 빼기) + 별명.
 //!   handoff D34가 걱정한 "공인 IP 노출", "모든 iroh 앱이 같은 서비스 이름"을 둘 다 피한다.
 //! - (v0.6.4) 찾기·알리기 모두 **LAN에 연결된 어댑터 전부**로 한다([`net::lan_v4`]). 어댑터가 바뀌면 켜진 채로 따라간다.
@@ -362,7 +362,7 @@ pub fn publish(app: &AppHandle, ep: &Endpoint) {
     adv.publish(&data);
 }
 
-/// "주변 기기로 탐색" 바꾸기.
+/// "주변에 이 PC 보이기" 바꾸기.
 pub fn set_mode(app: &AppHandle, ep: Option<&Endpoint>, mode: DiscoverMode) -> Result<ModeInfo, String> {
     let st = app.state::<App>();
     let generation = st.nearby.generation.fetch_add(1, Ordering::Relaxed) + 1;

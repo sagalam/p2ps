@@ -311,9 +311,9 @@ async fn open_path(path: String, select: bool) -> Result<(), String> {
     // v0.5.3: 받은 파일이 없으면(백신이 격리했거나 사용자가 옮김) 탐색기 대신 이유를 알린다.
     if !p.exists() {
         return Err(if select {
-            "그 파일이 지금은 없어요. 지워졌거나 옮겨졌을 수 있어요. 받은 파일이라면 백신이 격리했는지 Windows 보안 → 보호 기록에서 확인해 보세요.".into()
+            "파일이 없어요. 백신이 막았다면 Windows 보안의 보호 기록에 있어요.".into()
         } else {
-            "그 폴더가 지금은 없어요.".into()
+            "폴더가 없어요. 옮기거나 지웠는지 확인해 주세요.".into()
         });
     }
     sys::open_in_explorer(p, select).map_err(|e| format!("탐색기를 열지 못했어요: {e}"))
@@ -378,10 +378,10 @@ struct ResendPlan {
 fn resend_plan(app: AppHandle, id: u64) -> Result<ResendPlan, String> {
     let r = app.state::<App>().find_record(id).ok_or("기록을 찾지 못했어요.")?;
     if r.role != Role::Send {
-        return Err("받은 기록은 이 PC에서 다시 받을 수 없어요. 보내는 PC에서 다시 보내 달라고 해 주세요.".into());
+        return Err("보내는 PC에서 다시 보내야 해요".into());
     }
     if r.legacy || r.files.iter().all(|f| f.src.is_none()) {
-        return Err("이 기록에는 원래 파일 위치가 없어요 (v0.2.1 이전 기록). 파일을 다시 골라 주세요.".into());
+        return Err("원래 파일이 어디 있는지 몰라요. 파일을 다시 골라 주세요.".into());
     }
     let some_ok = r.files.iter().any(|f| f.ok);
     let mut paths = Vec::new();
@@ -419,7 +419,7 @@ fn get_nearby(app: AppHandle) -> Vec<nearby::NearbyDevice> {
     nearby::list(&app)
 }
 
-/// "주변 기기로 탐색": off | ten-minutes | while-open
+/// "주변에 이 PC 보이기": off | ten-minutes | while-open
 #[tauri::command]
 async fn set_discover(app: AppHandle, mode: nearby::DiscoverMode) -> Result<nearby::ModeInfo, String> {
     let ep = if mode == nearby::DiscoverMode::Off { None } else { Some(engine::ensure_endpoint(&app).await?) };
@@ -621,7 +621,7 @@ fn keep_open() {
 #[tauri::command]
 fn restart_app(app: AppHandle) -> Result<(), String> {
     if app.state::<App>().current().is_some() || bench::busy() {
-        return Err("주고받는 중이거나 속도 시험 중이에요. 끝난 뒤에 다시 시작해 주세요.".into());
+        return Err("전송이 끝난 뒤에 해 주세요".into());
     }
     tauri::async_runtime::spawn(engine::restart(app));
     Ok(())

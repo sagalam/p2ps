@@ -24,7 +24,7 @@ pub const CLOSE_CANCELED: VarInt = VarInt::from_u32(4);
 pub const REJECT_NOT_SENDING: &[u8] = b"not-sending";
 /// `CLOSE_REJECTED`의 이유: 보내는 쪽이 이미 다른 PC와 주고받는 중.
 pub const REJECT_BUSY: &[u8] = b"busy";
-/// `CLOSE_REJECTED`의 이유: 받는 쪽이 밀어 받기를 받지 않는 상태 (주변 기기로 탐색 꺼짐 + 신뢰하는 기기 아님).
+/// `CLOSE_REJECTED`의 이유: 받는 쪽이 밀어 받기를 받지 않는 상태 ("주변에 이 PC 보이기" 꺼짐 + 신뢰하는 기기 아님).
 pub const REJECT_NOT_ACCEPTING: &[u8] = b"not-accepting";
 
 /// 네트워크 동작 방식.
@@ -303,26 +303,20 @@ pub fn explain_close(err: &ConnectionError) -> String {
     match err {
         // 데스크톱 앱(v0.2.0~)은 보내는 중이 아닐 때·다른 PC와 주고받는 중일 때 들어온 연결을 이유와 함께 거절한다.
         ConnectionError::ApplicationClosed(c) if c.error_code == CLOSE_REJECTED && &c.reason[..] == REJECT_NOT_SENDING => {
-            "보내는 PC가 지금은 보내는 중이 아니에요. 보내는 PC에서 파일을 고른 뒤 새로 나온 티켓을 받아 주세요".into()
+            "지난 티켓이에요. 새 티켓을 받아 주세요.".into()
         }
         ConnectionError::ApplicationClosed(c) if c.error_code == CLOSE_REJECTED && &c.reason[..] == REJECT_BUSY => {
-            "상대 PC가 다른 PC와 주고받는 중이에요. 끝난 뒤에 다시 해 주세요".into()
+            "상대가 다른 전송 중이에요. 잠시 뒤에 다시 보내세요.".into()
         }
         ConnectionError::ApplicationClosed(c) if c.error_code == CLOSE_REJECTED && &c.reason[..] == REJECT_NOT_ACCEPTING => {
-            "상대 PC가 지금은 받지 않아요. 상대가 설정 → 주변 기기에서 \"주변 기기로 탐색\"을 켜거나, 서로 신뢰하는 기기여야 해요".into()
+            "상대 PC가 숨김 상태예요. 상대에게 '주변에 이 PC 보이기'를 켜 달라고 하세요.".into()
         }
-        ConnectionError::ApplicationClosed(c) if c.error_code == CLOSE_REJECTED => "보내는 PC가 연결을 거절했어요".into(),
-        ConnectionError::ApplicationClosed(c) if c.error_code == CLOSE_CANCELED => "상대가 전송을 그만뒀어요 (Ctrl+C 또는 취소)".into(),
-        ConnectionError::ApplicationClosed(c) if c.error_code == CLOSE_ERROR => {
-            format!("상대 쪽에서 오류가 나서 연결을 닫았어요 ({})", String::from_utf8_lossy(&c.reason))
-        }
-        ConnectionError::ApplicationClosed(c) if c.error_code == CLOSE_OK => "상대가 연결을 닫았어요 (정상 종료)".into(),
-        ConnectionError::ApplicationClosed(c) => {
-            format!("상대가 연결을 닫았어요 (코드 {}, {})", c.error_code, String::from_utf8_lossy(&c.reason))
-        }
-        ConnectionError::TimedOut => "응답이 없어 연결이 끊겼어요 (시간 초과 — 상대 창이 꺼졌거나 네트워크가 끊겼을 수 있어요)".into(),
-        ConnectionError::LocallyClosed => "이쪽에서 연결을 닫았어요".into(),
-        other => format!("연결이 끊겼어요: {other}"),
+        ConnectionError::ApplicationClosed(c) if c.error_code == CLOSE_REJECTED => "상대가 거절했어요".into(),
+        ConnectionError::ApplicationClosed(c) if c.error_code == CLOSE_CANCELED => "상대가 그만뒀어요".into(),
+        ConnectionError::ApplicationClosed(c) if c.error_code == CLOSE_ERROR => "상대 PC에 문제가 생겨 멈췄어요".into(),
+        ConnectionError::ApplicationClosed(_) => "상대가 연결을 닫았어요".into(),
+        ConnectionError::LocallyClosed => "이 PC에서 연결을 닫았어요".into(),
+        _ => "연결이 끊겼어요. 두 PC의 인터넷을 확인해 주세요.".into(),
     }
 }
 

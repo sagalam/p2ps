@@ -31,7 +31,7 @@ pub struct SettingsReset {
 
 fn not_busy(app: &AppHandle) -> Result<(), String> {
     if app.state::<App>().current().is_some() || bench::busy() {
-        return Err("전송이 끝난 뒤에 해 주세요.".into());
+        return Err("전송이 끝난 뒤에 해 주세요".into());
     }
     Ok(())
 }

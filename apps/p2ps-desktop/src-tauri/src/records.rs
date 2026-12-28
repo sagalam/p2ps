@@ -256,13 +256,26 @@ pub fn title_of(names: &[String]) -> String {
     }
 }
 
-/// 실패 이유 한 줄: 오류 문구의 첫 줄, 앞의 "보내지 못했어요: " 같은 머리말은 뺀다.
-pub fn short_reason(message: &str) -> String {
-    let first = message.lines().next().unwrap_or("").trim();
-    let last = first.rsplit(": ").next().unwrap_or(first).trim();
-    let s = if last.is_empty() { first } else { last };
-    let mut out: String = s.chars().take(60).collect();
-    if s.chars().count() > 60 {
+/// 화면에 보일 실패 이유 (v0.7.0). 오류 사슬에서 가장 안쪽의 우리말 한 줄만 고르고, 경로·영어 원문은 뺀다(로그에는 다 남는다).
+/// 첫 문장이 이유, 뒤 문장이 할 일이다. 화면이 둘로 나눠 보여 준다.
+pub fn plain_reason(e: &anyhow::Error) -> String {
+    use std::io::ErrorKind as K;
+    // 운영체제 오류는 글이 영어이거나 Windows 말투라서, 뜻이 분명한 것만 우리 말로 바꾼다.
+    let os = e.chain().find_map(|c| c.downcast_ref::<std::io::Error>()).map(|x| x.kind());
+    if os == Some(K::StorageFull) {
+        return "저장 공간이 모자라요".into();
+    }
+    let hangul = |s: &str| s.chars().any(|c| ('가'..='힣').contains(&c));
+    let ours = e.chain().filter(|c| c.downcast_ref::<std::io::Error>().is_none()).map(|c| c.to_string()).filter(|s| hangul(s)).last();
+    let Some(text) = ours else { return "알 수 없는 문제가 생겼어요. 로그를 확인해 주세요.".into() };
+    // "문장: 경로"면 문장만. 문장 하나가 아주 길면 자른다.
+    let line = text.lines().next().unwrap_or_default();
+    let line = line.split_once(": ").map_or(line, |(a, _)| a).trim();
+    if os == Some(K::PermissionDenied) && line.starts_with("파일을 열 수 없어요") {
+        return "이 파일을 읽을 권한이 없어요".into();
+    }
+    let mut out: String = line.chars().take(90).collect();
+    if line.chars().count() > 90 {
         out.push('…');
     }
     out
@@ -300,9 +313,17 @@ mod tests {
 
     #[test]
     fn reasons() {
-        assert_eq!(short_reason("보내지 못했어요: 상대가 전송을 그만뒀어요 (Ctrl+C 또는 취소)"), "상대가 전송을 그만뒀어요 (Ctrl+C 또는 취소)");
-        assert_eq!(short_reason("60초 동안 연결하지 못했어요. 확인해 주세요:\n· 티켓"), "60초 동안 연결하지 못했어요. 확인해 주세요:");
-        assert!(short_reason(&"가".repeat(100)).ends_with('…'));
+        use anyhow::{Context, anyhow};
+        let io = |k| std::io::Error::new(k, "원문 os error 5");
+        assert_eq!(plain_reason(&anyhow!("상대가 그만뒀어요").context("보내지 못했어요")), "상대가 그만뒀어요");
+        let gone = Err::<(), _>(io(std::io::ErrorKind::NotFound)).context("파일이 없어요. 옮기거나 지웠는지 확인해 주세요: C:\\Users\\나\\비밀.txt").unwrap_err();
+        assert_eq!(plain_reason(&gone), "파일이 없어요. 옮기거나 지웠는지 확인해 주세요", "경로와 원문은 화면에 안 나온다");
+        let open = |k| plain_reason(&Err::<(), _>(io(k)).context("파일을 열 수 없어요. 다른 프로그램에서 닫아 주세요: a").unwrap_err());
+        assert_eq!(open(std::io::ErrorKind::PermissionDenied), "이 파일을 읽을 권한이 없어요");
+        assert_eq!(open(std::io::ErrorKind::Other), "파일을 열 수 없어요. 다른 프로그램에서 닫아 주세요");
+        assert_eq!(plain_reason(&anyhow::Error::new(io(std::io::ErrorKind::StorageFull)).context("쓰지 못함")), "저장 공간이 모자라요");
+        assert_eq!(plain_reason(&anyhow!("sending stopped by peer: error 0")), "알 수 없는 문제가 생겼어요. 로그를 확인해 주세요.");
+        assert!(plain_reason(&anyhow!("가".repeat(100))).ends_with('…'));
     }
 
     #[test]

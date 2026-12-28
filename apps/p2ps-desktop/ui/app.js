@@ -329,7 +329,9 @@ on('send:pushed', () => {
 
 /** 실패 화면의 글과 선 모양. */
 function badOf(p, extra) {
-  const t = whyAndTodo(p.reason);
+  const t = whyAndTodo(p.reason), send = p.role !== 'receive';
+  if (send) for (const k of ['why', 'todo']) t[k] = t[k].replace(/상대 PC/g, '받는 PC');
+  if (t.why === '연결이 끊겼어요') Object.assign(t, send ? { why: '받는 PC와 연결이 끊겼어요', todo: '두 PC의 인터넷을 확인하고 다시 보내 주세요' } : { why: '보내는 PC와 연결이 끊겼어요', todo: '' });
   const at = Stage.started ? Stage.pct / 100 : 0;
   return { title: '보내지 못했어요', why: t.why, todo: t.todo, at: at || 0.5, line: at ? 'cut' : 'dash', log: !!S.log, ...extra };
 }

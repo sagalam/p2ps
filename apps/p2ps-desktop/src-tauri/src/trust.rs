@@ -59,11 +59,6 @@ fn default_days() -> u32 {
     TRUST_DAYS
 }
 
-/// "7일" / "무제한"
-pub fn days_label(days: u32) -> String {
-    if days == 0 { "무제한".into() } else { format!("{days}일") }
-}
-
 pub fn now() -> i64 {
     chrono::Utc::now().timestamp()
 }
@@ -217,6 +212,12 @@ fn emit_changed(app: &AppHandle) {
     let _ = app.emit("trust:changed", list);
 }
 
+/// 신청하는 중에 끊김. 원문은 로그에만.
+fn lost(app: &AppHandle, raw: &str) -> String {
+    app.state::<App>().nearby.log(&format!("신뢰 신청: 끊김 원문: {raw}"));
+    "연결이 끊겼어요. 다시 신청해 주세요.".into()
+}
+
 fn peer_addr(app: &AppHandle, id: EndpointId) -> EndpointAddr {
     let st = app.state::<App>();
     EndpointAddr::new(id).with_addrs(st.nearby.addrs_of(&id).into_iter().map(TransportAddr::Ip))
@@ -236,7 +237,7 @@ pub async fn request(app: &AppHandle, ep: &Endpoint, peer_hex: &str, name_hint: 
     {
         let mut r = st.trust.requesting.lock().expect("req");
         if *r {
-            return Err("이미 다른 신청을 보내는 중이에요.".into());
+            return Err("먼저 보낸 신청의 답을 기다리고 있어요".into());
         }
         *r = true;
     }
@@ -265,15 +266,15 @@ async fn request_inner(app: &AppHandle, ep: &Endpoint, id: EndpointId, name_hint
         }
         Err(_) => return Err(connect::message(Fail::Timeout, st.mode, false)),
     };
-    let (mut tx, mut rx) = conn.open_bi().await.map_err(|e| format!("연결이 끊겼어요: {e}"))?;
+    let (mut tx, mut rx) = conn.open_bi().await.map_err(|e| lost(app, &format!("{e:?}")))?;
     let (_, app_name) = my_hello();
     proto::write_msg(&mut tx, FrameType::Trust, &TrustMsg { kind: "request".into(), name: st.nickname(), app: app_name, ticket: ticket.map(|t| t.n.to_vec()), ..Default::default() })
         .await
-        .map_err(|e| format!("신청을 보내지 못했어요: {e:#}"))?;
+        .map_err(|e| lost(app, &format!("{e:#}")))?;
     let reply: TrustMsg = match tokio::time::timeout(ANSWER_TIMEOUT + Duration::from_secs(5), proto::expect(&mut rx, FrameType::Trust)).await {
         Ok(Ok(m)) => m,
-        Ok(Err(e)) => return Err(format!("상대 PC가 답하지 않았어요: {e:#}")),
-        Err(_) => return Err("상대 PC가 답하지 않았어요 (시간 초과).".into()),
+        Ok(Err(e)) => return Err(lost(app, &format!("{e:#}"))),
+        Err(_) => return Err("상대가 답하지 않았어요. 다시 신청해 주세요.".into()),
     };
     let _ = tx.finish();
     conn.close(p2ps_core::net::CLOSE_OK, b"done");
@@ -282,8 +283,7 @@ async fn request_inner(app: &AppHandle, ep: &Endpoint, id: EndpointId, name_hint
     if reply.kind == "accept" {
         st.trust_upsert(&peer_hex, &name, &reply.app);
         emit_changed(app);
-        let days = app.state::<App>().ui.lock().expect("ui").trusted.iter().find(|t| t.id == peer_hex).map(|t| t.days).unwrap_or(TRUST_DAYS);
-        Ok(TrustResult { accepted: true, message: format!("{handle}과(와) 서로 신뢰하는 기기가 됐어요 ({}).", days_label(days)), handle })
+        Ok(TrustResult { accepted: true, message: "등록했어요".into(), handle })
     } else {
         let why = if reply.reason.is_empty() { "상대가 거절했어요.".to_string() } else { reply.reason };
         Ok(TrustResult { accepted: false, message: why, handle })
@@ -343,7 +343,7 @@ async fn answer_request(app: &AppHandle, ep: &Endpoint, conn: &Connection, peer_
     };
     let code = confirm::format_code(confirm::confirm_code(conn.remote_id().as_bytes(), ep.id().as_bytes()));
     let handle = state::handle(name, peer_hex);
-    crate::shell::notify(app, crate::shell::Kind::Trust, "신뢰하는 기기 신청이 왔어요", &format!("{handle} · 확인 코드 {code} · P2PS에서 수락하거나 거절해 주세요"));
+    crate::shell::notify(app, crate::shell::Kind::Trust, "신뢰 신청", &format!("{} · 코드 {code}", crate::session::name_only(&handle)));
     let _ = app.emit("trust:incoming", IncomingEv { rid, handle, code: code.clone(), app: msg.app.clone(), via_ticket: ticket.is_some() });
     crate::engine::attention(app);
 
@@ -475,8 +475,6 @@ mod tests {
         assert_eq!(expiry_from(1_000, 7), 1_000 + 7 * 86_400);
         assert_eq!(expiry_from(1_000, 1), 1_000 + 86_400);
         assert_eq!(expiry_from(1_000, 0), UNLIMITED);
-        assert_eq!(days_label(0), "무제한");
-        assert_eq!(days_label(30), "30일");
         // v0.3.0에서 저장한 항목은 7일
         let t: TrustEntry = serde_json::from_str(r#"{"id":"a","since":1,"expires":2}"#).unwrap();
         assert_eq!(t.days, 7);

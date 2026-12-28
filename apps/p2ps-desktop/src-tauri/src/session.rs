@@ -261,6 +261,11 @@ struct FailedEv {
 
 // ───────────────────────── 공통 ─────────────────────────
 
+/// 핸들 `별명@앞6글자`에서 별명만 (알림용).
+pub fn name_only(handle: &str) -> &str {
+    handle.rsplit_once('@').map_or(handle, |(n, _)| n)
+}
+
 /// 세션 본문을 돌리고, 끝나는 방식(정상·오류·취소)과 상관없이 상대에게 알리고 정리한다.
 pub fn spawn_session(
     app: AppHandle,
@@ -289,20 +294,23 @@ pub fn spawn_session(
                 if let Some(c) = conn {
                     c.close(net::CLOSE_CANCELED, b"canceled");
                 }
-                record_failure(&app, id, role, "이 PC에서 그만뒀어요", None);
+                record_failure(&app, id, role, "그만뒀어요", None);
                 emit(&app, "canceled", IdOnly { id });
             }
             Some(Err(e)) => {
                 let message = format!("{e:#}");
                 log.line(&format!("오류: {message}"));
                 let why = Why::of(conn.as_ref());
+                if let Some(r) = conn.as_ref().and_then(|c| c.close_reason()) {
+                    log.line(&format!("연결이 닫힌 이유 원문: {r:?}"));
+                }
                 if let Some(c) = conn {
                     c.close(net::CLOSE_ERROR, b"error");
                 }
-                let short = records::short_reason(&message);
+                let short = records::plain_reason(&e);
                 record_failure(&app, id, role, &short, Some(message.clone()));
                 let log_path = log.path().map(|p| p.display().to_string());
-                let title = if role == Role::Send { "보내기가 멈췄어요" } else { "받기가 멈췄어요" };
+                let title = if role == Role::Send { "보내지 못했어요" } else { "받지 못했어요" };
                 crate::shell::notify(&app, crate::shell::Kind::Failed, title, &short);
                 emit(&app, "failed", FailedEv { id, role, message, reason: short, why, log: log_path });
             }
@@ -583,7 +591,7 @@ fn finish_report(app: &AppHandle, id: u64, role: Role, report: &Report, tracker:
     let peer_handle = app.state::<App>().with(id, |s| s.draft.peer.clone()).flatten().map(|p| state::handle(&p.name, &p.id));
     let names: Vec<String> = report.files.iter().map(|f| f.rel_path.clone()).collect();
     let what = format!("{} ({})", records::title_of(&names), progress::human_bytes(report.bytes));
-    let who = peer_handle.clone().unwrap_or_default();
+    let who = peer_handle.as_deref().map(name_only).unwrap_or_default().to_string();
 
     emit(
         app,
@@ -617,13 +625,13 @@ fn finish_report(app: &AppHandle, id: u64, role: Role, report: &Report, tracker:
         use crate::shell::{Kind, notify};
         if report.declined {
             if role == Role::Send {
-                notify(app, Kind::Failed, "받는 쪽에서 받지 않았어요", &who);
+                notify(app, Kind::Failed, "상대가 받지 않았어요", &format!("{what} · {who}"));
             }
         } else if report.all_ok() {
             let title = if role == Role::Send { "다 보냈어요" } else { "다 받았어요" };
             notify(app, Kind::Done, title, &format!("{what} · {who}"));
         } else {
-            notify(app, Kind::Failed, "일부 파일의 해시가 맞지 않았어요", &format!("{what} · {who}"));
+            notify(app, Kind::Failed, if role == Role::Send { "일부 파일을 보내지 못했어요" } else { "일부 파일을 받지 못했어요" }, &format!("{what} · {who}"));
         }
     }
 
@@ -678,9 +686,9 @@ fn record_success(app: &AppHandle, id: u64, role: Role, report: &Report, mb_per_
     };
     let names: Vec<String> = files.iter().map(|f| f.name.clone()).collect();
     let reason = if report.declined {
-        Some("받는 쪽에서 안 받았어요".to_string())
+        Some("상대가 받지 않았어요".to_string())
     } else if !ok {
-        Some("일부 파일의 해시가 맞지 않았어요".to_string())
+        Some("손상된 파일이 있어요".to_string())
     } else {
         None
     };
@@ -767,7 +775,7 @@ fn record_failure(app: &AppHandle, id: u64, role: Role, reason: &str, detail: Op
 // ───────────────────────── 보내기 (SP) ─────────────────────────
 
 pub fn file_items(paths: &[PathBuf]) -> Result<Vec<FileItem>, String> {
-    let files = transfer::prepare_files(paths).map_err(|e| format!("{e:#}"))?;
+    let files = transfer::prepare_files(paths).map_err(|e| records::plain_reason(&e))?;
     // 받는 기기를 고르고 기다리는 동안 코덱 속도를 미리 잰다 (압축 자동일 때만, 백그라운드).
     transfer::prewarm_probe(Arc::new(files.clone()));
     Ok(files
@@ -826,7 +834,7 @@ async fn approve_pull(app: &AppHandle, id: u64, ep: &Endpoint, conn: &Connection
     st.with(id, |s| s.approve = Some(atx));
     let known_name = st.known_name(&rp.to_string());
     let who = state::handle(known_name.as_deref().unwrap_or(""), &rp.to_string());
-    crate::shell::notify(app, crate::shell::Kind::Request, "새 기기가 연결을 요청했어요", &format!("{who} · 확인 코드 {code} · P2PS에서 허용하거나 거절해 주세요"));
+    crate::shell::notify(app, crate::shell::Kind::Request, "연결 요청", &format!("{} · 코드 {code}", name_only(&who)));
     emit(app, "send:request", RequestEv { id, device: state::short_id(&rp.to_string()), code, known_name });
     // 답을 기다리는 동안 받는 PC가 포기·종료하면 바로 알아챈다 (L9).
     let answer: Result<bool, ConnectionError> = tokio::select! {
@@ -982,16 +990,16 @@ pub fn extract_ticket(text: &str) -> Option<&str> {
 pub fn parse_ticket_text(text: &str, my_id: iroh::EndpointId) -> Result<EndpointAddr, String> {
     let token = extract_ticket(text).ok_or_else(|| {
         if text.trim().is_empty() {
-            "티켓을 붙여 넣어 주세요.".to_string()
+            "티켓을 붙여 넣어 주세요".to_string()
         } else if p2ps_core::trust_ticket::find(text).is_some() {
             "신뢰 티켓이에요. 설정의 기기 추가에 넣으세요.".to_string()
         } else {
-            "티켓 모양이 아니에요. 보내는 PC 화면의 \"티켓 복사\"로 복사한 글을 통째로 붙여 넣어 주세요.".to_string()
+            "티켓이 잘렸거나 잘못됐어요. 다시 복사해 주세요.".to_string()
         }
     })?;
-    let addr = net::parse_ticket(token).map_err(|e| format!("티켓을 읽지 못했어요. 끝까지 통째로 복사했는지 확인해 주세요. ({e:#})"))?;
+    let addr = net::parse_ticket(token).map_err(|_| "티켓이 잘렸거나 잘못됐어요. 다시 복사해 주세요.".to_string())?;
     if addr.id == my_id {
-        return Err("이 PC가 만든 티켓이에요. 받는 PC에 붙여 넣어 주세요. (한 PC에서 시험하려면 CLI에 --temp-key를 붙이거나, 앱을 --temp-key로 하나 더 켜요)".into());
+        return Err("이 PC에서 만든 티켓이에요. 받는 PC에 붙여 넣으세요.".into());
     }
     Ok(addr)
 }
@@ -1008,14 +1016,9 @@ fn is_timeout(err: &(dyn std::error::Error + 'static)) -> bool {
     false
 }
 
-fn gave_up() -> anyhow::Error {
-    anyhow!(
-        "{}초 동안 연결하지 못했어요. 확인해 주세요:\n\
-         · 보내는 PC의 P2PS가 아직 \"받는 PC를 기다리는 중\" 화면인지 (그 화면이 켜져 있을 때만 티켓을 쓸 수 있어요)\n\
-         · 티켓을 끝까지 통째로 복사했는지\n\
-         · 이 PC나 보내는 PC에 VPN이 켜져 있다면 끄고 다시",
-        CONNECT_TIMEOUT.as_secs()
-    )
+fn gave_up(ep: &Endpoint) -> anyhow::Error {
+    let vpn = if net::looks_like_vpn(ep) { " VPN을 끄고 다시 해 보세요." } else { "" };
+    anyhow!("보내는 PC에 연결하지 못했어요. 보내는 PC의 P2PS가 켜져 있는지 확인해 주세요.{vpn}")
 }
 
 async fn connect_with_notice(app: &AppHandle, id: u64, ep: &Endpoint, addr: EndpointAddr, start: Instant, log: &SessionLog) -> Result<Connection> {
@@ -1030,13 +1033,13 @@ async fn connect_with_notice(app: &AppHandle, id: u64, ep: &Endpoint, addr: Endp
                     emit(app, "recv:retry", ConnectingEv { id, secs: start.elapsed().as_secs() });
                     fut = Box::pin(crate::prefs::connect(app, ep, addr.clone(), ALPN));
                 }
-                Err(e) if is_timeout(&e) => return Err(gave_up()),
-                Err(e) => return Err(anyhow::Error::new(e).context("연결하지 못했어요")),
+                Err(e) if is_timeout(&e) => return Err(gave_up(ep)),
+                Err(e) => return Err(anyhow::Error::new(e).context("보내는 PC에 연결하지 못했어요. 보내는 PC의 P2PS가 켜져 있는지 확인해 주세요.")),
             },
             _ = tick.tick() => {
                 let waited = start.elapsed();
                 if waited >= CONNECT_TIMEOUT {
-                    return Err(gave_up());
+                    return Err(gave_up(ep));
                 }
                 emit(app, "recv:connecting", ConnectingEv { id, secs: waited.as_secs() });
             }
@@ -1046,7 +1049,7 @@ async fn connect_with_notice(app: &AppHandle, id: u64, ep: &Endpoint, addr: Endp
 
 pub async fn receive_body(app: AppHandle, id: u64, ep: Endpoint, addr: EndpointAddr, out: PathBuf, log: SessionLog) -> Result<()> {
     transfer::prewarm_receive(); // (v0.6.1, C10) 풀기 속도를 미리 잰다
-    std::fs::create_dir_all(&out).with_context(|| format!("저장 폴더를 만들 수 없어요: {}", out.display()))?;
+    std::fs::create_dir_all(&out).with_context(|| format!("저장 위치를 쓸 수 없어요. 다른 폴더를 고르세요: {}", out.display()))?;
     log.line(&format!("상대 기기 ID: {}", addr.id));
     log.line(&format!("티켓 주소: {:?}", addr.addrs));
     log.line(&format!("저장 폴더: {}", out.display()));
@@ -1060,7 +1063,7 @@ pub async fn receive_body(app: AppHandle, id: u64, ep: Endpoint, addr: EndpointA
 /// 밀어 받기: 다른 기기가 이 PC로 바로 보내 왔다 (주변 기기·신뢰하는 기기).
 pub async fn receive_push_body(app: AppHandle, id: u64, ep: Endpoint, conn: Connection, out: PathBuf, log: SessionLog) -> Result<()> {
     transfer::prewarm_receive(); // (v0.6.1, C10) 풀기 속도를 미리 잰다
-    std::fs::create_dir_all(&out).with_context(|| format!("저장 폴더를 만들 수 없어요: {}", out.display()))?;
+    std::fs::create_dir_all(&out).with_context(|| format!("저장 위치를 쓸 수 없어요. 다른 폴더를 고르세요: {}", out.display()))?;
     let peer_hex = conn.remote_id().to_string();
     let trusted = app.state::<App>().trusted_valid(&peer_hex);
     log.line(&format!("밀어 받기: {peer_hex} ({})", match &trusted {
@@ -1186,12 +1189,8 @@ async fn receive_on(app: AppHandle, id: u64, ep: Endpoint, conn: Connection, sta
             if pushed {
                 let names: Vec<String> = files.iter().map(|f| f.name.clone()).collect();
                 let what = format!("{} ({})", records::title_of(&names), progress::human_bytes(total));
-                let body = if auto_now {
-                    format!("{peer_handle}에게서 {what}을(를) 바로 받는 중이에요.")
-                } else {
-                    format!("{peer_handle}이(가) {what}을(를) 보내려고 해요. 받을지 골라 주세요.")
-                };
-                crate::shell::notify(&app, crate::shell::Kind::Incoming, "파일이 왔어요", &body);
+                let title = if auto_now { "파일 받는 중" } else { "파일이 왔어요" };
+                crate::shell::notify(&app, crate::shell::Kind::Incoming, title, &format!("{}: {what}", name_only(&peer_handle)));
             }
             emit(
                 &app,
@@ -1270,7 +1269,8 @@ async fn receive_on(app: AppHandle, id: u64, ep: Endpoint, conn: Connection, sta
         }
         Err(e) => {
             if progress.phase() != Phase::Waiting {
-                Err(anyhow!("{e:#}\n받다 만 임시 파일(.p2ps-part)은 지웠어요."))
+                log.line("받다 만 임시 파일(.p2ps-part)은 지웠어요.");
+                Err(e)
             } else {
                 Err(e)
             }

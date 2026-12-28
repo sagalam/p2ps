@@ -110,7 +110,22 @@ pub fn set_tray(app: &AppHandle, on: bool) -> Result<(), String> {
         b = b.icon(icon.clone());
     }
     b.build(app).map_err(|e| format!("트레이 아이콘을 만들지 못했어요: {e}"))?;
+    set_tooltip(app);
     Ok(())
+}
+
+/// 트레이 아이콘에 마우스를 올렸을 때의 글. 네트워크 상태가 바뀔 때마다 부른다 (v0.7.0).
+pub fn set_tooltip(app: &AppHandle) {
+    let Some(tray) = app.tray_by_id(TRAY_ID) else { return };
+    let state = app.state::<App>().net.lock().expect("net").state.clone();
+    let text = match state.as_str() {
+        "starting" => "P2PS · 연결 준비 중",
+        "ready" | "local" => "P2PS · 준비됨",
+        "no-relay" => "P2PS · 중계 서버에 연결하지 못함",
+        "error" => "P2PS · 네트워크 오류",
+        _ => "P2PS",
+    };
+    let _ = tray.set_tooltip(Some(text));
 }
 
 /// 창 닫기 버튼: 트레이 설정이 켜져 있으면 숨긴다. 숨겼으면 true.
@@ -122,7 +137,7 @@ pub fn hide_to_tray(app: &AppHandle) -> bool {
         let _ = w.hide();
     }
     if !TRAY_HINT.swap(true, Ordering::Relaxed) {
-        let _ = notify_now(app, "P2PS는 알림 영역에서 계속 실행 중이에요", "파일을 받을 수 있어요. 끝내려면 알림 영역의 P2PS 아이콘 → 끝내기.");
+        let _ = notify_now(app, "P2PS가 계속 실행 중이에요", "끝내려면 트레이 아이콘을 오른쪽 클릭하세요");
     }
     true
 }

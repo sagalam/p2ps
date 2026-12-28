@@ -10,7 +10,7 @@
 //!  │                                     └ 다 읽으면 bi로 JSON {bytes, secs, cc, window}
 //!  └ 결과를 받으면 닫음
 //! ```
-//! 받는 쪽은 밀어 받기와 같은 조건(신뢰하는 기기이거나 "주변 기기로 탐색"이 켜져 있음)에서만 받는다.
+//! 받는 쪽은 밀어 받기와 같은 조건(신뢰하는 기기이거나 "주변에 이 PC 보이기"가 켜져 있음)에서만 받는다.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};

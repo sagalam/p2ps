@@ -23,6 +23,7 @@ pub async fn ensure_endpoint(app: &AppHandle) -> Result<Endpoint, String> {
         .get_or_try_init(|| async {
             st.set_net(NetStatus { state: "starting".into(), ..NetStatus::off() });
             let _ = app.emit("net-status", st.net.lock().expect("net").clone());
+            crate::shell::set_tooltip(app);
             let relays = if st.mode == NetMode::LocalOnly {
                 relays::RelayChoice::Builtin { why: "같은 네트워크만: 릴레이 사용 안 함".into() }
             } else {
@@ -43,6 +44,7 @@ pub async fn ensure_endpoint(app: &AppHandle) -> Result<Endpoint, String> {
         Err(e) => {
             st.set_net(NetStatus { state: "error".into(), message: Some(e.clone()), ..NetStatus::off() });
             let _ = app.emit("net-status", st.net.lock().expect("net").clone());
+            crate::shell::set_tooltip(app);
             Err(e)
         }
     }
@@ -50,7 +52,7 @@ pub async fn ensure_endpoint(app: &AppHandle) -> Result<Endpoint, String> {
 
 /// 들어오는 연결을 ALPN에 따라 나눈다.
 /// - 끌어 받기(티켓): 받는 PC를 기다리는 SP 세션이 있으면 넘기고, 아니면 이유와 함께 거절
-/// - 밀어 받기: 신뢰하는 기기이거나 "주변 기기로 탐색"이 켜져 있을 때만 받는다
+/// - 밀어 받기: 신뢰하는 기기이거나 "주변에 이 PC 보이기"가 켜져 있을 때만 받는다
 /// - 신뢰: 신청·해제
 async fn accept_loop(app: AppHandle, ep: Endpoint) {
     while let Some(incoming) = ep.accept().await {
@@ -196,6 +198,7 @@ async fn watch_status(app: AppHandle, ep: Endpoint) {
         let s = app.state::<App>();
         if s.set_net(st.clone()) {
             let _ = app.emit("net-status", st);
+            crate::shell::set_tooltip(&app);
         }
         tokio::select! {
             r = relay.updated() => if r.is_err() { break },

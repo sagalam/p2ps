@@ -185,10 +185,10 @@ impl App {
     pub fn begin(&self, role: Role, files: Vec<PathBuf>) -> Result<(u64, oneshot::Receiver<()>), String> {
         let mut g = self.session.lock().expect("session lock");
         if g.is_some() {
-            return Err("이미 다른 전송이 진행 중이에요. 끝내거나 그만둔 뒤에 다시 해 주세요.".into());
+            return Err("전송이 끝난 뒤에 해 주세요".into());
         }
         if crate::bench::busy() {
-            return Err("속도 시험 중이에요. 끝난 뒤에 다시 해 주세요.".into());
+            return Err("속도 시험이 끝난 뒤에 해 주세요".into());
         }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();

@@ -30,14 +30,15 @@ pub fn message(why: Fail, mode: NetMode, ticket: bool) -> String {
     let local = mode == NetMode::LocalOnly;
     match (why, local) {
         (Fail::NotFound, true) => format!(
-            "같은 네트워크에서 상대 PC를 찾지 못했어요. 상대 PC에서 '주변 기기로 탐색'을 켜{}",
+            "상대 PC를 찾지 못했어요. 상대 PC에서 '주변에 이 PC 보이기'를 켜{}",
             if ticket { "거나 티켓으로 보내 주세요." } else { "고 다시 해 주세요." }
         ),
         (Fail::NotFound, false) => {
-            format!("상대 PC를 찾지 못했어요. 상대 P2PS가 켜져 있는지 확인{}", if ticket { "하거나 티켓으로 보내 주세요." } else { "해 주세요." })
+            format!("상대 PC를 찾지 못했어요. P2PS가 켜져 있는지 확인{}", if ticket { "하거나 티켓으로 보내 주세요." } else { "해 주세요." })
         }
-        (Fail::Timeout, _) => "상대 PC에 연결하지 못했어요 (25초). 상대 P2PS가 켜져 있는지, 같은 네트워크인지 확인해 주세요.".into(),
-        (Fail::Other, _) => "상대 PC에 연결하지 못했어요. 상대 P2PS가 켜져 있는지 확인해 주세요.".into(),
+        (Fail::Timeout, true) => "상대 PC가 응답하지 않아요. 상대 PC의 방화벽이 막고 있을 수 있어요.".into(),
+        (Fail::Timeout, false) => "상대 PC가 응답하지 않아요. 상대 PC의 P2PS가 켜져 있는지 확인해 주세요.".into(),
+        (Fail::Other, _) => "상대 PC에 연결하지 못했어요. 상대 PC의 P2PS가 켜져 있는지 확인해 주세요.".into(),
     }
 }
 
@@ -52,7 +53,7 @@ mod tests {
             for mode in [NetMode::Normal, NetMode::ForceRelay, NetMode::LocalOnly] {
                 for ticket in [true, false] {
                     let m = message(why, mode, ticket);
-                    assert!(m.ends_with("주세요."), "{m}");
+                    assert!(m.ends_with("주세요.") || m.ends_with("막고 있을 수 있어요."), "{m}");
                     assert!(!m.contains("No address") && !m.contains("  "), "{m}");
                     assert_eq!(m.contains("티켓"), ticket && why == Fail::NotFound, "{m}");
                 }
@@ -60,7 +61,7 @@ mod tests {
         }
         assert_eq!(
             message(Fail::NotFound, NetMode::LocalOnly, true),
-            "같은 네트워크에서 상대 PC를 찾지 못했어요. 상대 PC에서 '주변 기기로 탐색'을 켜거나 티켓으로 보내 주세요."
+            "상대 PC를 찾지 못했어요. 상대 PC에서 '주변에 이 PC 보이기'를 켜거나 티켓으로 보내 주세요."
         );
         assert!(message(Fail::NotFound, NetMode::Normal, false).ends_with("켜져 있는지 확인해 주세요."));
     }

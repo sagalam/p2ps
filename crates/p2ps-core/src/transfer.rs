@@ -524,9 +524,9 @@ pub fn prepare_files(paths: &[PathBuf]) -> Result<Vec<LocalFile>> {
     ensure!(!paths.is_empty(), "보낼 파일을 하나 이상 지정해 주세요");
     let mut out = Vec::new();
     for (i, p) in paths.iter().enumerate() {
-        let meta = std::fs::metadata(p).with_context(|| format!("파일을 찾을 수 없어요: {}", p.display()))?;
+        let meta = std::fs::metadata(p).with_context(|| format!("파일이 없어요. 옮기거나 지웠는지 확인해 주세요: {}", p.display()))?;
         if meta.is_dir() {
-            bail!("폴더는 아직 보낼 수 없어요. 압축해서 보내 주세요: {}", p.display());
+            bail!("폴더는 보낼 수 없어요. 압축해서 보내 주세요: {}", p.display());
         }
         let name = p
             .file_name()
@@ -860,10 +860,10 @@ async fn send_inner(conn: &Connection, files: Arc<Vec<LocalFile>>, progress: Arc
                     let pe = (tried != Codec::Raw && bcj_on).then(|| pe.clone());
                     let (job, enc_back) = tokio::task::spawn_blocking(move || -> Result<(Prepared, Option<compress::StreamEnc>)> {
                         let t = Instant::now();
-                        let mut f = testsw::open_source(&path).with_context(|| format!("파일을 열 수 없어요: {}", path.display()))?;
+                        let mut f = testsw::open_source(&path).with_context(|| format!("파일을 열 수 없어요. 다른 프로그램에서 닫아 주세요: {}", path.display()))?;
                         f.seek(SeekFrom::Start(offset))?;
                         let mut buf = vec![0u8; len as usize];
-                        f.read_exact(&mut buf).context("파일을 읽는 중에 끝에 닿았어요(보내는 중에 파일이 바뀌었을 수 있어요)")?;
+                        f.read_exact(&mut buf).context("보내는 중에 파일이 바뀌었어요. 다시 보내 주세요.")?;
                         let filt = pe.is_some_and(|pe| {
                             *pe[fi].get_or_init(|| match offset {
                                 0 => bcj::is_x86_pe(&buf[..buf.len().min(bcj::head_len())]),
@@ -1029,7 +1029,7 @@ async fn send_inner(conn: &Connection, files: Arc<Vec<LocalFile>>, progress: Arc
         let lf = &files[i];
         let meta = std::fs::metadata(&lf.path)?;
         if meta.len() != lf.entry.size || mtime_ns(&meta) != lf.entry.mtime_ns {
-            let msg = ErrorMsg { code: ERR_FILE_CHANGED.into(), reason: format!("보내는 중에 원본이 바뀌었어요: {}", lf.entry.rel_path) };
+            let msg = ErrorMsg { code: ERR_FILE_CHANGED.into(), reason: format!("보내는 중에 파일이 바뀌었어요. 다시 보내 주세요: {}", lf.entry.rel_path) };
             proto::write_msg(&mut ctl_tx, FrameType::Error, &msg).await?;
             bail!("{}", msg.reason);
         }
@@ -1853,7 +1853,7 @@ fn prepare_parts(
             let file = create_part(&rf.part).with_context(|| format!("임시 파일을 만들 수 없어요: {}", rf.part.display()))?;
             StepClock::add(&clock.prep_create, t.elapsed());
             let t = Instant::now();
-            file.set_len(rf.entry.size).context("저장 공간이 부족하거나 파일 크기를 정할 수 없어요")?;
+            file.set_len(rf.entry.size).context("저장 공간이 모자라요")?;
             StepClock::add(&clock.prep_size, t.elapsed());
             #[cfg(windows)]
             let renamer = if opts.renamer {
