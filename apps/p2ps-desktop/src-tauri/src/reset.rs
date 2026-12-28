@@ -2,8 +2,8 @@
 //!
 //! | | 설정 초기화 | 완전 초기화 |
 //! |---|---|---|
-//! | 설정, 저장 위치, 주변에 보이기 | 처음으로 | 처음으로 |
-//! | 이 PC 이름, 기록, 속도 시험, 신뢰하는 기기, 첫 실행 안내, 로그 | 그대로 | 지움 |
+//! | 설정(시작할 때 켜기·단축키 포함), 저장 위치, 주변에 보이기 | 처음으로 | 처음으로 |
+//! | 이 PC 이름·그림·색, 기록, 속도 시험, 신뢰하는 기기, 첫 실행 안내, 로그 | 그대로 | 지움 |
 //! | 기기 키 | 그대로 | 고른 때만 새로 |
 
 use std::path::Path;
@@ -38,7 +38,8 @@ fn not_busy(app: &AppHandle) -> Result<(), String> {
 
 /// 설정만 처음으로.
 fn clear_settings(u: &mut UiState) {
-    u.prefs = Prefs::default();
+    // 그림과 색은 이 PC 이름처럼 사용자가 정한 이 PC의 모습이라 남긴다.
+    u.prefs = Prefs { me: std::mem::take(&mut u.prefs.me), ..Prefs::default() };
     u.out_dir = None;
 }
 
@@ -49,6 +50,10 @@ pub fn settings(app: &AppHandle) -> Result<SettingsReset, String> {
     let _ = nearby::set_mode(app, None, DiscoverMode::Off);
     let prefs = crate::prefs::get(app);
     crate::apply_prefs(app, &prefs)?;
+    if !st.temp_key {
+        crate::startup::set(false)?;
+    }
+    let _ = crate::apply_hotkey(app, &prefs.hotkey);
     st.nearby.log("설정 초기화");
     Ok(SettingsReset { prefs, out_dir: folder::current(app).0.display().to_string(), restart_needed: !st.test_local && NetPref::from_mode(st.mode) != NetPref::Normal })
 }
@@ -69,6 +74,9 @@ pub async fn all(app: AppHandle, new_key: bool) -> Result<(), String> {
     // 네트워크를 닫은 뒤에 지워야, 그사이 온 신청이나 기록이 다시 저장되지 않는다.
     engine::close_network(&app).await;
     st.update_ui(|u| *u = UiState::default());
+    if !st.temp_key {
+        let _ = crate::startup::set(false);
+    }
     st.nearby.close_log();
     slog::remove_all(&st.log_dir());
     shell::mark_restart(&st.data_dir);
@@ -90,12 +98,14 @@ mod tests {
     #[test]
     fn settings_reset_keeps_what_the_user_made() {
         let mut u: UiState = serde_json::from_str(
-            r#"{"noticeAck":true,"nickname":"서재","outDir":"D:\\받은 것","trusted":[{"id":"a","since":1,"expires":2}],
-                "prefs":{"trustDays":30,"trustAuto":true,"theme":"dark","tray":true,"look":{"check":false,"motion":"shot"},"xfer":{"net":"relay-only"}}}"#,
+            r##"{"noticeAck":true,"nickname":"서재","outDir":"D:\\받은 것","trusted":[{"id":"a","since":1,"expires":2}],
+                "prefs":{"trustDays":30,"trustAuto":true,"theme":"dark","tray":true,"startup":true,"me":{"icon":"tower","color":"#112233"},"hotkey":{"on":false,"keys":"Ctrl+Alt+Q"},"look":{"check":false,"motion":"shot"},"xfer":{"net":"relay-only"}}}"##,
         )
         .unwrap();
         clear_settings(&mut u);
-        assert_eq!(serde_json::to_value(&u.prefs).unwrap(), serde_json::to_value(Prefs::default()).unwrap());
+        assert_eq!(u.prefs.me.color, "#112233");
+        let want = Prefs { me: u.prefs.me.clone(), ..Prefs::default() };
+        assert_eq!(serde_json::to_value(&u.prefs).unwrap(), serde_json::to_value(want).unwrap());
         assert_eq!((u.out_dir, u.nickname.as_str(), u.trusted.len(), u.notice_ack), (None, "서재", 1, true));
     }
 

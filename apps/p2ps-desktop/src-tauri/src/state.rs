@@ -104,6 +104,9 @@ pub struct UiState {
     /// 설정 (v0.4.0): 신뢰 기본 기간·트레이·알림·전송 방식·메인 화면.
     #[serde(default)]
     pub prefs: crate::prefs::Prefs,
+    /// 만난 기기의 그림·색 (v0.7.1). 전체 기기 ID → 마지막으로 알려 온 것.
+    #[serde(default)]
+    pub looks: std::collections::BTreeMap<String, crate::profile::Look>,
     /// 속도 시험 결과 (최근 30개, 최신이 앞).
     #[serde(default)]
     pub bench: Vec<crate::bench::BenchResult>,
@@ -384,7 +387,9 @@ fn ui_path(dir: &Path) -> PathBuf {
 
 fn load_ui(dir: &Path) -> UiState {
     let mut ui: UiState = std::fs::read(ui_path(dir)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-    if ui.migrate() {
+    // 둘 다 해야 하므로 `||`로 줄이지 않는다.
+    let (old_records, old_color) = (ui.migrate(), ui.prefs.migrate());
+    if old_records || old_color {
         save_ui(dir, &ui);
     }
     ui

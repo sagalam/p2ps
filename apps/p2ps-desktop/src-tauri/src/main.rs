@@ -11,12 +11,15 @@ mod connect;
 mod engine;
 mod firewall;
 mod folder;
+mod hotkey;
 mod nearby;
 mod prefs;
+mod profile;
 mod records;
 mod reset;
 mod session;
 mod slog;
+mod startup;
 mod state;
 mod shell;
 mod sys;
@@ -58,8 +61,14 @@ struct AppInfo {
     version: &'static str,
     /// 짧은 ID (공개키 앞 6글자) / 전체 ID / 핸들.
     device: String,
-    /// 배터리가 있는 PC (화면의 이 PC 그림).
+    /// 배터리가 있는 PC (그림을 고르지 않았을 때의 이 PC 그림).
     laptop: bool,
+    /// 만난 기기의 그림·색 (v0.7.1).
+    looks: std::collections::BTreeMap<String, profile::Look>,
+    /// 단축키가 등록되어 있는지. 켜 뒀는데 false면 다른 프로그램이 쓰는 중.
+    hotkey_ok: bool,
+    /// 시작할 때 켜기를 작업 관리자에서 꺼 둠.
+    startup_blocked: bool,
     device_full: String,
     nickname: String,
     handle: String,
@@ -102,6 +111,9 @@ fn app_info(app: AppHandle) -> AppInfo {
         version: p2ps_core::VERSION,
         device: st.short_id(),
         laptop: sys::is_laptop(),
+        looks: ui.looks,
+        hotkey_ok: hotkey::active(),
+        startup_blocked: startup::blocked(),
         handle: state::handle(&ui.nickname, &full),
         device_full: full,
         nickname: ui.nickname.clone(),
@@ -486,6 +498,11 @@ pub(crate) fn apply_prefs(app: &AppHandle, p: &prefs::Prefs) -> Result<(), Strin
     shell::set_tray(app, p.tray)
 }
 
+/// 설정에 적힌 단축키를 등록한다. 켤 때와 초기화했을 때.
+pub(crate) fn apply_hotkey(app: &AppHandle, p: &hotkey::HotkeyPref) -> Result<(), String> {
+    hotkey::set(app, p.on.then_some(p.keys.as_str()))
+}
+
 /// 창 테마(제목 표시줄, 화면의 `prefers-color-scheme`)와 창 아이콘 (v0.7.0).
 fn apply_theme(app: &AppHandle, theme: prefs::ThemePref) {
     if let Some(w) = app.get_webview_window("main") {
@@ -499,10 +516,65 @@ fn apply_theme(app: &AppHandle, theme: prefs::ThemePref) {
 /// 설정 저장 (신뢰 기본값·테마·색·트레이·알림·전송 방식·메인 화면). 정리한 값을 돌려준다.
 #[tauri::command]
 fn set_prefs(app: AppHandle, prefs: prefs::Prefs) -> Result<prefs::Prefs, String> {
-    let p = prefs::sanitize(prefs);
+    let mut p = prefs::sanitize(prefs);
+    let old = prefs::get(&app);
+    // 시작할 때 켜기와 단축키는 Windows에 등록해야 하므로 따로 바꾼다 (`set_startup`, `set_hotkey`).
+    (p.startup, p.hotkey) = (old.startup, old.hotkey);
+    // 트레이가 없으면 창 없이 시작할 수 없다.
+    if p.startup && !p.tray {
+        startup::set(false)?;
+        p.startup = false;
+    }
     app.state::<App>().update_ui(|u| u.prefs = p.clone());
     apply_prefs(&app, &p)?;
+    if p.me != old.me {
+        profile::apply(&app, &p.me);
+    }
     Ok(p)
+}
+
+/// Windows에 로그인하면 트레이로 시작 (v0.7.1). 켜면 "창을 닫아도 계속 실행"도 같이 켜진다.
+#[tauri::command]
+fn set_startup(app: AppHandle, on: bool) -> Result<prefs::Prefs, String> {
+    if !app.state::<App>().temp_key {
+        startup::set(on)?;
+        if on {
+            startup::unblock();
+        }
+    }
+    app.state::<App>().update_ui(|u| {
+        u.prefs.startup = on;
+        u.prefs.tray |= on;
+    });
+    let p = prefs::get(&app);
+    shell::set_tray(&app, p.tray)?;
+    Ok(p)
+}
+
+/// 단축키 켜기·끄기·바꾸기 (v0.7.1). 등록하지 못하면 전에 쓰던 것으로 되돌리고 이유를 돌려준다.
+#[tauri::command]
+fn set_hotkey(app: AppHandle, on: bool, keys: String) -> Result<prefs::Prefs, String> {
+    let new = hotkey::HotkeyPref { on, keys };
+    if hotkey::parse(&new.keys).is_none() {
+        return Err("Ctrl이나 Alt를 넣어 세 개를 같이 눌러 주세요. 예: Ctrl+Shift+P".into());
+    }
+    if let Err(e) = apply_hotkey(&app, &new) {
+        let _ = apply_hotkey(&app, &prefs::get(&app).hotkey);
+        return Err(e);
+    }
+    app.state::<App>().update_ui(|u| u.prefs.hotkey = new);
+    Ok(prefs::get(&app))
+}
+
+/// 설정에서 새 단축키를 누르는 동안 잠깐 멈춘다 (지금 단축키를 눌러도 창이 숨지 않게). 등록되어 있으면 true.
+#[tauri::command]
+fn hotkey_pause(app: AppHandle, pause: bool) -> bool {
+    if pause {
+        let _ = hotkey::set(&app, None);
+    } else {
+        let _ = apply_hotkey(&app, &prefs::get(&app).hotkey);
+    }
+    hotkey::active()
 }
 
 /// 설정 초기화 (v0.7.0). 이 PC 이름·기록·신뢰하는 기기는 그대로.
@@ -666,8 +738,11 @@ fn main() {
     let mut builder = tauri::Builder::default();
     // 아이콘을 두 번 눌러도 창 하나만 (같은 기기 키로 둘이 뜨면 연결이 엉킨다). 임시 키로 켠 시험용 창은 예외.
     if !temp_key {
-        builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            shell::show_main(app);
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            // 시작할 때 저절로 켜진 것이면 이미 켜져 있는 창을 앞으로 부르지 않는다.
+            if !startup::wants_tray(&args) {
+                shell::show_main(app);
+            }
         }));
     }
     builder
@@ -708,6 +783,9 @@ fn main() {
             trust_set_auto,
             trust_set_days,
             set_prefs,
+            set_startup,
+            set_hotkey,
+            hotkey_pause,
             reset_settings,
             reset_all,
             bench_run,
@@ -735,8 +813,23 @@ fn main() {
                 let _ = w.set_title("P2PS (시험용 실행)");
             }
             // (v0.6.4) [지금 다시 시작]으로 켜졌으면 창을 맨 앞으로.
-            if shell::take_restarted(&app.state::<App>().data_dir) {
+            let restarted = shell::take_restarted(&app.state::<App>().data_dir);
+            if restarted {
                 shell::bring_to_front(app.handle());
+            }
+            // 창은 숨긴 채 만들어진다. Windows에 로그인할 때 트레이로 시작한 것이 아니면 여기서 보인다 (v0.7.1).
+            let quiet = p.tray && !restarted && startup::wants_tray(&std::env::args().collect::<Vec<_>>());
+            if !quiet {
+                shell::show_main(app.handle());
+            }
+            let h = app.handle().clone();
+            p2ps_core::transfer::on_peer_look(move |id, look| profile::remember(&h, id, profile::Look::parse(look)));
+            p2ps_core::transfer::set_local_look(&p.me.wire());
+            if !temp_key && !test_local {
+                startup::refresh(p.startup);
+            }
+            if let Err(e) = apply_hotkey(app.handle(), &p.hotkey) {
+                eprintln!("단축키: {e}");
             }
             Ok(())
         })

@@ -42,6 +42,10 @@ const S = {
   fwState: null,
   tourSeen: true,
   prefs: null,
+  /** 만난 기기의 그림 · 색: 기기 ID → {icon, color} */
+  looks: {},
+  hotkeyOk: false,
+  startupBlocked: false,
   bench: [],
   benchRunning: false,
   /** 지금 화면 이름 (자동 시험이 읽는다). */
@@ -225,10 +229,16 @@ function peerAppKind(app) {
 const allRecords = () => [...S.recordsOk, ...S.recordsFail].sort((a, b) => b.id - a.id);
 const nameOf = (name) => name || 'P2PS';
 
+/** 그 기기가 알려 온 그림과 색 (v0.7.1). 모르면 모니터, 색 없음. */
+function faceOf(id) {
+  const key = S.looks[id] ? id : Object.keys(S.looks).find((k) => k.startsWith(id)), l = S.looks[key] || {};
+  return { kind: l.icon || 'desktop', color: l.color || '' };
+}
+
 /** 상대의 이름 · 코드 · 그림. `id`는 전체 기기 ID나 앞 6글자. */
 function peerOf(id, name) {
   const at = (x) => x.id.startsWith(id), near = S.nearby.find(at), trust = S.trusted.find(at), rec = allRecords().find((r) => r.peer && at(r.peer));
-  return { name: nameOf(name || (near && near.name) || (trust && trust.name) || (rec && rec.peer.name)), code: id.slice(0, 6), laptop: !!(near && near.laptop), known: !!(trust || rec) };
+  return { name: nameOf(name || (near && near.name) || (trust && trust.name) || (rec && rec.peer.name)), code: id.slice(0, 6), ...faceOf(id), known: !!(trust || rec) };
 }
 
 /** 고를 PC 목록: 신뢰하는 기기 → 보낸 적 있는 주변 기기 → 나머지 주변 기기. */
@@ -236,18 +246,19 @@ function renderDevices() {
   const sent = new Map();
   for (const r of allRecords()) if (r.ok && r.role === 'send' && r.peer && !sent.has(r.peer.id)) sent.set(r.peer.id, r);
   const map = new Map();
-  for (const t of S.trusted) if (t.expires > nowSec()) map.set(t.id, { id: t.id, name: nameOf(t.name), sub: '신뢰함', laptop: false, rank: 0 });
+  for (const t of S.trusted) if (t.expires > nowSec()) map.set(t.id, { id: t.id, name: nameOf(t.name), sub: '신뢰함', ...faceOf(t.id), rank: 0 });
   for (const d of S.nearby) {
     const r = sent.get(d.id), day = r ? dayOf(r.finished) : '';
-    if (map.has(d.id)) Object.assign(map.get(d.id), { laptop: d.laptop, name: nameOf(d.name) });
-    else map.set(d.id, { id: d.id, name: nameOf(d.name), sub: day ? `주변에 있음 · ${day}${/요일|월/.test(day) ? '에' : ''} 보냄` : '주변에 있음', laptop: d.laptop, rank: r ? 1 : 2 });
+    if (map.has(d.id)) map.get(d.id).name = nameOf(d.name);
+    else map.set(d.id, { id: d.id, name: nameOf(d.name), sub: day ? `주변에 있음 · ${day}${/요일|월/.test(day) ? '에' : ''} 보냄` : '주변에 있음', ...faceOf(d.id), rank: r ? 1 : 2 });
   }
   const list = [...map.values()].sort((a, b) => a.rank - b.rank || (a.rank === 1 ? sent.get(b.id).id - sent.get(a.id).id : a.name.localeCompare(b.name, 'ko')));
   Stage.setDevices(list.map((d) => ({ ...d, code: d.id.slice(0, 6) })));
 }
 
 function meChanged() {
-  Stage.me = { name: nameOf(S.nickname), laptop: S.info.laptop };
+  const me = S.prefs.me, auto = S.info.laptop ? 'laptop' : 'desktop';
+  Stage.me = { name: nameOf(S.nickname), kind: me.icon === 'auto' ? auto : me.icon, auto, color: me.color };
   renderVis();
   Stage.run();
 }
@@ -668,6 +679,11 @@ async function setDiscoverMode(mode) {
   }
 }
 
+on('peer-look', (p) => {
+  S.looks[p.device] = p.look;
+  Stage.relook(p.device.slice(0, 6), p.look.icon, p.look.color);
+  renderDevices();
+});
 on('discover-mode', setDiscover);
 on('nearby', (list) => {
   S.nearby = (list || []).filter((d) => d.id !== S.deviceFull);
@@ -843,6 +859,7 @@ function startTour(wait) {
 
 function wire() {
   document.addEventListener('keydown', (e) => {
+    if (Settings.keying) { Settings.keyDown(e); return; }
     if (Dialog.now) {
       if (e.key === 'Tab') Dialog.tab(e);
       if (e.key === 'Escape') { e.preventDefault(); Dialog.esc(); }
@@ -854,12 +871,15 @@ function wire() {
   // 파일을 창에 떨어뜨렸을 때 웹뷰가 그 파일을 열어 버리지 않게.
   window.addEventListener('dragover', (e) => e.preventDefault());
   window.addEventListener('drop', (e) => e.preventDefault());
+  // 새 단축키를 누르다 말고 다른 곳을 누르거나 창을 떠나면 그만둔다.
+  window.addEventListener('blur', () => Settings.keyEnd());
+  document.addEventListener('pointerdown', (e) => { if (Settings.keying && !e.target.closest('#hotkey')) Settings.keyEnd(); });
   darkMedia.addEventListener('change', () => { Stage.dark = darkMedia.matches; Stage.run(); });
 }
 
 async function init() {
   const i = await invoke('app_info');
-  Object.assign(S, { info: i, outDir: i.outDir, nickname: i.nickname, handle: i.handle, deviceFull: i.deviceFull, trusted: i.trusted || [], nearby: i.nearby || [], prefs: i.prefs, bench: i.bench || [] });
+  Object.assign(S, { info: i, outDir: i.outDir, nickname: i.nickname, handle: i.handle, deviceFull: i.deviceFull, trusted: i.trusted || [], nearby: i.nearby || [], prefs: i.prefs, bench: i.bench || [], looks: i.looks || {}, hotkeyOk: i.hotkeyOk, startupBlocked: i.startupBlocked });
   S.tourSeen = i.tutorialSeen;
   Object.assign(Stage, { dark: darkMedia.matches, look: { ...Stage.look, ...i.prefs.look }, first: i.firstRun });
   Stage.k.fo = i.firstRun ? 1 : 0;

@@ -17,6 +17,7 @@
         "minWidth": 760,
         "minHeight": 580,
         "center": true,
+        "visible": false,
         "dragDropEnabled": true,
         "additionalBrowserArgs": "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,ElasticOverscroll"
       }

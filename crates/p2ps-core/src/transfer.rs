@@ -471,13 +471,35 @@ pub fn set_local_identity(app: &str, name: &str) {
     *LOCAL_IDENTITY.write().expect("identity lock") = (app.to_string(), sanitize::sanitize_display_name(name));
 }
 
+static LOCAL_LOOK: std::sync::RwLock<String> = std::sync::RwLock::new(String::new());
+
+/// (v0.7.1) HELLO에 넣을 그림·색. 정하지 않으면(CLI) 보내지 않는다.
+pub fn set_local_look(look: &str) {
+    *LOCAL_LOOK.write().expect("look lock") = look.to_string();
+}
+
+type PeerLook = Box<dyn Fn(iroh::EndpointId, &str) + Send + Sync>;
+static ON_PEER_LOOK: std::sync::OnceLock<PeerLook> = std::sync::OnceLock::new();
+
+/// (v0.7.1) 상대의 HELLO에 그림·색이 있으면 부를 함수. 한 번만 정한다. 상대가 보낸 글자 그대로이므로 받는 쪽이 정리한다.
+pub fn on_peer_look(f: impl Fn(iroh::EndpointId, &str) + Send + Sync + 'static) {
+    let _ = ON_PEER_LOOK.set(Box::new(f));
+}
+
+fn tell_look(conn: &Connection, peer: &Hello) {
+    // 길이는 여기서 자른다: 뜻을 모르는 긴 글을 앱까지 넘기지 않는다.
+    if let Some(f) = ON_PEER_LOOK.get() && !peer.look.is_empty() && peer.look.len() <= 40 {
+        f(conn.remote_id(), &peer.look);
+    }
+}
+
 fn hello() -> Hello {
     let (app, name) = LOCAL_IDENTITY.read().expect("identity lock").clone();
     let app = if app.is_empty() { "p2ps-cli".to_string() } else { app };
     // rx-progress(v0.6.0)는 압축 설정과 상관없이 늘 넣는다 — 옛 버전은 모르는 caps를 무시한다.
     let mut caps = compress::local_caps();
     caps.push(proto::CAP_RX_PROGRESS.to_string());
-    Hello { minor: crate::PROTOCOL_MINOR, caps, app: format!("{app} {}", crate::VERSION), name, ..Default::default() }
+    Hello { minor: crate::PROTOCOL_MINOR, caps, app: format!("{app} {}", crate::VERSION), name, look: LOCAL_LOOK.read().expect("look lock").clone(), ..Default::default() }
 }
 
 /// (v0.6.1, C10) 받는 쪽 HELLO: 압축을 받을 수 있으면 풀기 속도·코어 수를 같이 알린다 (보통 미리 재 둠 — [`prewarm_receive`]).
@@ -621,6 +643,7 @@ async fn send_inner(conn: &Connection, files: Arc<Vec<LocalFile>>, progress: Arc
     let (mut ctl_tx, mut ctl_rx) = conn.open_bi().await.map_err(|e| anyhow::anyhow!(explain_close(&e)))?;
     proto::write_msg(&mut ctl_tx, FrameType::Hello, &hello()).await?;
     let peer: Hello = proto::expect(&mut ctl_rx, FrameType::Hello).await?;
+    tell_look(conn, &peer);
     // 상대가 HELLO caps로 알린 코덱만 쓴다 (옛 버전·압축을 끈 PC에는 원본으로).
     // (v0.6.1) 받는 쪽이 풀기 속도(C10)를 알려 왔으면 xz 스트림 칸도 후보에 넣는다.
     let ladder = compress::ladder_with_xz(mode, &peer.caps, &peer.dec);
@@ -2358,6 +2381,7 @@ where
     // SP가 승인해야 제어 스트림을 연다. 거절하면 연결이 닫힌다.
     let (mut ctl_tx, mut ctl_rx) = conn.accept_bi().await.map_err(|e| anyhow::anyhow!(explain_close(&e)))?;
     let peer: Hello = proto::expect(&mut ctl_rx, FrameType::Hello).await?;
+    tell_look(conn, &peer);
     proto::write_msg(&mut ctl_tx, FrameType::Hello, &hello_rx().await).await?;
     let offer: Offer = proto::expect(&mut ctl_rx, FrameType::Offer).await?;
     ensure!(

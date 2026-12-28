@@ -22,12 +22,14 @@ use p2ps_core::net;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager};
 
+use crate::profile::Look;
 use crate::slog::SessionLog;
 use crate::state::{self, App};
 
 /// P2PS 전용 mDNS 서비스 이름 (`_p2ps0._udp.local`).
 pub const SERVICE: &str = "p2ps0";
-/// 알림의 사용자 데이터 머리말: `p2ps1;<desktop|laptop>;<별명>`. 옛 버전은 가운데 칸을 보지 않는다 (laptop은 v0.7.0~).
+/// 알림의 사용자 데이터 머리말: `p2ps1;<그림[,색]>;<별명>`. 가운데 칸은 [`crate::profile`]. v0.6.4까지는 이 칸을 안 보고,
+/// v0.7.0은 `laptop`과 똑같을 때만 노트북, 나머지는 모니터로 본다.
 const UD_PREFIX: &str = "p2ps1;";
 /// 주변 기기 로그의 줄 수 상한 (오래 켜 두어도 파일이 끝없이 커지지 않게).
 const LOG_MAX_LINES: u64 = 5000;
@@ -51,8 +53,8 @@ pub struct NearbyDevice {
     pub name: String,
     pub handle: String,
     pub trusted: bool,
-    /// 배터리가 있는 PC라고 알려 옴 (그림만 바뀐다. 옛 버전은 늘 false).
-    pub laptop: bool,
+    /// 그 PC가 알려 온 그림·색 (v0.7.1, 옛 버전은 모니터·색 없음).
+    pub look: Look,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -65,7 +67,7 @@ pub struct ModeInfo {
 
 struct Found {
     name: String,
-    laptop: bool,
+    look: Look,
     addrs: Vec<SocketAddr>,
 }
 
@@ -143,17 +145,16 @@ fn publishable(addr: &SocketAddr, test_local: bool) -> bool {
     test_local || net::is_lan_ip(ip)
 }
 
-fn user_data(name: &str) -> Option<UserData> {
-    let kind = if crate::sys::is_laptop() { "laptop" } else { "desktop" };
-    format!("{UD_PREFIX}{kind};{name}").parse().ok()
+fn user_data(name: &str, look: &str) -> Option<UserData> {
+    format!("{UD_PREFIX}{look};{name}").parse().ok()
 }
 
-/// 알림의 사용자 데이터에서 별명과 노트북인지를 꺼낸다. P2PS 알림이 아니면 None.
-fn parse_user_data(ud: Option<&UserData>) -> Option<(String, bool)> {
+/// 알림의 사용자 데이터에서 별명과 그림·색을 꺼낸다. P2PS 알림이 아니면 None.
+fn parse_user_data(ud: Option<&UserData>) -> Option<(String, Look)> {
     let s = ud?.as_ref();
     let rest = s.strip_prefix(UD_PREFIX)?;
     let (kind, name) = rest.split_once(';').unwrap_or((rest, ""));
-    Some((p2ps_core::sanitize::sanitize_display_name(name), kind == "laptop"))
+    Some((p2ps_core::sanitize::sanitize_display_name(name), Look::parse(kind)))
 }
 
 impl Nearby {
@@ -201,12 +202,12 @@ impl Nearby {
 
 pub fn list(app: &AppHandle) -> Vec<NearbyDevice> {
     let st = app.state::<App>();
-    let found: Vec<(EndpointId, String, bool)> = st.nearby.found.lock().expect("found").iter().map(|(k, v)| (*k, v.name.clone(), v.laptop)).collect();
+    let found: Vec<(EndpointId, String, Look)> = st.nearby.found.lock().expect("found").iter().map(|(k, v)| (*k, v.name.clone(), v.look.clone())).collect();
     let mut out: Vec<NearbyDevice> = found
         .into_iter()
-        .map(|(id, name, laptop)| {
+        .map(|(id, name, look)| {
             let id = id.to_string();
-            NearbyDevice { handle: state::handle(&name, &id), trusted: st.trusted_valid(&id).is_some(), id, name, laptop }
+            NearbyDevice { handle: state::handle(&name, &id), trusted: st.trusted_valid(&id).is_some(), id, name, look }
         })
         .collect();
     out.sort_by(|a, b| b.trusted.cmp(&a.trusted).then(a.handle.cmp(&b.handle)));
@@ -262,13 +263,14 @@ pub fn start(app: &AppHandle, ep: &Endpoint) {
                     if endpoint_info.endpoint_id == me {
                         continue;
                     }
-                    let Some((name, laptop)) = parse_user_data(endpoint_info.data.user_data()) else { continue };
+                    let Some((name, look)) = parse_user_data(endpoint_info.data.user_data()) else { continue };
+                    crate::profile::remember(&app2, endpoint_info.endpoint_id, look.clone());
                     let addrs: Vec<SocketAddr> = endpoint_info.data.ip_addrs().copied().collect();
                     st.nearby.log(&format!("발견: {} {addrs:?}", state::handle(&name, &endpoint_info.endpoint_id.to_string())));
                     if addrs.is_empty() {
                         st.nearby.found.lock().expect("found").remove(&endpoint_info.endpoint_id);
                     } else {
-                        st.nearby.found.lock().expect("found").insert(endpoint_info.endpoint_id, Found { name, laptop, addrs });
+                        st.nearby.found.lock().expect("found").insert(endpoint_info.endpoint_id, Found { name, look, addrs });
                     }
                     emit_list(&app2);
                 }
@@ -358,7 +360,7 @@ pub fn publish(app: &AppHandle, ep: &Endpoint) {
     let addrs: Vec<TransportAddr> = ep.addr().ip_addrs().filter(|a| publishable(a, test_local)).map(|a| TransportAddr::Ip(*a)).collect();
     st.nearby.log(&format!("알리는 주소 {}개", addrs.len()));
     let mut data = EndpointData::new(addrs);
-    data.set_user_data(user_data(&st.nickname()));
+    data.set_user_data(user_data(&st.nickname(), &crate::prefs::get(app).me.wire()));
     adv.publish(&data);
 }
 
@@ -411,16 +413,17 @@ mod tests {
 
     #[test]
     fn user_data_roundtrip() {
-        let ud = user_data("민수 노트북").unwrap();
+        let ud = user_data("민수 노트북", "tower,#4a6fb5").unwrap();
+        assert_eq!(parse_user_data(Some(&ud)).unwrap().1, Look::parse("tower,#4a6fb5"));
         assert_eq!(parse_user_data(Some(&ud)).map(|x| x.0).as_deref(), Some("민수 노트북"));
         let other: UserData = "something-else".parse().unwrap();
         assert_eq!(parse_user_data(Some(&other)), None);
         assert_eq!(parse_user_data(None), None);
         // 상대가 이상한 별명을 보내도 정리한다
         let bad: UserData = "p2ps1;desktop;a@b\u{202e}c".parse().unwrap();
-        assert_eq!(parse_user_data(Some(&bad)), Some(("abc".into(), false)));
+        assert_eq!(parse_user_data(Some(&bad)), Some(("abc".into(), Look::parse(""))));
         let laptop: UserData = "p2ps1;laptop;a;b".parse().unwrap();
-        assert_eq!(parse_user_data(Some(&laptop)), Some(("a;b".into(), true)));
+        assert_eq!(parse_user_data(Some(&laptop)), Some(("a;b".into(), Look::parse("laptop"))));
     }
 
     #[test]
@@ -469,7 +472,7 @@ mod tests {
         let adv = open_mdns(peer, true, lan.clone()).unwrap();
         assert_eq!(adv.interface_status().open_v4(), lan, "같은 프로세스에서 두 번째로 열기: {:?}", adv.interface_status().failing_v4());
         let mut data = EndpointData::new(vec![TransportAddr::Ip(SocketAddr::new(lan[0].into(), 4242))]);
-        data.set_user_data(user_data("시험"));
+        data.set_user_data(user_data("시험", "desktop"));
         adv.publish(&data);
         wait_for(&mut events, peer, true).await;
 

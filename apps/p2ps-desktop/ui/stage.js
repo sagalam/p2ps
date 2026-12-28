@@ -12,7 +12,16 @@ const THEMES = {
   light: { bg: '#FAFAFB', soft: '#F0F1F4', line: '#DDE0E6', inline: '#8C95A3', edge: '#747D8B', text: '#1D2027', muted: '#5B6270', blue: '#4A6FB5', teal: '#1F7F78', hot: '#E1E9F6', rhot: '#DDEFEC', btn: '#3B5583', btnfg: '#FFFFFF', rbtn: '#2C6662', rbtnfg: '#FFFFFF', logo: '#1B2A4A', node: '#12A69E', red: '#B5403A', amber: '#8F5F08' },
   dark: { bg: '#15171C', soft: '#1E2127', line: '#30343D', inline: '#6A7282', edge: '#5E6674', text: '#D9DCE2', muted: '#959CA9', blue: '#7F9CD0', teal: '#58ADA5', hot: '#212C42', rhot: '#1A3130', btn: '#33466A', btnfg: '#E3E9F5', rbtn: '#28524F', rbtnfg: '#DDEEEC', logo: '#D9DCE2', node: '#58ADA5', red: '#E08A80', amber: '#D9AC5C' },
 };
-const DESKTOP = 'M3 5h18v11H3zM12 16v4M8 20h8', LAPTOP = 'M5 5.5h14v9.5H5zM2.5 18.5h19';
+/** PC 그림 (v0.7.1 기기 프로필). 글자는 Rust의 profile::Icon과 같다. */
+const ICONS = {
+  laptop: 'M5 5.5h14v9.5H5zM2.5 18.5h19',
+  desktop: 'M3 5h18v11H3zM12 16v4M8 20h8',
+  tower: 'M2.5 6.5h11.5v8.5H2.5zM8.3 15v3.5M5.3 18.5h6M17 4.5h4.5v14H17zM19.2 7.5v.01M18.8 15.5h.9',
+  tablet: 'M6 3h12v18H6zM11 18.2h2',
+  server: 'M4 4.5h16v6.5H4zM4 13h16v6.5H4zM7.5 7.8v.01M7.5 16.3v.01M12 7.8h4.5M12 16.3h4.5',
+};
+const DESKTOP = ICONS.desktop, LAPTOP = ICONS.laptop;
+const iconOf = (kind) => ICONS[kind] || DESKTOP;
 /** 색 짝 [보내는 쪽, 받는 쪽] (prefs.look.colors). */
 const PAIRS = { default: null, 'violet-pink': ['#8B78C6', '#C07A9C'], 'green-yellow': ['#6FA877', '#BFA35A'], 'orange-sky': ['#C98B5E', '#6FA3C4'] };
 
@@ -34,6 +43,10 @@ const lum = (c) => hex(c).map((v) => v / 255).map((x) => (x <= 0.03928 ? x / 12.
 const contrast = (a, b) => { const x = lum(a), y = lum(b); return (Math.max(x, y) + 0.05) / (Math.min(x, y) + 0.05); };
 /** `c`를 배경과의 대비가 `min` 이상이 될 때까지 밝히거나 어둡게 한다. */
 const fit = (c, bg, min) => { const to = lum(bg) < 0.2 ? '#ffffff' : '#000000'; let x = c; for (let i = 1; i <= 20 && contrast(x, bg) < min; i++) x = hexmix(c, to, i / 20); return x; };
+/** 두 색이 눈에 띄게 다른지. */
+const apart = (a, b) => { const x = hex(a), y = hex(b); return Math.hypot(...x.map((v, i) => v - y[i])) > 30; };
+/** 배경 위의 선·글자로 쓸 수 있게 맞춘 색. */
+const onBg = (c, bg) => fit(c, bg, lum(bg) < 0.2 ? 6 : 4.6);
 /** 색 짝을 테마에 입힌다: 글자·선은 배경과 6:1(어두운) · 4.6:1(밝은), 버튼은 흰 글자가 읽히게. */
 function dress(t, pair) {
   if (!pair) return t;
@@ -87,11 +100,13 @@ function upGlyph(u, sw, d) {
   const P = [[4, 15, 9, 6, 14, 3], [4, 15, 4, 6, 6, 3], [4, 20, 4, 19, 6, 21], [20, 20, 20, 19, 18, 21], [20, 15, 20, 8.5, 18, 7], [20, 15, 11, 8.5, 14, 3]].map((p) => `${r2(lerp(lerp(p[0], p[2], f.k), p[4], k))} ${r2(lerp(lerp(p[1], p[3], f.k), p[5], k))}`);
   return { upBox: `M${P.join('L')}`, upLid: `M${P[5]}L${P[0]}`, upLidO: r2(clamp((f.k - 0.6) * 2.5)), upFold: r2(clamp((k - 0.8) * 5)), upArrow: arrow(sw, -17 * up * up), upFly: r2(1 - clamp((up - 0.55) / 0.45)) };
 }
-function downGlyph(u, sw, laptop) {
-  const { fly, P, fade } = morph(u), dnArrow = arrow(sw, 17 * fly * fly);
-  if (laptop) return { dnBox: `M${P(4, 15, 12, 5.5)}L${P(4, 15, 5, 5.5)}L${P(4, 20, 5, 15)}L${P(20, 20, 19, 15)}L${P(20, 15, 19, 5.5)}L${P(20, 15, 12, 5.5)}`, dnBase: `M${P(4, 20, 2.5, 18.5)}L${P(20, 20, 21.5, 18.5)}`, dnArrow, dnFly: fade };
-  // 데스크톱: 화면 + 받침대. 받침대는 받침의 가운데에서 자란다
-  return { dnBox: `M${P(4, 15, 12, 5)}L${P(4, 15, 3, 5)}L${P(4, 20, 3, 16)}L${P(20, 20, 21, 16)}L${P(20, 15, 21, 5)}L${P(20, 15, 12, 5)}`, dnBase: `M${P(12, 20, 12, 16)}L${P(12, 20, 12, 20)}M${P(12, 20, 8, 20)}L${P(12, 20, 16, 20)}`, dnArrow, dnFly: fade };
+function downGlyph(u, sw, kind) {
+  const { fly, k, P, fade } = morph(u), dnArrow = arrow(sw, 17 * fly * fly);
+  // 노트북·모니터는 받침에서 바로 자라고, 다른 그림은 모니터를 거쳐 겹쳐 바뀐다
+  const other = kind !== 'laptop' && kind !== 'desktop', swap = other ? clamp((k - 0.6) / 0.4) : 0, late = { dnO: r2(1 - swap), dnIcon: iconOf(kind), dnIconO: r2(swap) };
+  if (kind === 'laptop') return { ...late, dnBox: `M${P(4, 15, 12, 5.5)}L${P(4, 15, 5, 5.5)}L${P(4, 20, 5, 15)}L${P(20, 20, 19, 15)}L${P(20, 15, 19, 5.5)}L${P(20, 15, 12, 5.5)}`, dnBase: `M${P(4, 20, 2.5, 18.5)}L${P(20, 20, 21.5, 18.5)}`, dnArrow, dnFly: fade };
+  // 모니터: 화면 + 받침대. 받침대는 받침의 가운데에서 자란다
+  return { ...late, dnBox: `M${P(4, 15, 12, 5)}L${P(4, 15, 3, 5)}L${P(4, 20, 3, 16)}L${P(20, 20, 21, 16)}L${P(20, 15, 21, 5)}L${P(20, 15, 12, 5)}`, dnBase: `M${P(12, 20, 12, 16)}L${P(12, 20, 12, 20)}M${P(12, 20, 8, 20)}L${P(12, 20, 16, 20)}`, dnArrow, dnFly: fade };
 }
 
 const reduced = window.matchMedia('(prefers-reduced-motion: reduce)');
@@ -100,9 +115,9 @@ const Stage = {
   on: {},                 // app.js가 채운다 (누른 일)
   view: 'send',
   L: place(window.innerWidth, window.innerHeight),
-  look: { colors: 'default', send: '#7f9cd0', recv: '#58ada5', check: true, motion: 'line', animate: true },
+  look: { colors: 'default', check: true, motion: 'line', animate: true },
   dark: false,
-  me: { name: 'P2PS', laptop: false },
+  me: { name: 'P2PS', kind: 'desktop', color: '' },
   jobs: {},
   devs: [], sel: null, q: '',
   at: 0, goal: 0,         // 목록이 밀린 정도(px)와 가려는 곳
@@ -115,7 +130,7 @@ const Stage = {
   // 보내기
   ticketText: '', copied: false, waiting: false, refused: false, help: false, phase: 0, askIn: false, was: 'send', tail: false, leave: false,
   // 받기
-  ticket: '', auto: false, linking: false, slow: '', ticketErr: '', opening: true, away: false, tailR: false, wasR: 'recv', peerName: '', peerSub: '', peerIcon: DESKTOP,
+  ticket: '', auto: false, linking: false, slow: '', ticketErr: '', opening: true, away: false, tailR: false, wasR: 'recv', peerName: '', peerSub: '', peerIcon: DESKTOP, peerCode: '', peerColor: '',
   offer: { text: '', warn: '보내는 PC와 코드가 다르면 받지 마세요', block: '', place: '', renamed: false, auto: false, wait: '' },
   vis: { on: false, note: '' },
   // 위에 덮는 것
@@ -192,8 +207,8 @@ const Stage = {
     const add = (x) => {
       const d = old.get(x.id) || { id: x.id, y: null, t: 0 };
       old.delete(x.id);
-      const [icon, fresh] = [x.laptop ? LAPTOP : DESKTOP, d.y === null && d.t === 0];
-      Object.assign(d, { name: x.name, code: x.code, sub: x.sub, icon, gone: false });
+      const [icon, fresh] = [iconOf(x.kind), d.y === null && d.t === 0];
+      Object.assign(d, { name: x.name, code: x.code, sub: x.sub, icon, color: x.color || '', gone: false });
       next.push(d);
       return fresh;
     };
@@ -305,7 +320,7 @@ const Stage = {
     this.to('st', 0, 220, 0, inOut);
     this.calmPick();
     this.unpick();
-    const d = { id: 'ask', temp: true, name: peer.name, code: peer.code, sub: '', icon: peer.laptop ? LAPTOP : DESKTOP, y: SMID, t: 1 };
+    const d = { id: 'ask', temp: true, name: peer.name, code: peer.code, sub: '', icon: iconOf(peer.kind), color: peer.color, y: SMID, t: 1 };
     this.devs.push(d);
     this.sel = d;
     Object.assign(this, { askIn: true, dropSel: false, pct: 0, started: false, code, peerSub: peer.known ? '' : '처음 보는 PC', ending: null, big: '0%', small: '받는 PC의 답을 기다리는 중', note: '' });
@@ -410,7 +425,7 @@ const Stage = {
     this.ticketErr = '';
     if (had !== has) {
       if (!has) { this.to('r', 0, 180); this.to('i', 0, 320, 120, inOut); } else {
-        this.peerIcon = DESKTOP;
+        Object.assign(this, { peerIcon: DESKTOP, peerCode: '', peerColor: '' });
         this.to('i', 1, 460, 0, inOut);
         if (this.shoot()) { this.to('r', 1, 150, 520, fall); this.bump('kb', 660); } else this.to('r', 1, 640, 320, inOut);
       }
@@ -427,7 +442,13 @@ const Stage = {
     this.run();
   },
   linkFailed(text) { this.linking = false; this.slow = ''; this.ticketErr = text; this.to('b', 0, 240); this.run(); },
-  setPeer(p) { this.peerName = p.name; this.peerSub = p.known ? '보내는 PC' : '처음 보는 PC'; this.peerIcon = p.laptop ? LAPTOP : DESKTOP; this.run(); },
+  setPeer(p) { this.peerName = p.name; this.peerSub = p.known ? '보내는 PC' : '처음 보는 PC'; this.peerIcon = iconOf(p.kind); this.peerCode = p.code; this.peerColor = p.color; this.run(); },
+  /** 연결한 뒤에 상대가 그림·색을 알려 옴 (또는 바꿈). */
+  relook(code, kind, color) {
+    for (const d of this.devs) if (d.code === code) Object.assign(d, { icon: iconOf(kind), color });
+    if (this.peerCode === code) Object.assign(this, { peerIcon: iconOf(kind), peerColor: color });
+    this.run();
+  },
   /** 연결됨 → 보내는 PC의 허용을 기다림. */
   await(peer, code) {
     this.setPeer(peer);
@@ -604,7 +625,14 @@ const Stage = {
 
   theme() {
     const base = this.dark ? THEMES.dark : THEMES.light;
-    return dress(base, this.look.colors === 'custom' ? [this.look.send, this.look.recv] : PAIRS[this.look.colors]);
+    if (this.look.colors !== 'device') return dress(base, PAIRS[this.look.colors]);
+    // 기기 색: 왼쪽(보내는 쪽)과 오른쪽(받는 쪽)이 각자 고른 색. 색을 모르는 쪽은 그 자리의 기본 색.
+    const me = this.me.color, sel = this.sel;
+    let peer = (this.recvSide() ? this.peerColor : sel && sel.color) || '';
+    if (me && peer && !apart(me, peer)) peer = ''; // 두 PC가 비슷한 색이면 상대는 기본 색으로 (선이 한 가지 색이 되지 않게)
+    if (!me && !peer) return base;
+    const free = (mine, other) => (me && !apart(me, mine) ? other : mine), sw = this.k.sw;
+    return dress(base, [hexmix(me || base.blue, peer || free(base.blue, base.teal), sw), hexmix(peer || free(base.teal, base.blue), me || base.teal, sw)]);
   },
   start() {
     this.update = View.mount('t-app', document.body);
@@ -647,13 +675,15 @@ const Stage = {
       const len = on && m > 0 ? (this.started ? this.pct : 100) : shoot && on ? k.sh * 100 : clamp((grow - 0.05) / 0.75) * 100;
       const lineO = lerp(dim, on && m > 0 && !this.started ? 1 - m : 1, q) * edge * gone, flash = shoot && on ? 3 * (1 - clamp((k.sh - 0.6) / 0.4)) + 2 * Math.max(0, k.kick) : 0;
       const done = on && this.pct >= 100 && m > 0.5;
+      // 기기 색을 쓰면 고르기 전에도 그 PC의 색이 보인다
+      const own = this.look.colors === 'device' && d.color ? onBg(d.color, t.bg) : '';
       return {
         id: d.id, name: d.name, code: d.code, sub: d.gone ? '지금은 안 보여요' : d.sub, icon: d.icon, on, label: `${d.name} @${d.code}, ${d.sub}`,
         d: curve(nx, y), dKick: curve(nx + push, y), dash: `${r2(len)} 200`, go: on && this.started ? 'stroke-dasharray 0.5s linear' : 'none',
         o0: on && !sbad ? r2(m * gone) : 0, o1: lost || shoot || len < 0.5 ? 0 : r2(lineO * (1 - q)), o2: lost || len < 0.5 || (sbad && on) ? 0 : r2(lineO * q), w2: r2(lerp(2, lerp(3, 4, m), q) + flash),
         x: r2(nx), y: r2(top0), h: r2(h), w: on ? (m > 0 ? 88 : near < 0.9 ? L.lw + 2 : L.lw - L.sb - 16) : L.lw + 2, mask, z: on ? 5 : q > 0.02 ? 3 : 2, bg: on && m === 0 && near < 0.9 && y > 150 && y < TOP + 24 ? t.bg : 'transparent',
         o: r2(show), v: show < 0.04 ? 'hidden' : 'visible', textO: on ? r2(away) : 1, kick: r2(push), size: r2(size), icon2: r2(size * (on ? lerp(0.46, 0.43, m) : 0.46)),
-        ring: mix(t.inline, t.teal, q), fg: mix(t.text, t.teal, q), fill: mix(t.bg, t.rhot, q * (on && m > 0 && !done ? 1 - m : 1)),
+        ring: own ? mix(own, t.teal, q) : mix(t.inline, t.teal, q), fg: own ? mix(own, t.teal, q) : mix(t.text, t.teal, q), fill: mix(t.bg, t.rhot, q * (on && m > 0 && !done ? 1 - m : 1)),
         check: done && this.look.check && !sbad, x0: on && m < 0.4 && near >= 0.9, xO: r2(q * away),
         pick: (e) => this.pick(d, e), focus: () => { if (!this.pressing) this.reveal(d); },
       };
@@ -727,13 +757,13 @@ const Stage = {
       vNoHit: count === 0 && !none, noHit: this.q.trim() ? '찾는 PC가 없어요' : '모두 골랐어요', listUp: more(-1), listDown: more(1), thumb: { y: r2(TOP + (total ? this.at / total : 0) * room), h: r2(Math.min(1, total ? room / total : 1) * room), o: total > room && !none ? r2(ui * 0.7) : 0 },
       help: this.help, helpIcon: this.help ? 'M6 15l6-6 6 6' : 'M6 9l6 6 6-6', toggleHelp: () => { this.help = !this.help; this.run(); },
       tk: { waiting: this.waiting, text: this.waiting ? `${this.refused ? '거절했어요 · ' : ''}받는 PC를 기다리는 중` : none ? '티켓으로 보내기' : '혹은 티켓으로 보내기', fg: this.waiting ? t.text : t.muted, bd: this.waiting ? t.blue : t.edge, ticket: this.ticketText || '티켓 만드는 중', off: !this.ticketText, copy: this.copied ? '복사했어요' : '티켓 복사' },
-      fx: r2(cx - size / 2), fy: r2(cy - size / 2), fs: r2(size), fl: r2(cx - 95), flt: r2(cy + size / 2 + 10), fring: mix(t.inline, t.blue, f), ffg: mix(t.text, t.blue, f), fill: r2(f), ficon: r2(1 - clamp(mi * 2)), picon: r2(clamp(mi * 2 - 1)), meIcon: this.me.laptop ? LAPTOP : DESKTOP, file: this.file,
+      fx: r2(cx - size / 2), fy: r2(cy - size / 2), fs: r2(size), fl: r2(cx - 95), flt: r2(cy + size / 2 + 10), fring: mix(t.inline, t.blue, f), ffg: mix(t.text, t.blue, f), fill: r2(f), ficon: r2(1 - clamp(mi * 2)), picon: r2(clamp(mi * 2 - 1)), meIcon: iconOf(this.me.kind), file: this.file,
       fileLabel: v === 'send' || v === 'drag' ? '파일 고르기' : v === 'pick' ? '다른 파일 고르기' : `${this.me.name}, 이 PC`, fileO: r2(clamp((p - 0.55) / 0.45) * (1 - clamp(m * 2.5)) * gone), moveO: r2(clamp((m - 0.55) / 0.45) * gone), ...upGlyph(u, sw, k.fd),
       vTxtS: sw < 0.5 && p < 0.3, vTxtR: sw > 0.5, txtSy: r2(-18 * clamp(sw * 2.1)), txtRy: r2(-18 * (1 - clamp(sw * 2.1 - 1.1))), sendO: r2((1 - clamp(sw * 2.1)) * (1 - clamp(u * 5)) * (1 - clamp(hot * 2)) * clamp(1 - p * 5)), dragO: r2((1 - clamp(u * 5)) * clamp(hot * 2 - 1) * clamp(1 - p * 5)), dragBg: mix(t.bg, t.hot, 0.45), hot: r2(hot), vHot: hot > 0.01 && !recvSide, drop: this.drop, vDrop: !!this.drop && v !== 'drag',
       vMove: m > 0.4 && !recvSide, vMid: !carding && !sbad, midO: r2(midO), peer: sel ? sel.name : '', peerSub: carding ? this.peerSub : '', card, code: this.code, bad,
       big: finished ? '다 보냈어요' : this.big, small: this.small, note: this.note, endText: finished ? '처음으로' : '그만두기', endCls: finished ? 'b send' : 'b line', end: () => (this.view === 'done' ? on.leave('send') : on.stop()),
       // 받기
-      recvSide, r: recv, ...downGlyph(ru, sw, this.me.laptop), ticket: this.ticket, typeTicket: (e) => this.setTicket(e.target.value), ticketKey: (e) => { if (e.key === 'Enter' && !e.isComposing) on.receive(); }, tapRecv: () => { if (this.view === 'recv') on.openRecv(); else if (this.view === 'ticket') on.leave('recv'); },
+      recvSide, r: recv, ...downGlyph(ru, sw, this.me.kind), ticket: this.ticket, typeTicket: (e) => this.setTicket(e.target.value), ticketKey: (e) => { if (e.key === 'Enter' && !e.isComposing) on.receive(); }, tapRecv: () => { if (this.view === 'recv') on.openRecv(); else if (this.view === 'ticket') on.leave('recv'); },
       from: { name: this.peerName || '보내는 PC', sub: !this.peerName ? '' : GOT.includes(rv) ? '보내는 PC' : this.peerSub, icon: this.peerIcon }, offer: { ...offer, blocked: !!offer.block, allowO: offer.block ? 0.4 : 1, ask: !offer.auto && !offer.wait, line: offer.block || offer.place || (offer.renamed ? '일부 파일은 이름을 바꿔 저장해요' : ''), fg: offer.block ? t.red : t.muted, icon: offer.block ? 'M12 4a8 8 0 1 0 0 16a8 8 0 1 0 0-16zM12 8v5M12 16v.01' : 'M4 6h5l2 2.5h9V19H4z' },
       gotBig: recv.done ? '다 받았어요' : this.big, gotEnd: recv.done ? '처음으로' : '그만두기', gotCls: recv.done ? 'b recv' : 'b line', gotGo: () => (this.view === 'rdone' ? on.leave('recv') : on.stop()), vis: this.vis, visBg: this.vis.on ? t.rbtn : t.inline,
       // 덮는 것

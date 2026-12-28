@@ -68,6 +68,9 @@ pub struct Hello {
     /// (v0.6.1, C10) 받는 쪽만: 논리 코어 수 (최대 16). 0이면 안 씀.
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub cores: u32,
+    /// (v0.7.1) 화면에 보일 그림과 색 (`laptop,#4a6fb5`처럼, 뜻은 앱이 정함). 비어 있으면 안 쓴다 → 옛 버전과 바이트까지 같다.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub look: String,
 }
 
 fn is_zero_u32(v: &u32) -> bool {

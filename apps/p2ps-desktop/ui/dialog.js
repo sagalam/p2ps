@@ -130,19 +130,20 @@ const Dialog = {
       }
       case 'clearAll': return { title: '최근 전송 기록을 모두 지울까요?', lines: [line([S.recordsOk.length && `성공 ${S.recordsOk.length}개`, S.recordsFail.length && `실패 ${S.recordsFail.length}개`].filter(Boolean).join(' · '), true), line('받은 파일은 지우지 않아요')], buttons: [no(), b('모두 지우기', yes(async () => setRecords(await invoke('clear_records', { which: 'all' }))), 'red', { id: 'clear-all' })] };
       case 'reset': return {
-        title: '설정을 처음으로 되돌릴까요?', table: [kv('되돌림', '저장 위치, 테마와 색, 화면 움직임, 알림, 기본 기간, 개발자 옵션'), kv('그대로 둠', '이 PC 이름, 기록, 신뢰하는 기기, 받은 파일')],
+        title: '설정을 처음으로 되돌릴까요?', table: [kv('되돌림', '저장 위치, 테마와 색, 화면 움직임, 알림, 단축키, 시작할 때 켜기, 기본 기간, 개발자 옵션'), kv('그대로 둠', '이 PC 이름과 모습, 기록, 신뢰하는 기기, 받은 파일')],
         buttons: [no(), b('초기화', yes(async () => {
           try {
             const r = await invoke('reset_settings');
             Object.assign(S, { prefs: r.prefs, outDir: r.outDir });
             Stage.look = { ...r.prefs.look };
+            S.hotkeyOk = await invoke('hotkey_pause', { pause: false });
             toast(r.restartNeeded ? '초기화했어요. 연결 방식은 다시 시작하면 돌아와요.' : '초기화했어요');
           } catch (e) { toast(errText(e), 6000); }
           Stage.run();
         }), 'red')],
       };
       case 'resetAll': return {
-        title: 'P2PS를 처음 상태로 되돌릴까요?', table: [kv('지움', '모든 설정, 이 PC 이름, 기록, 신뢰하는 기기, 로그'), kv('그대로 둠', m.key ? '받은 파일' : '받은 파일, 기기 키')],
+        title: 'P2PS를 처음 상태로 되돌릴까요?', table: [kv('지움', '모든 설정, 이 PC 이름과 모습, 기록, 신뢰하는 기기, 로그'), kv('그대로 둠', m.key ? '받은 파일' : '받은 파일, 기기 키')],
         check: { text: '기기 키도 새로 만들기', on: !!m.key, bd: m.key ? t.btn : t.edge, bg: m.key ? t.btn : 'transparent', go: () => (m.key ? this.ask('resetAll') : this.ask('newKey')) },
         buttons: [no(), b('완전 초기화', () => { if (m.busy) return; m.busy = true; invoke('reset_all', { newKey: !!m.key }).catch((e) => { this.close(); toast(errText(e), 7000); }); }, 'red')],
       };
@@ -163,7 +164,7 @@ const Dialog = {
         const pick = m.list.find((c) => c.id === m.pick), go = () => { if (pick) this.request(pick, m.ticket); };
         return {
           title: '기기 추가', input: { value: m.value, type: (e) => this.find(e.target.value), key: (e) => { if (e.key === 'Enter' && !e.isComposing) go(); } }, note: m.note,
-          cands: m.list.map((c) => { const near = S.nearby.find((d) => d.id === c.id), on = c.id === m.pick; return { id: c.id, name: nameOf(c.name), code: c.id.slice(0, 6), from: c.from, icon: near && near.laptop ? LAPTOP : DESKTOP, on, ring: on ? t.teal : t.inline, go: () => { m.pick = c.id; Stage.run(); } }; }),
+          cands: m.list.map((c) => { const on = c.id === m.pick; return { id: c.id, name: nameOf(c.name), code: c.id.slice(0, 6), from: c.from, icon: iconOf(faceOf(c.id).kind), on, ring: on ? t.teal : t.inline, go: () => { m.pick = c.id; Stage.run(); } }; }),
           buttons: [no(), b('신청', go, 'send', { off: !pick, id: 'ta-send' })],
         };
       }
@@ -184,7 +185,7 @@ const Dialog = {
     const v = this.make(t);
     if (!v || md <= 0.005) return { dlg: null };
     const lines = [...(v.lines || []), ...(v.tail ? [{ text: v.tail, fg: t.muted }] : [])];
-    return { dlg: { table: [], cands: [], badge: '', code: '', note: '', input: null, ticket: '', check: null, tour: null, ...v, lines: lines.map((x, i) => ({ ...x, i })), plain: !v.tour, align: v.tour ? 'center' : 'left', w: Math.min(v.tour ? 480 : 440, Stage.L.w - 48), bd: v.hard ? t.red : t.line, o: r2(md), y: r2(6 * (1 - md)), scrim: Stage.dark ? 'rgba(6, 7, 10, 0.62)' : 'rgba(24, 28, 38, 0.34)', me: Stage.me.laptop ? LAPTOP : DESKTOP, pc: DESKTOP, lap: LAPTOP } };
+    return { dlg: { table: [], cands: [], badge: '', code: '', note: '', input: null, ticket: '', check: null, tour: null, ...v, lines: lines.map((x, i) => ({ ...x, i })), plain: !v.tour, align: v.tour ? 'center' : 'left', w: Math.min(v.tour ? 480 : 440, Stage.L.w - 48), bd: v.hard ? t.red : t.line, o: r2(md), y: r2(6 * (1 - md)), scrim: Stage.dark ? 'rgba(6, 7, 10, 0.62)' : 'rgba(24, 28, 38, 0.34)', pc: DESKTOP, lap: LAPTOP } };
   },
 };
 

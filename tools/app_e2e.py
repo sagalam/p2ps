@@ -900,8 +900,8 @@ def t_prefs(e):
     for theme in ("dark", "light"):
         e.a.invoke("set_prefs", prefs={**p, "theme": theme})
         wait_for(f"테마 {theme}", lambda: e.a.js(dark) == (theme == "dark"), 5)
-    got = e.a.invoke("set_prefs", prefs={**p, "theme": "dark", "trustAuto": True, "look": {**p["look"], "colors": "custom", "send": "#ABCDEF", "recv": "빨강"}})
-    expect((got["look"]["send"], got["look"]["recv"]) == ("#abcdef", "#58ada5"), str(got["look"]))
+    got = e.a.invoke("set_prefs", prefs={**p, "theme": "dark", "trustAuto": True, "look": {**p["look"], "colors": "device"}, "me": {"icon": "server", "color": "빨강"}})
+    expect((got["look"]["colors"], got["me"]) == ("device", {"icon": "server", "color": ""}), str(got))
     restart(e, e.a, fresh=False)
     e.refresh()
     wait_for("다시 켜도 어두운 테마", lambda: e.a.js(dark), 5)
@@ -915,6 +915,123 @@ def t_prefs(e):
     expect(a["autoAccept"] is True and b["autoAccept"] is False, "기본 받는 방식이 새 기기에 안 쓰임")
     forget(e)
     e.a.invoke("set_prefs", prefs=p)
+
+
+def t_profile(e):
+    """기기 프로필: 화면에서 고른 그림·색이 상대 목록과 티켓 연결에 보이고, 껐다 켜도 남음. v0.7.0의 "직접 고르기"는 기기 색으로"""
+    if e.old_b:
+        return "이번 버전만"
+    ua, a, b = e.ua, e.a, e.b
+    ua.settings("nearby")
+    ua.click("#prof-icons [data-k=tower]")
+    ua.click("#prof-colors [data-c='#cf6f78']")
+    wait_for("저장", lambda: a.state()["prefs"]["me"] == {"icon": "tower", "color": "#cf6f78"})
+    expect(a.js("return Stage.look.colors") == "device" == a.state()["prefs"]["look"]["colors"], "색을 고르면 화면도 기기 색")
+    # 티켓으로만 만나도(주변에 안 보임) 보내는 PC의 모습을 안다
+    ua.drop(e.files[0])
+    e.ub.paste_ticket(ua.ticket())
+    ua.approve_code()
+    ua.approve(True)
+    e.ub.wait_offer()
+    seen = "return [S.looks[arguments[0]], Stage.peerColor, Stage.peerIcon === ICONS.tower]"
+    wait_for("B가 본 A", lambda: b.js(seen, e.ida) == [{"icon": "tower", "color": "#cf6f78"}, "#cf6f78", True], 5)
+    e.ub.answer_offer(True)
+    ua.wait_screen("done")
+    e.ub.wait_screen("done")
+    e.clean()
+    # 주변 기기: 바꾸면 켜 둔 채로 바로 바뀐다
+    e.see_each_other()
+    a.js("return Settings.face({ icon: 'tablet', color: '#58ada5' })")
+    wait_for("목록에 바로 반영", lambda: b.js("return S.looks[arguments[0]]", e.ida) == {"icon": "tablet", "color": "#58ada5"}, 15)
+    restart(e, b, fresh=False)
+    e.refresh()
+    expect(b.js("return faceOf(arguments[0])", e.ida) == {"kind": "tablet", "color": "#58ada5"}, "껐다 켜면 잊음")
+    # 설정 초기화는 이 PC의 모습을 남긴다
+    expect(a.invoke("reset_settings")["prefs"]["me"] == {"icon": "tablet", "color": "#58ada5"}, "초기화가 모습을 지움")
+    st = a.state()
+    st["prefs"] = {"look": {"colors": "custom", "send": "#7F9CD0", "recv": "#58ada5"}}
+    restart(e, a, state=st)
+    got = a.invoke("app_info")["prefs"]
+    expect((got["look"]["colors"], got["me"]["color"]) == ("device", "#7f9cd0"), str(got["look"]))
+    restart(e, a)
+    restart(e, b)
+    e.refresh()
+
+
+def t_swipe(e):
+    """끌어서 탭 바꾸기, 최근 전송 옆 패널, 모두 지우기"""
+    if e.old_b:
+        return "이번 버전만"
+    a, ua = e.a, e.ua
+    drag = """const [x0, y, x1] = arguments, el = document.elementFromPoint(x0, y), ev = (t, x) => el.dispatchEvent(new PointerEvent(t, { bubbles: true, cancelable: true, clientX: x, clientY: y, button: 0, pointerId: 1 }));
+      ev('pointerdown', x0); for (let i = 1; i <= 5; i++) ev('pointermove', x0 + (x1 - x0) * i / 5); ev('pointerup', x1); el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, detail: 1 }));"""
+    for x0, y, x1, want, what in ((300, 300, 400, "recv", "빈 곳"), (500, 312, 420, "send", "동그라미(눌리면 안 됨)"), (460, 26, 560, "recv", "탭"), (300, 300, 315, "recv", "조금만"), (600, 300, 500, "send", "돌아오기")):
+        a.js(drag, x0, y, x1)
+        time.sleep(0.7)
+        expect(ua.view() == want, f"{what}: {ua.view()}")
+    e.see_each_other()
+    push_one(e, a, ua, e.b, e.ub, e.idb, e.files[:1])
+    ua.click("#open-rec")
+    wait_for("패널", lambda: ua.visible("#rec .rec-row"))
+    expect(a.js("const q = document.querySelector('#rec').getBoundingClientRect(); return q.left > 400 && q.width <= 380"), "옆 패널이 아님")
+    n = len(a.state()["recordsOk"]) + len(a.state()["recordsFail"])
+    expect(n and a.js("return document.querySelectorAll('.rec-row').length") == n, "목록")
+    ua.click("#rec-clear")
+    ua.wait_dialog("clearAll")
+    ua.cancel_dialog()
+    ua.wait_dialog("")
+    expect(a.state()["recordsOk"], "취소했는데 지움")
+    ua.click("#rec-clear")
+    ua.confirm()
+    wait_for("모두 지움", lambda: not a.state()["recordsOk"] and not a.state()["recordsFail"])
+    expect((e.b.out / e.files[0].name).is_file() and a.logs("p2ps-app-"), "받은 파일이나 로그까지 지움")
+    ua.click(".rec-scrim")
+    wait_for("바깥을 눌러 닫기", lambda: a.js("return !Stage.panel && Stage.k.st === 0"))
+
+
+def t_startup(e):
+    """단축키(바꾸기, 겹침, 끄기)와 시작할 때 트레이로"""
+    if e.old_b:
+        return "이번 버전만"
+    a, ua = e.a, e.ua
+    restart(e, a, env={"P2PS_TEST_HOTKEY_BUSY": "Ctrl+Shift+P"})
+    e.refresh()
+    ua.settings("general")
+    row = "[data-row='단축키로 창 열기']"
+    expect("다른 프로그램이 쓰고 있어요" in ua.text(row), ua.text(row))
+    press = "document.dispatchEvent(new KeyboardEvent('keydown', { ctrlKey: true, altKey: true, code: arguments[0], key: arguments[1], bubbles: true, cancelable: true }))"
+    ua.click("#hotkey")
+    a.js(press, "KeyK", "ㅏ")
+    wait_for("바꿈", lambda: a.state()["prefs"]["hotkey"] == {"on": True, "keys": "Ctrl+Alt+K"})
+    wait_for("바뀐 줄", lambda: "다시 누르면 숨겨요" in ua.text(row) and "Ctrl + Alt + K" in ua.text(row), 5)
+    expect("Ctrl이나 Alt" in a.refuses("set_hotkey", on=True, keys="Ctrl+C"), "흔한 단축키를 받음")
+    expect("다른 프로그램" in a.refuses("set_hotkey", on=True, keys="Ctrl+Shift+P"), "겹치는 키를 받음")
+    expect(a.state()["prefs"]["hotkey"]["keys"] == "Ctrl+Alt+K" and a.invoke("app_info")["hotkeyOk"], "실패한 뒤 전 단축키가 풀림")
+    ua.click("#hotkey")
+    a.js(press, "Escape", "Escape")
+    wait_for("그만두기", lambda: a.js("return !Settings.keying && S.hotkeyOk"))
+    ua.switch("단축키로 창 열기")
+    wait_for("끔", lambda: a.state()["prefs"]["hotkey"]["on"] is False and not a.invoke("app_info")["hotkeyOk"])
+    ua.settings("notify")
+    ua.switch("Windows를 시작할 때 트레이로 켜기")
+    wait_for("켬", lambda: (a.state()["prefs"]["startup"], a.state()["prefs"]["tray"]) == (True, True))
+    # 화면이 보내는 설정으로는 바뀌지 않고, 트레이를 끄면 같이 꺼진다
+    p = a.invoke("app_info")["prefs"]
+    a.invoke("set_prefs", prefs={**p, "startup": False, "hotkey": {"on": True, "keys": "Ctrl+Alt+Q"}})
+    expect((a.state()["prefs"]["startup"], a.state()["prefs"]["hotkey"]["on"]) == (True, False), "set_prefs로 바뀜")
+    ids = lambda: sh("xdotool", "search", "--onlyvisible", "--name", "P2PS", check=False).split()
+    os.environ["DISPLAY"] = f":{a.display}"
+    expect(ids(), "창이 안 보임")
+    restart(e, a, fresh=False, args=("--local-only", "--tray"))
+    time.sleep(1)
+    expect(not ids() and a.js("return document.hidden"), "트레이로 시작했는데 창이 보임")
+    wait_for("숨은 채로 연결", lambda: a.js("return S.net.state") in ("ready", "local"), 15)
+    e.refresh()
+    e.see_each_other()
+    a.invoke("set_prefs", prefs={**p, "tray": False})
+    expect(a.state()["prefs"]["startup"] is False, "트레이를 껐는데 시작할 때 켜기가 남음")
+    restart(e, a)
+    e.refresh()
 
 
 def t_notify(e):

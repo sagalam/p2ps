@@ -128,6 +128,17 @@ pub fn set_tooltip(app: &AppHandle) {
     let _ = tray.set_tooltip(Some(text));
 }
 
+/// 단축키: 창이 앞에 있으면 숨기고, 아니면 앞으로 부른다 (v0.7.1). 트레이가 없으면 숨기는 대신 작업 표시줄로 내린다.
+pub fn toggle(app: &AppHandle) {
+    if !window_active(app) {
+        show_main(app);
+        return;
+    }
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = if app.tray_by_id(TRAY_ID).is_some() { w.hide() } else { w.minimize() };
+    }
+}
+
 /// 창 닫기 버튼: 트레이 설정이 켜져 있으면 숨긴다. 숨겼으면 true.
 pub fn hide_to_tray(app: &AppHandle) -> bool {
     if !crate::prefs::get(app).tray || app.tray_by_id(TRAY_ID).is_none() {

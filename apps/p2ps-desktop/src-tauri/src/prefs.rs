@@ -12,6 +12,8 @@ use p2ps_core::transfer::{FinishMode, MotwWhen};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager};
 
+use crate::hotkey::HotkeyPref;
+use crate::profile::{Profile, hex_color};
 use crate::state::App;
 
 /// 새로 신뢰할 때 기본 기간(일). 0 = 무제한.
@@ -34,11 +36,19 @@ pub struct Prefs {
     /// 설정의 "화면" (v0.7.0): 색, 체크 표시, 움직임.
     #[serde(deserialize_with = "or_default")]
     pub look: Look,
+    /// 이 PC의 그림·색 (v0.7.1).
+    #[serde(deserialize_with = "or_default")]
+    pub me: Profile,
+    /// Windows에 로그인하면 트레이로 시작 (v0.7.1, 기본 꺼짐).
+    pub startup: bool,
+    /// 창을 부르는 단축키 (v0.7.1).
+    #[serde(deserialize_with = "or_default")]
+    pub hotkey: HotkeyPref,
 }
 
 impl Default for Prefs {
     fn default() -> Self {
-        Self { trust_days: 7, tray: false, notify: Notify::default(), xfer: Xfer::default(), trust_auto: false, theme: ThemePref::default(), look: Look::default() }
+        Self { trust_days: 7, tray: false, notify: Notify::default(), xfer: Xfer::default(), trust_auto: false, theme: ThemePref::default(), look: Look::default(), me: Profile::default(), startup: false, hotkey: HotkeyPref::default() }
     }
 }
 
@@ -76,7 +86,9 @@ pub enum Colors {
     VioletPink,
     GreenYellow,
     OrangeSky,
-    /// `send`·`recv` 값을 쓴다.
+    /// 기기 색 (v0.7.1): 이 PC와 상대가 각자 고른 색.
+    Device,
+    /// v0.7.0의 "직접 고르기". 읽을 때 [`Prefs::migrate`]가 `Device`로 옮긴다.
     Custom,
 }
 
@@ -92,9 +104,9 @@ pub enum Motion {
 #[serde(rename_all = "camelCase", default)]
 pub struct Look {
     pub colors: Colors,
-    /// 직접 고른 색 `#rrggbb`. 배경과의 대비는 화면이 맞춘다.
+    /// v0.7.0에서 직접 고른 보내는 쪽 색 (옮길 때만 읽는다).
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub send: String,
-    pub recv: String,
     /// 다 보내거나 받으면 체크 표시 (기본 켬).
     pub check: bool,
     pub motion: Motion,
@@ -102,18 +114,25 @@ pub struct Look {
     pub animate: bool,
 }
 
-const SEND_COLOR: &str = "#7f9cd0";
-const RECV_COLOR: &str = "#58ada5";
-
 impl Default for Look {
     fn default() -> Self {
-        Self { colors: Colors::Default, send: SEND_COLOR.into(), recv: RECV_COLOR.into(), check: true, motion: Motion::Line, animate: true }
+        Self { colors: Colors::Default, send: String::new(), check: true, motion: Motion::Line, animate: true }
     }
 }
 
-fn hex_color(s: &str, default: &str) -> String {
-    let ok = s.len() == 7 && s.starts_with('#') && s[1..].bytes().all(|b| b.is_ascii_hexdigit());
-    if ok { s.to_ascii_lowercase() } else { default.into() }
+impl Prefs {
+    /// v0.7.0의 "직접 고르기"(보내는 쪽·받는 쪽 두 색)를 기기 색으로 옮긴다. 이 PC의 색은 보내는 쪽 색. 바뀌었으면 true.
+    pub fn migrate(&mut self) -> bool {
+        let old = self.look.colors == Colors::Custom;
+        if old {
+            self.look.colors = Colors::Device;
+            if self.me.color.is_empty() {
+                self.me.color = hex_color(&self.look.send).unwrap_or_default();
+            }
+        }
+        self.look.send.clear();
+        old
+    }
 }
 
 /// 시스템 알림. 기본: 켜짐, 창이 앞에 있을 때는 안 띄움.
@@ -444,8 +463,8 @@ pub fn sanitize(mut p: Prefs) -> Prefs {
         p.trust_days = 7;
     }
     p.xfer.limit_mbps = p.xfer.limit_mbps.min(10_000);
-    p.look.send = hex_color(&p.look.send, SEND_COLOR);
-    p.look.recv = hex_color(&p.look.recv, RECV_COLOR);
+    p.me.color = hex_color(&p.me.color).unwrap_or_default();
+    p.migrate();
     p
 }
 
@@ -492,12 +511,18 @@ mod tests {
         let p: Prefs = serde_json::from_str(r##"{"theme":"dark","look":{"colors":"violet-pink","check":false,"animate":false,"motion":"shot","send":"#ABCDEF"}}"##).unwrap();
         assert_eq!((p.theme.window(), p.look.colors, p.look.check, p.look.motion, p.look.animate), (Some(tauri::Theme::Dark), Colors::VioletPink, false, Motion::Shot, false));
         assert_eq!(serde_json::to_value(&p).unwrap()["look"]["colors"], "violet-pink");
-        assert_eq!(sanitize(p).look.send, "#abcdef");
+        // v0.7.0의 "직접 고르기" → 기기 색. 이 PC의 색은 보내는 쪽 색이고, 한 번만 옮긴다.
+        let mut p: Prefs = serde_json::from_str(r##"{"look":{"colors":"custom","send":"#ABCDEF","recv":"#112233"}}"##).unwrap();
+        assert!(p.migrate() && !p.migrate());
+        assert_eq!((p.look.colors, p.me.color.as_str(), p.look.send.as_str()), (Colors::Device, "#abcdef", ""));
+        assert_eq!(serde_json::to_value(&p).unwrap()["look"]["colors"], "device");
+        p.me.color = "url(x)".into();
+        assert_eq!(sanitize(p).me.color, "");
         // 더 새 버전이 쓴 값이 있어도 나머지는 그대로 읽는다
         let p: Prefs = serde_json::from_str(r#"{"trustDays":30,"theme":"sepia","look":{"colors":"rainbow"}}"#).unwrap();
         assert_eq!((p.trust_days, p.theme, &p.look), (30, ThemePref::System, &Look::default()));
         for bad in ["red", "#12345", "#12345g", "url(x)", "#한글색"] {
-            assert_eq!(hex_color(bad, SEND_COLOR), SEND_COLOR, "{bad}");
+            assert_eq!(hex_color(bad), None, "{bad}");
         }
     }
 
