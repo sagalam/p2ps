@@ -1202,6 +1202,31 @@ def t_look(e):
         a.invoke("set_prefs", prefs=base)
 
 
+def t_auto_cc(e):
+    """혼잡 제어 자동 (v0.7.3): 옛 기본값이 자동으로 옮겨지고, 회선이 빈 채로 패킷을 잃은 PC로는 BBR3를 써 본다"""
+    if e.old_b:
+        return "이번 버전만"
+    e.see_each_other()
+    push_one(e, e.a, e.ua, e.b, e.ub, e.idb, e.files[:1])
+    st = e.a.state()
+    r = st["recordsOk"][0]
+    expect(r["cc"] == "cubic", f"처음에는 CUBIC: {r.get('cc')}")
+    # 지난 전송이 10초짜리였고 줄이 안 섰는데 0.3%를 잃은 것으로. v0.7.2 기록처럼 cc 칸은 빼고 글자만
+    r.pop("cc")
+    r.update(secs=10.0, method="CUBIC · 창 기본 · 상한 없음 · 압축 자동",
+             quic={"rttMs": 16.0, "rttMinMs": 14.0, "rttMaxMs": 20.0, "cwndMax": 1, "sentPackets": 100000, "lostPackets": 300, "lossPct": 0.3, "samples": 5})
+    st["prefs"]["xfer"].pop("ccMoved")
+    st["prefs"]["xfer"]["cc"] = "cubic"
+    e.a.close_app()
+    (e.a.home / "ui-state.json").write_text(json.dumps(st, ensure_ascii=False))
+    e.a.start(fresh=False)
+    expect(e.a.invoke("app_info")["prefs"]["xfer"]["cc"] == "auto", "옛 기본값이 안 옮겨짐")
+    e.see_each_other()
+    push_one(e, e.a, e.ua, e.b, e.ub, e.idb, e.files[:1])
+    expect(e.a.state()["recordsOk"][0]["cc"] == "bbr3", "BBR3로 안 바꿈")
+    expect("혼잡 제어 자동 → BBR3" in e.a.logs("p2ps-app-"), "까닭이 로그에 없음")
+
+
 def t_notify(e):
     """알림: 종류별 시험, 2초에 한 번, 언제 넘겼는지 로그에"""
     if e.old_b:
