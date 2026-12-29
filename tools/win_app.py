@@ -51,9 +51,28 @@ def check(what, ok, more=""):
 
 class App:
     def __init__(self, exe, home, *args):
-        self.p = subprocess.Popen([exe, "--local-only", *args], env={**os.environ, "P2PS_HOME": str(home)})
+        t = time.monotonic()
+        self.err = open(home / "stderr.txt", "ab")
+        self.p = subprocess.Popen([exe, "--local-only", *args], env={**os.environ, "P2PS_HOME": str(home)}, stderr=self.err)
         self.h = wait_for("창", self.window, 60)
-        time.sleep(6)  # WebView2가 처음 켜져 화면을 그릴 때까지
+        made = time.monotonic() - t
+        end = t + 120
+        while "--tray" not in args and not self.visible() and time.monotonic() < end and self.p.poll() is None:
+            time.sleep(0.1)
+        print(f"  창 만듦 {made:.1f}초, 보임 {time.monotonic() - t:.1f}초 ({self.visible()}), 종료 코드 {self.p.poll()}", flush=True)
+        if "--tray" not in args and not self.visible():
+            self.why(home)
+        time.sleep(5)  # WebView2가 화면을 그릴 때까지
+
+    def why(self, home):
+        """창이 안 보일 때 알 수 있는 것을 모두 적는다."""
+        print((home / "stderr.txt").read_text(encoding="utf-8", errors="replace")[-3000:])
+        print("파일:", [str(f.relative_to(home)) for f in home.rglob("*")][:40])
+        q = lambda c: print(subprocess.run(["powershell", "-NoProfile", "-Command", c], capture_output=True, text=True, errors="replace").stdout[-3000:], flush=True)
+        q("Get-CimInstance Win32_Process | ? { $_.Name -match 'P2PS|webview|edge' } | select ProcessId, ParentProcessId, Name, @{n='cmd';e={\"$($_.CommandLine)\".Substring(0,[Math]::Min(160,\"$($_.CommandLine)\".Length))}} | ft -Auto -Wrap | Out-String -Width 220")
+        q("(Get-ItemProperty 'HKLM:\\SOFTWARE\\WOW6432Node\\Microsoft\\EdgeUpdate\\Clients\\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}').pv")
+        q(f"(Get-Process -Id {self.p.pid}).Threads | select Id, ThreadState, WaitReason, TotalProcessorTime | ft | Out-String")
+        q("Get-WinEvent -LogName Application -MaxEvents 15 | select TimeCreated, ProviderName, Message | fl | Out-String -Width 200")
 
     def window(self):
         found = []
