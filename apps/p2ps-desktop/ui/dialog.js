@@ -185,7 +185,7 @@ const Dialog = {
     const v = this.make(t);
     if (!v || md <= 0.005) return { dlg: null };
     const lines = [...(v.lines || []), ...(v.tail ? [{ text: v.tail, fg: t.muted }] : [])];
-    return { dlg: { table: [], cands: [], badge: '', code: '', note: '', input: null, ticket: '', check: null, tour: null, ...v, lines: lines.map((x, i) => ({ ...x, i })), plain: !v.tour, align: v.tour ? 'center' : 'left', w: Math.min(v.tour ? 480 : 440, Stage.L.w - 48), bd: v.hard ? t.red : t.line, o: r2(md), y: r2(6 * (1 - md)), scrim: Stage.dark ? 'rgba(6, 7, 10, 0.62)' : 'rgba(24, 28, 38, 0.34)', pc: DESKTOP, lap: LAPTOP } };
+    return { dlg: { table: [], cands: [], badge: '', code: '', note: '', input: null, ticket: '', check: null, tour: null, ...v, lines: lines.map((x, i) => ({ ...x, i })), plain: !v.tour, align: v.tour ? 'center' : 'left', w: Math.min(v.tour ? 480 : 440, Stage.L.w - (Mini.on ? 24 : 48)), bd: v.hard ? t.red : t.line, o: r2(md), y: r2(6 * (1 - md)), scrim: Stage.dark ? 'rgba(6, 7, 10, 0.62)' : 'rgba(24, 28, 38, 0.34)', pc: DESKTOP, lap: LAPTOP } };
   },
 };
 

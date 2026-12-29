@@ -54,7 +54,8 @@ pub fn bring_to_front(app: &AppHandle) {
         let _ = w.set_always_on_top(true);
         show_main(&app);
         tokio::time::sleep(Duration::from_millis(400)).await;
-        let _ = w.set_always_on_top(false);
+        // 작은 창을 고정해 뒀으면 그대로 맨 위에 둔다.
+        let _ = w.set_always_on_top(crate::mini::pinned(&app));
         let _ = w.set_focus();
     });
 }
@@ -129,8 +130,10 @@ pub fn set_tooltip(app: &AppHandle) {
 }
 
 /// 단축키: 창이 앞에 있으면 숨기고, 아니면 앞으로 부른다 (v0.7.1). 트레이가 없으면 숨기는 대신 작업 표시줄로 내린다.
+/// 맨 위에 고정한 작은 창은 초점이 없어도 이미 보이므로 한 번에 숨긴다.
 pub fn toggle(app: &AppHandle) {
-    if !window_active(app) {
+    let seen = crate::mini::pinned(app) && app.get_webview_window("main").is_some_and(|w| w.is_visible().unwrap_or(false) && !w.is_minimized().unwrap_or(false));
+    if !seen && !window_active(app) {
         show_main(app);
         return;
     }

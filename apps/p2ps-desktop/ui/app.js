@@ -829,7 +829,7 @@ Object.assign(Stage.on, {
   home: () => { Stage.shut(); leave(Stage.recvSide() ? 'recv' : 'send'); },
   vis: () => setDiscoverMode(S.discover.mode === 'off' ? 'ten-minutes' : 'off'),
   begin: () => { Stage.to('fo', 0, 260); Stage.first = false; startNetwork(true); startTour(520); },
-  extra: (t) => ({ ...Settings.values(t), ...Dialog.values(t) }),
+  extra: (t) => ({ ...Settings.values(t), ...Dialog.values(t), ...Mini.values(t) }),
   rec: recordPane,
   panel: (name) => { if (name === 'rec') S.record = null; panelChanged(name); },
   view: (v) => {
@@ -854,7 +854,7 @@ const darkMedia = window.matchMedia('(prefers-color-scheme: dark)');
 
 /** 처음 켰을 때(또는 v0.7.0으로 올린 뒤) 사용법을 한 번 보여 준다. */
 function startTour(wait) {
-  if (!S.tourSeen) setTimeout(() => { if (!Dialog.now && S.sid === null) Dialog.ask('tour1'); }, wait);
+  if (!S.tourSeen) setTimeout(() => { if (!Dialog.now && !Mini.on && S.sid === null) Dialog.ask('tour1'); }, wait);
 }
 
 function wire() {
@@ -884,6 +884,7 @@ async function init() {
   Object.assign(Stage, { dark: darkMedia.matches, look: { ...Stage.look, ...i.prefs.look }, first: i.firstRun });
   Stage.k.fo = i.firstRun ? 1 : 0;
   Stage.start();
+  Mini.begin(i.mini);
   wire();
   meChanged();
   setRecords(i);

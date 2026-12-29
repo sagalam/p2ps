@@ -412,7 +412,7 @@ const Stage = {
       const t = await ticket;
       if (this.view !== 'ticket' || this.linking) return;
       if (t && !this.ticket) { this.setTicket(t); this.auto = true; }
-      const el = View.refs.ticket;
+      const el = Mini.on ? View.refs.ticketMini : View.refs.ticket;
       if (el) el.focus({ preventScroll: true });
       this.run();
     });
@@ -591,7 +591,7 @@ const Stage = {
    *  끄는 동안 화살표와 글자가 손을 따라오고, 60px을 넘기거나 빠르게 밀면 넘어간다. */
   swipeDown(e) {
     this.swipe = null;
-    if (e.button !== 0 || this.first || Dialog.now || this.stuck() || !e.target.closest) return;
+    if (Mini.on || e.button !== 0 || this.first || Dialog.now || this.stuck() || !e.target.closest) return;
     const tabs = !!e.target.closest('.tabs'), home = !this.panel && (this.view === 'send' || this.view === 'recv');
     if (!tabs && (!home || e.target.closest('input, .vis, .bar, .tools, .logo, .toast'))) return;
     this.swipe = { x: e.clientX, y: e.clientY, t: performance.now(), on: false, home, id: e.pointerId };
@@ -747,7 +747,7 @@ const Stage = {
       // 위 줄
       tabs: !busy || st > 0.02, noTabs: busy && st <= 0.02, sendOn: !recvSide, recvOn: recvSide, tabX: r2(lerp(0, 104, sw)), tabC: mix(t.blue, t.teal, sw), tabO: r2(1 - st), sendFg: mix(t.text, t.muted, sw * (1 - st)), recvFg: mix(t.text, t.muted, (1 - sw) * (1 - st)),
       goSend: () => this.tab(false), goRecv: () => this.tab(true), goHome: () => on.home(), stuck: this.stuck(), topDim: this.stuck() ? 0.4 : 1,
-      recOn: this.panel && this.sheet === 'rec', setOn: this.panel && this.sheet === 'set', recFg: mix(t.muted, t.text, side1 ? k.st : 0), setFg: mix(t.muted, t.text, st), gearTurn: r2(k.gt * 90), clockTurn: r2(k.ct * 360), openRec: () => this.sheetTo('rec'), openSet: () => this.sheetTo('set'),
+      recOn: this.panel && this.sheet === 'rec', setOn: this.panel && this.sheet === 'set', recFg: mix(t.muted, t.text, side1 ? k.st : 0), setFg: mix(t.muted, t.text, st), gearTurn: r2(k.gt * 90), clockTurn: r2(k.ct * 360), openRec: () => this.sheetTo('rec'), openSet: () => this.sheetTo('set'), goMini: () => Mini.set(true), barBig: !Mini.on && !!bar && barO > 0.02 && (!bar.recv || (recvSide && sw > 0.5)), peerIcon: recvSide ? this.peerIcon : sel ? sel.icon : DESKTOP,
       bar: bar && barO > 0.02 && (!bar.recv || (recvSide && sw > 0.5)) ? { ...bar, o: r2(barO * (bar.recv ? clamp(sw * 2 - 1) : 1)), fg: t[bar.tone], icon: bar.done ? 'M8.8 12l2.3 2.3 4.2-4.6' : 'M12 8v4.5M12 15.5v.01' } : null,
       // 보내기
       vStage: !recvSide && p > 0, vSendSide: !recvSide, cursor: v === 'pick' ? (this.drag && this.drag.on ? 'grabbing' : 'grab') : 'default', wheel: (e) => this.wheel(e), down: (e) => this.down(e), move: (e) => this.move(e), up: () => this.up(),

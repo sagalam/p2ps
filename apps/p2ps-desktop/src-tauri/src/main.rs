@@ -12,6 +12,7 @@ mod engine;
 mod firewall;
 mod folder;
 mod hotkey;
+mod mini;
 mod nearby;
 mod prefs;
 mod profile;
@@ -65,6 +66,8 @@ struct AppInfo {
     laptop: bool,
     /// 만난 기기의 그림·색 (v0.7.1).
     looks: std::collections::BTreeMap<String, profile::Look>,
+    /// 작은 창 (v0.7.1).
+    mini: mini::Mini,
     /// 단축키가 등록되어 있는지. 켜 뒀는데 false면 다른 프로그램이 쓰는 중.
     hotkey_ok: bool,
     /// 시작할 때 켜기를 작업 관리자에서 꺼 둠.
@@ -112,6 +115,7 @@ fn app_info(app: AppHandle) -> AppInfo {
         device: st.short_id(),
         laptop: sys::is_laptop(),
         looks: ui.looks,
+        mini: ui.mini,
         hotkey_ok: hotkey::active(),
         startup_blocked: startup::blocked(),
         handle: state::handle(&ui.nickname, &full),
@@ -683,6 +687,30 @@ fn tutorial_done(app: AppHandle) {
     app.state::<App>().update_ui(|u| u.tutorial_seen = true);
 }
 
+/// 작은 창으로 / 큰 창으로 (v0.7.1).
+#[tauri::command]
+async fn set_mini(app: AppHandle, on: bool) -> Result<mini::Mini, String> {
+    mini::set(&app, on)
+}
+
+/// 작은 창을 맨 위에 고정 / 풀기.
+#[tauri::command]
+async fn set_pin(app: AppHandle, pin: bool) -> Result<mini::Mini, String> {
+    mini::set_pin(&app, pin)
+}
+
+/// 제목 표시줄이 없는 작은 창을 마우스로 끌기 시작.
+#[tauri::command]
+fn mini_drag(window: tauri::WebviewWindow) {
+    let _ = window.start_dragging();
+}
+
+/// 작은 창의 [닫기]. 큰 창의 닫기와 같은 길(`CloseRequested`)로 간다.
+#[tauri::command]
+async fn close_window(window: tauri::WebviewWindow) {
+    let _ = window.close();
+}
+
 /// "닫을까요?"에 "계속하기"를 눌렀다. 다음 닫기 때 다시 묻는다.
 #[tauri::command]
 fn keep_open() {
@@ -793,6 +821,10 @@ fn main() {
             bench_clear,
             notify_test,
             tutorial_done,
+            set_mini,
+            set_pin,
+            mini_drag,
+            close_window,
             keep_open,
             quit_app,
             restart_app,
@@ -812,6 +844,8 @@ fn main() {
             if (temp_key || test_local) && let Some(w) = app.get_webview_window("main") {
                 let _ = w.set_title("P2PS (시험용 실행)");
             }
+            // 지난번에 작은 창으로 쓰고 있었으면 작게 (보이기 전에).
+            mini::restore(app.handle());
             // (v0.6.4) [지금 다시 시작]으로 켜졌으면 창을 맨 앞으로.
             let restarted = shell::take_restarted(&app.state::<App>().data_dir);
             if restarted {
@@ -839,6 +873,7 @@ fn main() {
                     let _ = window.set_icon(img);
                 }
             }
+            WindowEvent::Moved(at) => mini::moved(window.app_handle(), *at),
             WindowEvent::DragDrop(ev) => {
                 let payload = match ev {
                     DragDropEvent::Enter { paths, .. } => Some(("enter", paths.clone())),

@@ -107,6 +107,9 @@ pub struct UiState {
     /// 만난 기기의 그림·색 (v0.7.1). 전체 기기 ID → 마지막으로 알려 온 것.
     #[serde(default)]
     pub looks: std::collections::BTreeMap<String, crate::profile::Look>,
+    /// 작은 창 (v0.7.1): 켜져 있는지, 맨 위에 고정, 마지막 자리.
+    #[serde(default)]
+    pub mini: crate::mini::Mini,
     /// 속도 시험 결과 (최근 30개, 최신이 앞).
     #[serde(default)]
     pub bench: Vec<crate::bench::BenchResult>,

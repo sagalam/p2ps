@@ -10,7 +10,7 @@
 <!-- 화면 틀. 쓰는 법은 view.js, 값은 stage.js · settings.js · dialog.js의 values(). 자리와 움직임은 시안(P2PS-ui-mockup-v1) 그대로. -->
 <template id="t-app">
 
-<header class="top">
+<header class="top" v-if="wide">
   <button type="button" class="logo" @click="goHome" aria-label="P2PS 처음 화면"><svg width="23" height="24" viewBox="12 10 42 44" aria-hidden="true"><path class="lg-s" d="M43 16H27.5a8 8 0 0 0 0 16h9a8 8 0 0 1 0 16H21"/><circle class="lg-n" cx="47.5" cy="16" r="5.5"/><circle class="lg-n" cx="16.5" cy="48" r="5.5"/></svg></button>
   <nav class="tabs" aria-label="보내기 또는 받기" v-if="tabs">
     <button type="button" id="tab-send" @click="goSend" :aria-pressed="sendOn" :style="color: {{sendFg}}"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V6M7 11l5-5 5 5"/></svg>보내기</button>
@@ -18,14 +18,15 @@
     <span class="tabline" aria-hidden="true" :style="transform: translateX({{tabX}}px); background: {{tabC}}; opacity: {{tabO}}"></span>
   </nav>
   <span v-if="noTabs"></span>
-  <div class="tools" :style="opacity: {{topDim}}">
-    <button type="button" id="open-rec" @click="openRec" :aria-disabled="stuck" :aria-pressed="recOn" aria-label="최근 전송" title="최근 전송" :style="color: {{recFg}}"><svg class="ic i19" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.5a8.5 8.5 0 1 0 0 17a8.5 8.5 0 1 0 0-17z"/><path class="spin" d="M12 7.5V12l3 2" :style="transform: rotate({{clockTurn}}deg)"/></svg></button>
-    <button type="button" id="settings-btn" @click="openSet" :aria-disabled="stuck" :aria-pressed="setOn" aria-label="설정" title="설정" :style="color: {{setFg}}"><svg class="ic i19" viewBox="0 0 24 24" aria-hidden="true"><path class="spin" :style="transform: rotate({{gearTurn}}deg)" d="M12 9a3 3 0 1 0 0 6a3 3 0 1 0 0-6zM19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg></button>
+  <div class="tools">
+    <button type="button" id="mini-btn" @click="goMini" aria-label="작은 창으로 보기" title="작은 창으로 보기"><svg class="ic i19" viewBox="0 0 24 24" aria-hidden="true"><path d="M20.5 10V5.5h-17v13H10M13 13h7.5v5.5H13z"/></svg></button>
+    <button type="button" id="open-rec" @click="openRec" :aria-disabled="stuck" :aria-pressed="recOn" aria-label="최근 전송" title="최근 전송" :style="color: {{recFg}}; opacity: {{topDim}}"><svg class="ic i19" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.5a8.5 8.5 0 1 0 0 17a8.5 8.5 0 1 0 0-17z"/><path class="spin" d="M12 7.5V12l3 2" :style="transform: rotate({{clockTurn}}deg)"/></svg></button>
+    <button type="button" id="settings-btn" @click="openSet" :aria-disabled="stuck" :aria-pressed="setOn" aria-label="설정" title="설정" :style="color: {{setFg}}; opacity: {{topDim}}"><svg class="ic i19" viewBox="0 0 24 24" aria-hidden="true"><path class="spin" :style="transform: rotate({{gearTurn}}deg)" d="M12 9a3 3 0 1 0 0 6a3 3 0 1 0 0-6zM19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg></button>
   </div>
 </header>
 
 <!-- 머리 줄 아래 한 줄: 문제가 있을 때만 (방화벽은 받기 탭에서만) -->
-<div class="bar" id="bar" role="status" v-if="bar" :style="opacity: {{bar.o}}">
+<div class="bar" id="bar" role="status" v-if="barBig" :style="opacity: {{bar.o}}">
   <svg class="ic i19" viewBox="0 0 24 24" aria-hidden="true" :style="color: {{bar.fg}}"><path d="M12 3l7.5 3v5.5c0 4.6-3.2 7.9-7.5 9.5-4.3-1.6-7.5-4.9-7.5-9.5V6z" v-if="bar.shield"/><path d="M12 3.5a8.5 8.5 0 1 0 0 17a8.5 8.5 0 1 0 0-17z" v-if="bar.round"/><path :d="bar.icon"/></svg>
   <span>{{bar.text}}</span>
   <button type="button" class="b line sm" id="bar-go" v-if="bar.btn" @click="bar.go">{{bar.btn}}</button>
@@ -35,7 +36,7 @@
 <div class="hot" v-if="vHot" aria-hidden="true" :style="background: {{dragBg}}; opacity: {{hot}}"></div>
 <div class="hot over" id="drop-over" v-if="vDrop" aria-hidden="true"><div class="cap2" :style="top: {{L.dropY}}px"><b>여기에 놓으세요</b><span>{{drop}}</span></div></div>
 
-<main :style="left: {{L.ox}}px; top: {{L.oy}}px; width: {{L.cw}}px; height: {{L.ch}}px">
+<main v-if="wide" :style="left: {{L.ox}}px; top: {{L.oy}}px; width: {{L.cw}}px; height: {{L.ch}}px">
 
   <!-- ───── 보내기 ───── -->
   <section class="full" id="send-stage" v-if="vStage" @wheel="wheel" @pointerdown="down" @pointermove="move" @pointerup="up" @pointerleave="up" :style="cursor: {{cursor}}">
@@ -157,6 +158,63 @@
   </div>
 </main>
 
+<!-- ───── 작은 창 (mini.js) ───── -->
+<section class="mini" id="mini" aria-label="작은 창" v-if="mini" @pointerdown="mini.grab" @pointermove="mini.drag">
+  <header class="mtop">
+    <nav aria-label="보내기 또는 받기" :style="opacity: {{mini.dim}}"><button type="button" id="tab-send" @click="goSend" :aria-pressed="sendOn" :aria-disabled="mini.stuck" :style="color: {{mini.sendFg}}; width: 59px">보내기</button><button type="button" id="tab-recv" @click="goRecv" :aria-pressed="recvOn" :aria-disabled="mini.stuck" :style="color: {{mini.recvFg}}; width: 46px">받기</button><span aria-hidden="true" :style="transform: translateX({{mini.tabX}}px); width: {{mini.tabW}}px; background: {{mini.tabC}}"></span></nav>
+    <button type="button" id="mini-pin" @click="mini.flip" :aria-pressed="mini.pin" aria-label="맨 위에 고정" :title="mini.pinText" :style="color: {{mini.pinFg}}"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path :d="mini.pinIcon"/></svg></button>
+    <button type="button" id="mini-big" @click="mini.grow" aria-label="큰 창으로 보기" title="큰 창으로 보기"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M14 4h6v6M20 4l-7 7M10 20H4v-6M4 20l7-7"/></svg></button>
+    <button type="button" id="mini-close" @click="mini.close" aria-label="닫기" title="닫기"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+  </header>
+  <div class="mbar" id="mini-bar" role="status" v-if="mini.bar"><span :style="border-color: {{mini.bar.fg}}">{{mini.bar.text}}</span><button type="button" class="b line sm" v-if="mini.bar.btn" @click="mini.bar.go">{{mini.bar.btn}}</button><button type="button" class="mx" v-if="mini.bar.close" @click="mini.bar.close" aria-label="안내 닫기" title="안내 닫기"><svg class="ic i14" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button></div>
+
+  <svg class="lines" aria-hidden="true">
+    <defs><linearGradient id="gm" gradientUnits="userSpaceOnUse" x1="0" y1="112" x2="0" y2="266"><stop class="from" offset="0.1"/><stop class="to" offset="0.9"/></linearGradient></defs>
+    <g v-if="mini.link"><path :d="mini.lines.base" stroke="var(--line)" stroke-width="3"/><path :d="mini.lines.box" stroke="var(--inline)" stroke-width="1.5"/><path :d="mini.lines.s1.d" pathLength="100" stroke="url(#gm)" stroke-width="3" :stroke-dasharray="mini.lines.s1.dash" :opacity="mini.lines.s1.o"/><path :d="mini.lines.l.d" pathLength="100" stroke="url(#gm)" stroke-width="2.5" :stroke-dasharray="mini.lines.l.dash" :opacity="mini.lines.l.o"/><path :d="mini.lines.r.d" pathLength="100" stroke="url(#gm)" stroke-width="2.5" :stroke-dasharray="mini.lines.r.dash" :opacity="mini.lines.r.o"/><path :d="mini.lines.s2.d" pathLength="100" stroke="url(#gm)" stroke-width="3" :stroke-dasharray="mini.lines.s2.dash" :opacity="mini.lines.s2.o"/></g>
+    <g v-if="mini.far"><path :d="mini.bar2.d" :style="stroke: {{mini.bar2.c}}; stroke-width: {{mini.bar2.w}}; stroke-dasharray: {{mini.bar2.dots}}"/><path :d="mini.bar2.d" pathLength="100" stroke="url(#gm)" stroke-width="4" :stroke-dasharray="mini.bar2.dash" :opacity="mini.bar2.o" :style="transition: {{mini.bar2.go}}"/><path :d="mini.bar2.cutD" stroke="var(--red)" stroke-width="4" v-if="mini.bar2.cut"/></g>
+  </svg>
+  <span class="cross msmall" aria-hidden="true" v-if="mini.bar2.cross" :style="left: 38px; top: {{mini.bar2.y}}px"><svg class="ic" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></span>
+
+  <!-- 이 PC(또는 고른 파일)의 동그라미. 화면이 바뀌면 다음 자리로 옮겨 간다 -->
+  <button type="button" class="orb morb" id="send-orb" v-if="mini.vSend" @click="on.file" :aria-label="fileLabel" :style="left: {{mini.s.x}}px; top: {{mini.s.y}}px; width: {{mini.s.s}}px; height: {{mini.s.s}}px; border-color: {{fring}}; color: {{ffg}}"><span class="fill" :style="transform: scale({{fill}})"></span><svg class="ic" viewBox="0 0 24 24" aria-hidden="true" :style="opacity: {{ficon}}"><path :d="upBox"/><path :d="upLid" :opacity="upLidO"/><path d="M14 3v4h4" :opacity="upFold"/><path :d="upArrow" :opacity="upFly"/></svg><svg class="ic" viewBox="0 0 24 24" aria-hidden="true" :style="opacity: {{picon}}"><path :d="meIcon"/></svg></button>
+  <button type="button" class="orb morb" id="recv-orb" v-if="mini.vRecv" @click="tapRecv" :aria-label="r.label" :style="left: {{mini.r.x}}px; top: {{mini.r.y}}px; width: {{mini.r.s}}px; height: {{mini.r.s}}px; border-color: {{r.nring}}; color: {{r.nfg}}"><span class="fill teal" :style="transform: scale({{r.rfill}})"></span><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path :d="dnBox" :opacity="dnO"/><path :d="dnBase" :opacity="dnO"/><path :d="dnIcon" :opacity="dnIconO"/><path :d="dnArrow" :opacity="dnFly"/></svg></button>
+  <div class="mfade" v-if="mini.nodes">
+    <span class="mnode" aria-hidden="true" :style="top: {{mini.peerY}}px; border-color: {{mini.peerC}}; color: {{mini.peerC}}; background: {{mini.peerBg}}; opacity: {{mini.peerO}}"><svg class="ic" viewBox="0 0 24 24"><path :d="peerIcon"/></svg></span>
+    <div class="mname" id="mini-top" :style="top: {{mini.ay}}px; opacity: {{mini.topO}}"><b>{{mini.top.name}}</b><small>{{mini.top.sub}}</small></div>
+    <div class="mname" id="mini-bottom" :style="top: {{mini.by}}px"><b>{{mini.bottom.name}}</b><small>{{mini.bottom.sub}}</small></div>
+    <span class="badge amber msmall" aria-hidden="true" v-if="mini.part" :style="left: 62px; top: {{mini.checkY}}px"><svg class="ic i13" viewBox="0 0 24 24"><path d="M12 6v7M12 17.5v.01"/></svg></span>
+    <span class="badge msmall" aria-hidden="true" v-if="mini.check" :style="left: 62px; top: {{mini.checkY}}px"><svg class="ic i13" viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg></span>
+  </div>
+
+  <div class="mcap" v-if="mini.home" :style="top: 238px"><b>{{mini.title}}</b><span>{{mini.sub}}</span></div>
+  <div class="mfade" v-if="mini.pick">
+    <div class="mname" id="send-file" :style="left: 78px; top: 50px"><b>{{file.name}}</b><small>{{file.sub}}</small></div>
+    <h1 class="sr">누구에게 보낼까요?</h1>
+    <div class="mlist" id="mini-list">
+      <div class="mdev" v-for="d in mini.devs" v-key="id" :data-on="d.on"><button type="button" class="mpick" @click="d.go" :aria-pressed="d.on" :aria-label="d.label" :data-id="d.id"><span :style="border-color: {{d.ring}}; background: {{d.bg}}; color: {{d.fg}}"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path :d="d.icon"/></svg></span><span><b>{{d.name}} <i class="mono">@{{d.code}}</i></b><small>{{d.sub}}</small></span></button><button type="button" class="b send h34" id="send-go" v-if="d.on" @click="on.send">보내기</button></div>
+      <div class="mnone" id="no-pc" v-if="mini.none"><b>아직 보이는 기기가 없어요</b><small>받는 PC에서<br>'주변에 이 PC 보이기'를 켜세요</small></div>
+    </div>
+    <div class="mtk"><small role="status" :style="color: {{mini.tkFg}}">{{mini.tk}}</small><button type="button" id="ticket-copy" @click="on.copy" :disabled="tk.off" :style="border-color: {{mini.tkBd}}"><span class="mono">{{tk.ticket}}</span><b>{{tk.copy}}</b></button></div>
+  </div>
+
+  <div class="mfade" v-if="mini.recvHome">
+    <div class="mcap" :style="top: 220px"><b>티켓 붙여 넣기</b><span>복사해 둔 티켓을 바로 넣어요</span></div>
+    <div class="mvis"><div><b>주변에 이 PC 보이기</b><small id="vis-note">{{vis.note}}</small></div><button type="button" class="sw" id="vis-switch" role="switch" @click="on.vis" :aria-checked="vis.on" aria-label="주변에 이 PC 보이기" :style="background: {{visBg}}"><span></span></button></div>
+  </div>
+  <div class="mfade" v-if="mini.ticket">
+    <h1 class="sr">티켓으로 받기</h1>
+    <div class="mticket"><input type="text" id="ticket-input" ref="ticketMini" :value="ticket" @input="typeTicket" @keydown="ticketKey" :readonly="stuck" aria-label="받은 티켓" placeholder="여기에 티켓 붙여 넣기" autocomplete="off" spellcheck="false"><button type="button" class="b recv h34" id="recv-go" @click="on.receive" :aria-disabled="stuck" :style="opacity: {{r.dim}}">{{r.btn}}</button></div>
+    <div class="mhint" id="recv-hint" role="status" v-if="mini.hint" :style="color: {{mini.hintFg}}">{{mini.hint}}</div>
+  </div>
+
+  <div class="mfade" v-if="mini.code">
+    <div class="mcode"><strong class="code" :id="mini.codeId">{{code}}</strong><small>{{mini.say.warn}}</small></div>
+    <div class="msay" role="status"><b id="offer-text">{{mini.say.title}}</b><small v-if="mini.say.sub" :style="color: {{mini.subFg}}">{{mini.say.sub}}</small></div>
+  </div>
+  <div class="mtext" v-if="mini.text" role="status"><b :id="mini.text.id" :style="font-size: {{mini.text.size}}px">{{mini.text.big}}</b><span :id="mini.text.sid">{{mini.text.small}}</span><small v-if="mini.text.note">{{mini.text.note}}</small></div>
+  <div class="mend"><button type="button" v-for="b in mini.buttons" v-key="id" :id="b.id" :class="b.cls" @click="b.go">{{b.label}}</button></div>
+</section>
+
 <!-- ───── 최근 전송 ───── -->
 <div class="rec-scrim" v-if="vRec" @click="recShut" :style="background: {{scrim}}; opacity: {{recO}}"></div>
 <section class="rec-side" id="rec" aria-label="최근 전송" v-if="vRec" :style="transform: translateX({{recX}}px)"><div class="scroll" ref="recPane"><div class="rec" :style="opacity: {{pgO}}; transform: translateY({{pgY}}px)">
@@ -251,6 +309,7 @@
 <script src="stage.js"></script>
 <script src="app.js"></script>
 <script src="settings.js"></script>
+<script src="mini.js"></script>
 <script src="dialog.js"></script>
 </body>
 </html>

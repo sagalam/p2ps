@@ -143,7 +143,7 @@ class App:
         for k in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "all_proxy"):
             env.pop(k, None)
         if not self.procs:
-            self.spawn(["Xvfb", f":{self.display}", "-screen", "0", "1000x700x24"], env)
+            self.spawn(["Xvfb", f":{self.display}", "-screen", "0", "1600x1000x24"], env)
             wait_for("Xvfb", lambda: Path(f"/tmp/.X11-unix/X{self.display}").exists())
             self.spawn(["openbox"], env)
         self.driver = self.spawn(["ip", "netns", "exec", self.ns, "dbus-run-session", "--", "WebKitWebDriver", f"--port={self.port}"], env)
@@ -478,8 +478,10 @@ class Env:
     def check_received(self, app, files):
         for f in files:
             got = app.out / f.name
-            if not got.is_file() or sha(got) != sha(f):
-                raise Fail(f"{f.name}: 받은 파일이 원본과 다름")
+            if not got.is_file():
+                raise Fail(f"{f.name}: 받은 파일이 없음 (있는 것: {[p.name for p in app.out.glob('*')]}, 저장 위치 {app.js('return S.outDir')}, 폴더 {app.js('return S.folder')})")
+            if sha(got) != sha(f):
+                raise Fail(f"{f.name}: 받은 파일이 원본과 다름 ({got.stat().st_size} / {f.stat().st_size} 바이트)")
         self.no_parts(app)
 
     def no_parts(self, app):
@@ -965,6 +967,8 @@ def t_swipe(e):
     if e.old_b:
         return "이번 버전만"
     a, ua = e.a, e.ua
+    ua.click("#tab-send")
+    wait_for("보내기 첫 화면", lambda: ua.view() == "send" and a.js("return !Object.keys(Stage.jobs).length"))
     drag = """const [x0, y, x1] = arguments, el = document.elementFromPoint(x0, y), ev = (t, x) => el.dispatchEvent(new PointerEvent(t, { bubbles: true, cancelable: true, clientX: x, clientY: y, button: 0, pointerId: 1 }));
       ev('pointerdown', x0); for (let i = 1; i <= 5; i++) ev('pointermove', x0 + (x1 - x0) * i / 5); ev('pointerup', x1); el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, detail: 1 }));"""
     for x0, y, x1, want, what in ((300, 300, 400, "recv", "빈 곳"), (500, 312, 420, "send", "동그라미(눌리면 안 됨)"), (460, 26, 560, "recv", "탭"), (300, 300, 315, "recv", "조금만"), (600, 300, 500, "send", "돌아오기")):
@@ -975,7 +979,8 @@ def t_swipe(e):
     push_one(e, a, ua, e.b, e.ub, e.idb, e.files[:1])
     ua.click("#open-rec")
     wait_for("패널", lambda: ua.visible("#rec .rec-row"))
-    expect(a.js("const q = document.querySelector('#rec').getBoundingClientRect(); return q.left > 400 && q.width <= 380"), "옆 패널이 아님")
+    q = a.js("const q = document.querySelector('#rec').getBoundingClientRect(); return [q.left, q.width, innerWidth]")
+    expect(q[0] > 400 and q[1] <= 380.5, f"옆 패널이 아님: {q}")
     n = len(a.state()["recordsOk"]) + len(a.state()["recordsFail"])
     expect(n and a.js("return document.querySelectorAll('.rec-row').length") == n, "목록")
     ua.click("#rec-clear")
@@ -1033,6 +1038,91 @@ def t_startup(e):
     a.invoke("set_prefs", prefs={**p, "tray": False})
     expect(a.state()["prefs"]["startup"] is False, "트레이를 껐는데 시작할 때 켜기가 남음")
     restart(e, a)
+    e.refresh()
+
+
+def window(app):
+    """창의 크기와 자리, 맨 위에 고정, 제목 표시줄."""
+    os.environ["DISPLAY"] = f":{app.display}"
+    # 리눅스의 isAlwaysOnTop()은 늘 false라 창 관리자에게 직접 묻는다
+    ids = sh("xdotool", "search", "--onlyvisible", "--name", "P2PS", check=False).split()
+    top = any("STATE_ABOVE" in sh("xprop", "-id", i, "_NET_WM_STATE", check=False) for i in ids)
+    r = app.wd("POST", app.p("/execute/async"), {"script": """const done = arguments[0], w = window.__TAURI__.window.getCurrentWindow();
+      Promise.all([w.outerPosition(), w.isDecorated()]).then(([p, bar]) => done({ w: innerWidth, h: innerHeight, x: p.x, y: p.y, bar }), (x) => done({ err: String(x) }));""", "args": []})
+    return {**r, "top": top}
+
+
+def t_mini(e):
+    """작은 창: 크기 · 고정 · 끌기 · 기억, 보내고 받기, 전송 중에 바꾸기"""
+    if e.old_b:
+        return "이번 버전만"
+    a, b, ua, ub = e.a, e.b, e.ua, e.ub
+    small = lambda x: (lambda w: w if (w["w"], w["h"]) == (280, 420) else None)(window(x))
+    big = lambda x: (lambda w: w if w["w"] >= 760 and w["bar"] else None)(window(x))
+    was = window(a)
+    e.see_each_other()
+    for x, u in ((a, ua), (b, ub)):
+        u.click("#mini-btn")
+        w = wait_for("작아짐", lambda: small(x))
+        expect(w["top"] and not w["bar"], f"고정 · 제목 표시줄: {w}")
+        wait_for("작은 화면", lambda: u.visible("#mini") and not u.visible("main") and not x.js("return document.documentElement.hasAttribute('data-swap')"))
+    # 둘 다 작은 창으로: 바로 보내기, 티켓(거절 → 허용)
+    push_one(e, a, ua, b, ub, e.idb, e.files[:2])
+    e.clean()
+    t_ticket(e)
+    e.clean()
+    # 눌러서 고르기
+    ua.drop(e.files[0])
+    ua.click(f".mpick[data-id='{e.idb}']")
+    ua.click("#send-go")
+    ub.wait_offer()
+    ub.answer_offer(True)
+    ua.wait_screen("done")
+    ub.wait_screen("done")
+    e.clean()
+    # 전송하는 중에 A는 크게, B도 크게 했다가 다시 작게
+    p = a.invoke("app_info")["prefs"]
+    a.invoke("set_prefs", prefs={**p, "xfer": {**p["xfer"], "limitMbps": 60}})
+    try:
+        ua.drop(e.files[3])
+        ua.push(e.idb)
+        ub.wait_offer()
+        ub.answer_offer(True)
+        ua.wait_screen("transfer")
+        ub.wait_screen("transfer")
+        ua.click("#mini-big")
+        ub.click("#mini-big")
+        w = wait_for("커짐", lambda: big(a))
+        expect((w["w"], w["h"], w["top"]) == (was["w"], was["h"], False), f"큰 창: {was} → {w}")
+        wait_for("B도 커짐", lambda: big(b))
+        ub.click("#mini-btn")
+        wait_for("다시 작아짐", lambda: small(b))
+        expect(ua.screen() == "transfer" and ub.screen() == "transfer", "바꾸는 사이 전송이 끝나 버림 (시험이 너무 빠름)")
+        ua.wait_screen("done")
+        ub.wait_screen("done")
+        e.check_received(b, e.files[3:4])
+    finally:
+        a.invoke("set_prefs", prefs=p)
+    # 압정과 끌기. 진짜 마우스로 빈 곳을 잡아 옮긴다
+    ub.home()
+    ub.click("#mini-pin")
+    wait_for("고정 풀림", lambda: not window(b)["top"] and b.state()["mini"]["pin"] is False)
+    ub.click("#mini-pin")
+    wait_for("다시 고정", lambda: window(b)["top"])
+    w = window(b)
+    os.environ["DISPLAY"] = f":{b.display}"
+    x, y = w["x"] + 140, w["y"] + 320
+    sh("xdotool", "mousemove", x, y, "mousedown", 1, "sleep", 0.2, "mousemove", x - 20, y - 20, "sleep", 0.3, "mousemove", x - 120, y - 90, "sleep", 0.2, "mousemove", x - 200, y - 150, "sleep", 0.3, "mouseup", 1)
+    m = wait_for("끌어서 옮김", lambda: (lambda n: n if n["x"] < w["x"] - 50 and n["y"] < w["y"] - 50 else None)(window(b)), 5)
+    wait_for("자리 기억", lambda: b.state()["mini"]["at"] == [m["x"], m["y"]], 5)
+    expect(ub.view() in ("send", "recv"), "끌었는데 눌림")
+    # 다시 켜도 작은 창, 같은 자리. 크게 하면 처음 크기
+    restart(e, b, fresh=False)
+    w = wait_for("다시 켜도 작은 창", lambda: small(b))
+    expect((w["x"], w["y"], w["top"]) == (m["x"], m["y"], True), f"자리: {m} → {w}")
+    ub.click("#mini-big")
+    wait_for("큰 창", lambda: big(b))
+    expect(b.state()["mini"]["on"] is False, "기억")
     e.refresh()
 
 
@@ -1157,6 +1247,7 @@ def t_trust_ui(e):
     e.ua.click("#tour-again")
     for n in (1, 2, 3):
         e.ua.wait_dialog(f"tour{n}")
+        time.sleep(0.1)  # 버튼이 새 장의 것으로 바뀔 때까지 (한 프레임)
         e.ua.click("#tour-next")
     e.ua.wait_dialog("tour4")
     e.ua.click("#tour-end")

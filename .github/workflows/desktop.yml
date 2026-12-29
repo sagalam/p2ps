@@ -93,3 +93,20 @@ jobs:
           path: dist/
           retention-days: 7
           if-no-files-found: error
+
+      # 리눅스 자동 시험이 볼 수 없는 것: 작은 창, 맨 위에 고정, 단축키, 트레이로 시작. 실패해도 위의 설치 파일은 이미 올라가 있다.
+      - name: 진짜 앱을 켜서 창 확인
+        timeout-minutes: 6
+        shell: pwsh
+        run: |
+          python -m pip install --quiet pillow==12.0.0 websocket-client==1.9.0
+          python tools/win_app.py dist/P2PS-portable.exe shots
+
+      - name: 화면 그림 올리기
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: window-shots-${{ github.sha }}
+          path: shots/
+          retention-days: 7
+          if-no-files-found: ignore
