@@ -48,7 +48,7 @@
         <path :d="d.d" pathLength="100" :opacity="d.o1" stroke="var(--inline)" stroke-width="2" :stroke-dasharray="d.dash"/>
         <path :d="d.dKick" pathLength="100" :opacity="d.o2" stroke="url(#gs)" :stroke-width="d.w2" :stroke-dasharray="d.dash" :style="transition: {{d.go}}"/>
       </g>
-      <g v-if="gf.open"><path :d="gf.area" stroke="none" fill="url(#gs)" :opacity="gf.ao"/><path class="gtop" :d="gf.top" :opacity="gf.go"/><circle class="gend" r="5" v-if="gf.dot" :cx="gf.dx" :cy="gf.dy" :opacity="gf.go"/><g v-if="gf.tip"><path class="ghair" :d="gf.hair"/><circle class="gtip" r="4.5" :cx="gf.tx" :cy="gf.ty"/></g></g>
+      <g v-if="gf.open"><path class="gwire" v-if="gf.wired" :d="gf.wd" :opacity="gf.wo"/><path :d="gf.area" stroke="none" fill="url(#gs)" :opacity="gf.ao"/><path class="gtop" :d="gf.top" :opacity="gf.go"/><circle class="gend" r="5" v-if="gf.dot" :cx="gf.dx" :cy="gf.dy" :opacity="gf.go"/><g v-if="gf.tip"><path class="ghair" :d="gf.hair"/><circle class="gtip" r="4.5" :cx="gf.tx" :cy="gf.ty"/></g></g>
     </svg>
     <div class="layer" v-if="vPick">
       <h1 class="sr">누구에게 보낼까요?</h1>
@@ -84,7 +84,7 @@
       <div class="cap" :style="left: {{L.bl}}px; top: {{L.name}}px; opacity: {{moveO}}"><b>{{peer}}</b><small>{{peerSub}}</small></div>
       <div class="layer" v-if="vMid">
         <div class="big" id="send-big" role="status" :style="left: {{L.mx}}px; top: {{bigY}}px; width: {{L.mw}}px; opacity: {{midO}}">{{big}}</div>
-        <div class="mid" :style="left: {{L.mx}}px; top: {{L.small}}px; width: {{L.mw}}px; opacity: {{midO}}"><span id="send-small">{{small}}</span><small v-if="note">{{note}}</small><button type="button" :class="endCls" id="send-end" @click="end">{{endText}}</button></div>
+        <div class="mid" :style="left: {{L.mx}}px; top: {{smallY}}px; width: {{L.mw}}px; opacity: {{midO}}" @pointermove="wireHold" @pointerleave="wireOut"><span id="send-small" :style="opacity: {{gf.small}}">{{small}}</span><small v-if="note">{{note}}</small><button type="button" :class="endCls" id="send-end" @click="end">{{endText}}</button></div>
       </div>
     </div>
   </section>
@@ -97,7 +97,7 @@
       <path :d="r.left.d" pathLength="100" stroke="url(#gr)" stroke-width="3" :stroke-dasharray="r.left.dash" :opacity="r.left.o"/><path :d="r.right.d" pathLength="100" stroke="url(#gr)" stroke-width="3" :stroke-dasharray="r.right.dash" :opacity="r.right.o"/>
       <path :d="r.top.d" pathLength="100" stroke="url(#gr)" stroke-width="2.5" :stroke-dasharray="r.top.dash" :opacity="r.top.o"/><path :d="r.bottom.d" pathLength="100" stroke="url(#gr)" stroke-width="2.5" :stroke-dasharray="r.bottom.dash" :opacity="r.bottom.o"/>
       <path :d="r.go.d" pathLength="100" stroke="url(#gr)" stroke-width="4" :stroke-dasharray="r.go.dash" :opacity="r.go.o" :style="transition: {{r.go.move}}"/>
-      <g v-if="gf.open"><path :d="gf.area" stroke="none" fill="url(#gr)" :opacity="gf.ao"/><path class="gtop" :d="gf.top" :opacity="gf.go"/><circle class="gend" r="5" v-if="gf.dot" :cx="gf.dx" :cy="gf.dy" :opacity="gf.go"/><g v-if="gf.tip"><path class="ghair" :d="gf.hair"/><circle class="gtip" r="4.5" :cx="gf.tx" :cy="gf.ty"/></g></g>
+      <g v-if="gf.open"><path class="gwire" v-if="gf.wired" :d="gf.wd" :opacity="gf.wo"/><path :d="gf.area" stroke="none" fill="url(#gr)" :opacity="gf.ao"/><path class="gtop" :d="gf.top" :opacity="gf.go"/><circle class="gend" r="5" v-if="gf.dot" :cx="gf.dx" :cy="gf.dy" :opacity="gf.go"/><g v-if="gf.tip"><path class="ghair" :d="gf.hair"/><circle class="gtip" r="4.5" :cx="gf.tx" :cy="gf.ty"/></g></g>
     </svg>
     <div class="node blue" aria-hidden="true" :style="left: {{r.lx}}px; top: {{L.dotY}}px; opacity: {{r.io}}"><span class="fill" :style="transform: scale({{r.fill}})"></span><svg class="ic i38" viewBox="0 0 24 24"><path :d="from.icon"/></svg></div>
     <button type="button" class="orb" id="recv-orb" @click="tapRecv" :aria-label="r.label" :style="left: {{r.nx}}px; top: {{r.ny}}px; width: {{r.ns}}px; height: {{r.ns}}px; border-color: {{r.nring}}; color: {{r.nfg}}"><span class="fill teal" :style="transform: scale({{r.rfill}})"></span><svg class="ic i38" viewBox="0 0 24 24" aria-hidden="true"><path :d="dnBox" :opacity="dnO"/><path :d="dnBase" :opacity="dnO"/><path :d="dnIcon" :opacity="dnIconO"/><path :d="dnArrow" :opacity="dnFly"/></svg></button>
@@ -122,7 +122,7 @@
     </div>
     <div class="layer" v-if="r.vMid">
       <div class="big" id="recv-big" role="status" :style="left: {{L.mx}}px; top: {{bigY}}px; width: {{L.mw}}px; opacity: {{r.goO}}">{{gotBig}}</div>
-      <div class="mid" :style="left: {{L.mx}}px; top: {{L.small}}px; width: {{L.mw}}px; opacity: {{r.goO}}"><span id="recv-small">{{small}}</span><small v-if="note">{{note}}</small><div class="row"><button type="button" class="b line" id="recv-folder" v-if="r.done" @click="on.folder">폴더 열기</button><button type="button" :class="gotCls" id="recv-end" @click="gotGo">{{gotEnd}}</button></div></div>
+      <div class="mid" :style="left: {{L.mx}}px; top: {{smallY}}px; width: {{L.mw}}px; opacity: {{r.goO}}" @pointermove="wireHold" @pointerleave="wireOut"><span id="recv-small" :style="opacity: {{gf.small}}">{{small}}</span><small v-if="note">{{note}}</small><div class="row"><button type="button" class="b line" id="recv-folder" v-if="r.done" @click="on.folder">폴더 열기</button><button type="button" :class="gotCls" id="recv-end" @click="gotGo">{{gotEnd}}</button></div></div>
     </div>
   </section>
 
@@ -154,7 +154,8 @@
   <div class="layer up" v-if="gf.on">
     <button type="button" class="wire" id="wire" @pointermove="wireMove" @pointerleave="wireOut" @click="wireTap" :aria-pressed="gf.pin" aria-label="속도 그래프 보기" :style="left: {{gf.wx}}px; top: {{gf.wy}}px; width: {{gf.ww}}px; height: {{gf.wh}}px"></button>
     <span class="gmax" id="graph-max" v-if="gf.open" :style="right: {{gf.maxX}}px; top: {{gf.maxY}}px; opacity: {{gf.maxO}}">{{gf.max}}</span>
-    <span class="gval" id="graph-tip" v-if="gf.tip" :style="left: {{gf.tx}}px; top: {{gf.ly}}px">{{gf.text}}</span>
+    <span class="gval" id="graph-tip" v-if="gf.tip" :style="left: {{gf.lx}}px; top: {{gf.ly}}px">{{gf.text}}</span>
+    <div class="gstats" id="graph-stats" v-if="gf.stats" :style="left: {{L.mx}}px; top: {{L.small}}px; width: {{L.mw}}px; opacity: {{gf.so}}"><div v-for="x in gf.rows" v-key="i"><b>{{x.big}}</b><small><i v-if="x.key"></i>{{x.small}}</small></div></div>
   </div>
 
   <!-- ───── 실패 · 안 받음 · 일부 손상 ───── -->

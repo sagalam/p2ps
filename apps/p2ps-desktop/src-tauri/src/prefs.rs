@@ -131,7 +131,13 @@ impl Prefs {
             }
         }
         self.look.send.clear();
-        old
+        // (v0.7.3) 전에는 CUBIC이 기본값이라, 저장된 CUBIC은 고른 것이 아니라 그대로 둔 것으로 본다.
+        let cc = !self.xfer.cc_moved;
+        if cc && self.xfer.cc == Cc::Cubic {
+            self.xfer.cc = Cc::Auto;
+        }
+        self.xfer.cc_moved = true;
+        old || cc
     }
 }
 
@@ -163,7 +169,9 @@ impl Default for Notify {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "kebab-case")]
 pub enum Cc {
+    /// (v0.7.3) 같은 PC로 보낸 지난 전송을 보고 CUBIC과 BBR3 가운데 고른다 ([`crate::autocc`]).
     #[default]
+    Auto,
     Cubic,
     Bbr3,
     NewReno,
@@ -172,10 +180,16 @@ pub enum Cc {
 impl Cc {
     pub fn label(self) -> &'static str {
         match self {
+            Cc::Auto => "혼잡 제어 자동",
             Cc::Cubic => "CUBIC",
             Cc::Bbr3 => "BBR3",
             Cc::NewReno => "NewReno",
         }
+    }
+
+    /// 아직 고를 근거가 없는 "자동"은 CUBIC.
+    pub fn or_cubic(self) -> Self {
+        if self == Cc::Auto { Cc::Cubic } else { self }
     }
 }
 
@@ -316,6 +330,9 @@ impl NetPref {
 #[serde(rename_all = "camelCase", default)]
 pub struct Xfer {
     pub cc: Cc,
+    /// (v0.7.3) 옛 기본값 CUBIC을 "자동"으로 옮겼는지. 옮긴 뒤에 직접 고른 CUBIC은 그대로 둔다.
+    #[serde(default)]
+    pub cc_moved: bool,
     pub window: Win,
     /// 보내는 속도 상한 (Mbps). 0 = 제한 없음.
     pub limit_mbps: u32,
@@ -340,7 +357,8 @@ pub struct Xfer {
 impl Default for Xfer {
     fn default() -> Self {
         Self {
-            cc: Cc::Cubic,
+            cc: Cc::Auto,
+            cc_moved: true,
             window: Win::Default,
             limit_mbps: 0,
             quic_log: true,
@@ -393,7 +411,7 @@ impl Xfer {
             b = b.stream_receive_window(VarInt::from_u32(stream)).send_window(send);
         }
         let f: Arc<dyn ControllerFactory + Send + Sync> = match self.cc {
-            Cc::Cubic => Arc::new(CubicConfig::default()),
+            Cc::Auto | Cc::Cubic => Arc::new(CubicConfig::default()),
             Cc::Bbr3 => Arc::new(Bbr3Config::default()),
             Cc::NewReno => Arc::new(NewRenoConfig::default()),
         };
@@ -526,6 +544,24 @@ mod tests {
         }
     }
 
+    /// (v0.7.3) 옛 기본값 CUBIC은 한 번만 "자동"으로. 직접 고른 BBR3와, 옮긴 뒤에 고른 CUBIC은 그대로.
+    #[test]
+    fn old_default_congestion_control_becomes_auto() {
+        let read = |t: &str| serde_json::from_str::<Prefs>(t).unwrap();
+        let mut p = read(r#"{"xfer":{"cc":"cubic"}}"#);
+        assert!(p.migrate() && !p.migrate());
+        assert_eq!(p.xfer.cc, Cc::Auto);
+        let mut p = read(r#"{"xfer":{"cc":"bbr3"}}"#);
+        p.migrate();
+        assert_eq!(p.xfer.cc, Cc::Bbr3);
+        p.xfer.cc = Cc::Cubic;
+        let mut again = sanitize(read(&serde_json::to_string(&p).unwrap()));
+        assert!(!again.migrate());
+        assert_eq!(again.xfer.cc, Cc::Cubic, "직접 고른 CUBIC");
+        assert_eq!((Xfer::default().cc, Cc::Auto.or_cubic(), Cc::Bbr3.or_cubic()), (Cc::Auto, Cc::Cubic, Cc::Bbr3));
+        assert!(Xfer::default().label().starts_with("혼잡 제어 자동 · "));
+    }
+
     /// (v0.6.3-1) 화면(app.js)이 보내는 글자 그대로 읽고, 보통이 아닐 때만 전송 방식 줄에 붙는다.
     #[test]
     fn developer_options() {
@@ -551,12 +587,12 @@ mod tests {
         let tail = " · 마무리 끝에서 한꺼번에 · 출처 표시 만들 때";
         assert_eq!(x.label(), format!("BBR3 · 창 크게 · 상한 50 Mbps · 압축 자동{tail}"));
         assert_eq!(x.limit_bytes_per_sec(), 6_250_000);
-        assert_eq!(Xfer::default().label(), format!("CUBIC · 창 기본 · 상한 없음 · 압축 자동{tail}"));
-        assert_eq!(Xfer { compress: false, ..Default::default() }.label(), format!("CUBIC · 창 기본 · 상한 없음 · 압축 끔{tail}"));
-        assert_eq!(Xfer { codec: CodecPref::Lz4, ..Default::default() }.label(), format!("CUBIC · 창 기본 · 상한 없음 · 압축 lz4 고정{tail}"));
+        assert_eq!(Xfer::default().label(), format!("혼잡 제어 자동 · 창 기본 · 상한 없음 · 압축 자동{tail}"));
+        assert_eq!(Xfer { compress: false, ..Default::default() }.label(), format!("혼잡 제어 자동 · 창 기본 · 상한 없음 · 압축 끔{tail}"));
+        assert_eq!(Xfer { codec: CodecPref::Lz4, ..Default::default() }.label(), format!("혼잡 제어 자동 · 창 기본 · 상한 없음 · 압축 lz4 고정{tail}"));
         assert_eq!(
             Xfer { finish: FinishPref::Early, motw: MotwPref::Done, ..Default::default() }.label(),
-            "CUBIC · 창 기본 · 상한 없음 · 압축 자동 · 마무리 받는 즉시 · 출처 표시 다 받았을 때"
+            "혼잡 제어 자동 · 창 기본 · 상한 없음 · 압축 자동 · 마무리 받는 즉시 · 출처 표시 다 받았을 때"
         );
         let _ = x.transport();
         let p = sanitize(Prefs { trust_days: 3, ..Default::default() });

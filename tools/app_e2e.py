@@ -1179,6 +1179,11 @@ def t_look(e):
             flat = u.text("#graph-max")
             x.js(point, "pointermove", 0.08)
             wait_for("그래프", lambda: x.js("return Stage.k.gv") == 1 and "최고" in u.text("#graph-max") and "MB/s" in u.text("#graph-tip"), 5)
+            # (v0.7.3) 기기에서 떨어진 자리에서, 0이 아닌 속도로 시작한다. 아래에 속도 · 회선 · 시간 · 양
+            x0, y0 = x.js("const m = /^M([\\d.]+) ([\\d.]+)/.exec(Stage.graph().d); return [m[1] - (Stage.L.a + 44), Stage.L.mid - m[2]]")
+            expect(x0 > 20 and y0 > 5, f"그래프 시작 자리: 기기에서 {x0}px, 높이 {y0}px")
+            t = u.text("#graph-stats")
+            expect(all(w in t for w in ("MB/s", "Mbps", "회선", "압축", "지남", "중")), f"자세한 정보: {t!r}")
             x.js(point, "pointerleave", 0.08)
             wait_for("닫힘", lambda: x.js("return Stage.k.gv") == 0 and not u.visible("#graph-max"), 5)
             expect(not flat, "올리기 전부터 그래프")
@@ -1187,7 +1192,10 @@ def t_look(e):
         ub.wait_screen("done")
         expect(a.js("return Stage.k.gv") == 1 and ua.visible("#graph-max"), "눌러 둔 그래프가 완료 화면에서 사라짐")
         a.shot("look-graph")
+        t = ua.text("#graph-stats")
+        expect("평균" in t and "확인까지" in t and "지남" not in t and a.js("return document.querySelectorAll('#graph-stats > div').length") == 4, f"완료 화면의 숫자: {t!r}")
         e.check_received(b, e.files[3:4])
+        expect(a.invoke("get_records")["recordsOk"][0]["cc"] == "cubic", "자동은 CUBIC으로 시작")
         ua.click("#send-end")
         wait_for("첫 화면", lambda: ua.view() == "send" and a.js("return !Stage.wire.pin && Stage.k.gv === 0"))
     finally:

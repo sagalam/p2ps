@@ -23,6 +23,7 @@ use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::connect::{self, Fail};
+use crate::prefs::Cc;
 use crate::records::{self, PathStep, Peer, RecFile, Record};
 use crate::slog::SessionLog;
 use crate::state::{self, App, Role};
@@ -718,6 +719,7 @@ fn record_success(app: &AppHandle, id: u64, role: Role, report: &Report, mb_per_
         quic: draft.quic.summary(),
         compress: report.compress.clone().filter(|_| !report.declined),
         split: report.breakdown().filter(|_| !report.declined).map(|(a, b)| [a.as_secs_f64(), b.as_secs_f64()]),
+        cc: draft.cc,
     };
     let rid = st.push_record(r);
     if ok && let Some(old) = draft.resend_of {
@@ -768,6 +770,7 @@ fn record_failure(app: &AppHandle, id: u64, role: Role, reason: &str, detail: Op
         quic: draft.quic.summary(),
         compress: None,
         split: None,
+        cc: draft.cc,
     };
     st.push_record(r);
 }
@@ -794,7 +797,7 @@ struct PushingEv {
 }
 
 /// 밀어 보내기: 받는 기기에 바로 연결한다 (주변 기기·신뢰하는 기기). 실패 이유는 화면에 그대로 보인다.
-async fn push_connect(app: &AppHandle, id: u64, ep: &Endpoint, target_hex: &str, log: &SessionLog) -> Result<Connection, String> {
+async fn push_connect(app: &AppHandle, id: u64, ep: &Endpoint, target_hex: &str, log: &SessionLog) -> Result<(Connection, Cc), String> {
     let st = app.state::<App>();
     let target: iroh::EndpointId = target_hex.parse().map_err(|_| "기기 ID가 올바르지 않아요.".to_string())?;
     let addrs = st.nearby.addrs_of(&target);
@@ -814,8 +817,14 @@ async fn push_connect(app: &AppHandle, id: u64, ep: &Endpoint, target_hex: &str,
         st.nearby.open_interfaces()
     ));
     emit(app, "send:pushing", PushingEv { id, handle: state::handle(&name, target_hex), code, trusted: trusted.is_some() });
-    match tokio::time::timeout(Duration::from_secs(25), crate::prefs::connect(app, ep, addr, p2ps_core::ALPN_PUSH)).await {
-        Ok(Ok(c)) => Ok(c),
+    let mut x = crate::prefs::xfer(app);
+    if x.cc == Cc::Auto {
+        let (cc, why) = crate::autocc::choose(&st.ui.lock().expect("ui lock").records_ok, target_hex, chrono::Local::now().naive_local());
+        log.line(&format!("혼잡 제어 자동 → {} ({why})", cc.label()));
+        x.cc = cc;
+    }
+    match tokio::time::timeout(Duration::from_secs(25), crate::prefs::connect_with(ep, addr, p2ps_core::ALPN_PUSH, x)).await {
+        Ok(Ok(c)) => Ok((c, x.cc)),
         Ok(Err(e)) => {
             log.line(&format!("연결 오류 원문: {e:#}"));
             Err(connect::message((&e).into(), st.mode, true))
@@ -875,16 +884,17 @@ pub async fn send_body(
 
     loop {
         // 티켓으로 들어오는 연결(끌어 받기) 또는 화면에서 고른 받는 기기(밀어 보내기)를 기다린다.
-        let (conn, pushed) = tokio::select! {
+        let (conn, pushed, cc) = tokio::select! {
             c = rx.recv() => {
                 let Some(c) = c else { bail!("연결을 기다리다 멈췄어요") };
-                (c, false)
+                // 상대가 연결해 왔다: 설정이 자동이면 CUBIC으로 받았다 (Xfer::transport)
+                (c, false, crate::prefs::xfer(&app).cc.or_cubic())
             }
             t = push_rx.recv() => {
                 let Some(target) = t else { continue };
                 st.with(id, |s| s.pushing = true);
                 match push_connect(&app, id, &ep, &target, &log).await {
-                    Ok(c) => (c, true),
+                    Ok((c, cc)) => (c, true, cc),
                     Err(reason) => {
                         log.line(&format!("밀어 보내기 실패: {reason}"));
                         st.with(id, |s| s.pushing = false);
@@ -937,6 +947,7 @@ pub async fn send_body(
         st.with(id, |s| {
             s.draft.started = Some(records::now_full());
             s.draft.method = Some(method);
+            s.draft.cc = Some(cc);
             s.draft.peer = Some(peer);
             s.draft.files = rec_files;
             s.draft.total = total;

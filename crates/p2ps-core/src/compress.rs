@@ -57,6 +57,9 @@ pub const WORTH_PERCENT: usize = 95;
 /// 코덱 속도 재기에 쓰는 조각 크기와 개수 (파일 처음 · 1/3 · 2/3).
 pub const PROBE_BYTES: usize = 128 * 1024;
 pub const PROBE_SPOTS: usize = 3;
+/// (v0.7.3) 재기 전에 살짝 떠볼 자리 수. 이 가운데 **줄어드는** 조각 [`PROBE_SPOTS`]개로 코덱을 잰다 ([`pick_samples`]).
+/// 세 곳만 보면 사진 많은 폴더에서 세 곳이 모두 사진에 걸려, 뒤의 문서까지 lz4로만 갔다 (12/29 측정).
+pub const SCOUT_SPOTS: usize = 12;
 
 /// 이보다 작은 전송은 코덱 속도를 재지 않는다 (재는 시간이 전송보다 길 수 있음).
 pub const PROBE_MIN_TOTAL: u64 = 1024 * 1024;
@@ -657,15 +660,26 @@ pub fn probe(samples: &[Vec<u8>], ladder: &[Codec]) -> Probe {
     p
 }
 
-/// 전체 데이터에서 균등한 위치 세 군데를 고른다: `(파일 번호, 시작 위치, 길이)`.
+/// (v0.7.3) 떠본 조각들에서 코덱을 잴 조각을 고른다: zstd 1로 줄여 봐서 줄어드는 것만, 앞·가운데·뒤에서 최대 [`PROBE_SPOTS`]개.
+///
+/// 안 줄어드는 청크는 어떤 코덱을 골라도 원본으로 나간다. 그래서 코덱을 고를 때는 줄어드는 데이터만 봐야 한다 — 섞어서 평균을
+/// 내면 모든 코덱의 압축률이 1에 가까워져 가벼운 쪽만 고른다. 하나도 안 줄면 고르게 세 개.
+pub fn pick_samples(mut all: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+    let good: Vec<usize> = (0..all.len()).filter(|&i| worth_it(all[i].len(), Codec::Zstd(1).compress(&all[i]).len())).collect();
+    let from: Vec<usize> = if good.is_empty() { (0..all.len()).collect() } else { good };
+    let n = from.len().min(PROBE_SPOTS);
+    (0..n).map(|k| std::mem::take(&mut all[from[k * from.len() / n]])).collect()
+}
+
+/// 전체 데이터에서 균등한 위치 [`SCOUT_SPOTS`]군데를 고른다: `(파일 번호, 시작 위치, 길이)`.
 pub fn probe_spots(sizes: &[u64]) -> Vec<(usize, u64, usize)> {
     let total: u64 = sizes.iter().sum();
     if total == 0 {
         return vec![];
     }
     let mut out = Vec::new();
-    for k in 0..PROBE_SPOTS as u64 {
-        let mut at = total * k / PROBE_SPOTS as u64;
+    for k in 0..SCOUT_SPOTS as u64 {
+        let mut at = total * k / SCOUT_SPOTS as u64;
         for (i, &s) in sizes.iter().enumerate() {
             if at < s {
                 let start = at.min(s.saturating_sub(PROBE_BYTES as u64));
@@ -708,6 +722,11 @@ const RAW_STREAK: u32 = 4;
 /// (v0.6.0) 스트림 문맥의 레벨을 바꾸면 문맥이 끊겨 압축률이 1.4~3.5% 떨어진다(설계 §12.1). 그래서 다른 레벨이
 /// 점수가 5% 넘게 높고, **두 판단 구간 연달아** 같은 답일 때만 바꾼다. 실제 바꾸기는 작업자가 묶음 경계에서 한다.
 const LEVEL_GAIN: f64 = 1.05;
+/// (v0.7.3) 다시 재기: 재 본 압축률이 모두 [`MISSED_BELOW`]배 아래("안 줄어드는 데이터")인데 실제 청크가 [`MISSED_ABOVE`]배
+/// 넘게 줄면 재기가 빗나간 것 → 그 청크로 다시 잰다. 한 전송에 [`REPROBE_MAX`]번까지.
+const MISSED_BELOW: f64 = 1.15;
+const MISSED_ABOVE: f64 = 1.3;
+const REPROBE_MAX: u32 = 3;
 /// (v0.6.0) 처음 회선 추정이 이 이하(2 Mbps)면 코덱 속도를 재기 전에도 사다리 맨 끝(가장 센 칸)으로 시작한다.
 const SLOW_START_BPS: f64 = 2e6 / 8.0;
 /// (v0.6.0) 문맥 보너스(실제 스트림 압축률 ÷ 청크마다 따로 잰 압축률)의 범위.
@@ -1021,6 +1040,9 @@ pub struct Ctrl {
     switches: u32,
     /// (v0.6.3, ③) 스트림 코덱을 다시 바꾸지 않을 남은 판단 구간 수.
     hold: u32,
+    /// (v0.7.3) 재기가 빗나가서 다시 재야 하는지, 지금까지 다시 잰 횟수.
+    missed: bool,
+    reprobes: u32,
 }
 
 /// 회선 추정 기억용으로 모아 두는 구간 수 상한 (아주 긴 전송).
@@ -1072,6 +1094,8 @@ impl Ctrl {
             born: Instant::now(),
             switches: 0,
             hold: 0,
+            missed: false,
+            reprobes: 0,
         }
     }
 
@@ -1274,6 +1298,25 @@ impl Ctrl {
         }
     }
 
+    /// (v0.7.3) 재기가 빗나갔으면 한 번만 `true`: 부른 작업자가 지금 청크로 다시 재서 [`Ctrl::reprobe`]에 넣는다.
+    pub fn take_missed(&mut self) -> bool {
+        std::mem::take(&mut self.missed)
+    }
+
+    /// (v0.7.3) 다시 잰 값으로 바꾼다. 배운 문맥 보너스는 옛 재기 값에 대한 배수라 같이 버린다.
+    pub fn reprobe(&mut self, p: Probe) {
+        if p.rat.len() != self.ladder.len() || self.probe.is_none() {
+            return;
+        }
+        self.bonus.fill(1.0);
+        self.bonus_seen.fill(false);
+        self.pending = None;
+        self.probe = Some(p);
+        self.apply_peer_dec();
+        self.note_probe();
+        self.move_to(self.best(self.link), "다시 재기");
+    }
+
     /// (v0.6.3, ⑤) 코덱 재기 결과 한 줄 (작업자 1개 압축 속도 · 압축률). 로그만 보고 고른 이유를 다시 계산하려고.
     fn note_probe(&mut self) {
         let Some(p) = self.probe.as_ref() else { return };
@@ -1425,8 +1468,15 @@ impl Ctrl {
             let sp = self.probe.as_ref().map_or(1.0, |p| p.sp_c[j]);
             let f = ((orig as f64 / comp_secs) / sp).clamp(0.05, 4.0);
             self.cpu_f = 0.7 * self.cpu_f + 0.3 * f;
-            if compressed > 0 {
+            // (v0.7.3) 안 줄어든 청크로는 배우지 않는다. 어느 코덱이든 안 줄어드는 데이터라 코덱을 견줄 근거가 안 되는데,
+            // 배우면 지금 칸(대개 zstd)의 압축률만 깎여 뒤에 문서가 나와도 lz4가 나아 보였다.
+            if compressed > 0 && worth_it(orig, compressed) {
                 let got = orig as f64 / compressed as f64;
+                let flat = self.probe.as_ref().is_some_and(|p| p.rat.iter().all(|r| *r < MISSED_BELOW));
+                if flat && got >= MISSED_ABOVE && self.reprobes < REPROBE_MAX {
+                    self.missed = true;
+                    self.reprobes += 1;
+                }
                 if tried.is_stream() {
                     // 스트림 칸은 탐색 값을 그대로 두고 "문맥 보너스"를 배운다 (v0.6.1: 칸마다 따로, 안 써 본 칸은 레벨 차이로 추정).
                     let rat = self.probe.as_ref().map_or(1.0, |p| p.rat[j]);
@@ -1636,6 +1686,44 @@ mod tests {
         assert!(!worth_it(n.len(), Codec::Lz4.compress(&n).len()));
     }
 
+    /// (v0.7.3) 코덱은 줄어드는 조각으로만 잰다. 하나도 안 줄면 고르게 세 개.
+    #[test]
+    fn samples_are_the_shrinking_ones() {
+        let (t, n) = (text(PROBE_BYTES), noise(PROBE_BYTES));
+        let mut v = vec![n.clone(); SCOUT_SPOTS];
+        v[7] = t.clone();
+        assert_eq!(pick_samples(v), vec![t.clone()], "열두 곳 중 하나만 문서");
+        assert_eq!(pick_samples(vec![n.clone(); SCOUT_SPOTS]).len(), PROBE_SPOTS);
+        assert_eq!(pick_samples(vec![t.clone(); SCOUT_SPOTS]).len(), PROBE_SPOTS);
+        assert_eq!(pick_samples(vec![t.clone()]), vec![t]);
+        assert!(pick_samples(vec![]).is_empty());
+    }
+
+    /// (v0.7.3) 떠본 곳이 모두 사진이었는데 문서가 나오면 다시 재서 lz4에 갇히지 않는다. 안 줄어든 청크는 가르치지 않는다.
+    #[test]
+    fn a_missed_probe_is_measured_again() {
+        let caps = vec![CAP_LZ4.into(), CAP_ZSTD.into(), CAP_ZSTD_STREAM.into()];
+        let ladder = ladder_for(Mode::Auto, &caps);
+        let n = ladder.len();
+        let sp_c = vec![2e9, 400e6, 200e6, 100e6, 60e6, 15e6, 3e6];
+        let of = |rat: Vec<f64>| Probe { sp_c: sp_c.clone(), sp_d: vec![1e9; n], rat, millis: 1.0 };
+        let mut c = Ctrl::new(Mode::Auto, ladder.clone(), 4, 9e6);
+        c.set_probe(of(vec![1.0; n]));
+        assert_eq!(c.pick(), Codec::Lz4, "재기로는 다 같아 보임");
+        let mib = 1 << 20;
+        for _ in 0..40 {
+            c.observe(Codec::Lz4, Codec::Raw, mib, mib, mib, 0.001, 0.0, 0.1, || None);
+        }
+        assert!(!c.take_missed() && !c.bonus_seen.iter().any(|b| *b), "안 줄어든 청크로는 배우지 않음");
+        c.observe(Codec::Lz4, Codec::Lz4, mib, mib / 3, mib / 3, 0.001, 0.0, 0.1, || None);
+        assert!(c.take_missed());
+        assert!(!c.take_missed(), "한 번만");
+        c.reprobe(of(vec![3.0, 4.5, 5.0, 5.6, 6.0, 6.2, 6.6]));
+        assert!(matches!(c.pick(), Codec::ZstdStream(l) if l >= 3), "{:?}", c.pick());
+        c.observe(c.pick(), c.pick(), mib, mib / 6, mib / 6, 0.01, 0.0, 0.1, || None);
+        assert!(!c.take_missed(), "제대로 잰 뒤에는 다시 안 잼");
+    }
+
     /// 문서 §8: 작은 데이터가 크게 풀리려 해도 원본 길이에서 멈춘다.
     #[test]
     fn bombs_stop_at_chunk_length() {
@@ -1687,7 +1775,7 @@ mod tests {
         assert!(probe_spots(&[0, 0]).is_empty());
         assert_eq!(probe_spots(&[1000]), vec![(0, 0, 1000)], "작은 파일은 한 번만");
         let s = probe_spots(&[10 << 20]);
-        assert_eq!(s.len(), 3);
+        assert_eq!(s.len(), SCOUT_SPOTS);
         assert_eq!(s[0], (0, 0, PROBE_BYTES));
         assert!(s.iter().all(|&(_, st, len)| st + len as u64 <= 10 << 20));
         // 첫 조각은 데이터 맨 앞(작은 첫 파일), 나머지는 큰 파일 안에서

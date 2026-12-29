@@ -16,14 +16,14 @@ const MODES = [[false, '받을 때 묻기'], [true, '바로 받기']];
 const KINDS = [['incoming', '파일이 왔을 때'], ['request', '연결 요청'], ['trust', '신뢰 신청'], ['done', '전송이 끝났을 때'], ['failed', '전송이 실패했을 때']];
 const NETS = [['normal', '보통'], ['relay-only', '중계 서버만'], ['local-only', '같은 네트워크만']];
 const CODECS = [['auto', '자동'], ['lz4', 'lz4'], ['zstd1', 'zstd 1'], ['zstd3', 'zstd 3'], ['zstd9', 'zstd 9'], ['zstd19', 'zstd 19'], ['zstd-stream9', 'zstd 스트림 9'], ['zstd-stream19', 'zstd 스트림 19']];
-const CCS = [['cubic', 'CUBIC'], ['bbr3', 'BBR3'], ['new-reno', 'NewReno']];
+const CCS = [['auto', '자동'], ['cubic', 'CUBIC'], ['bbr3', 'BBR3'], ['new-reno', 'NewReno']];
 const WINDOWS = [['default', '기본'], ['large', '크게'], ['huge', '아주 크게']];
 const LIMITS = [0, 200, 100, 50, 20, 10, 5].map((n) => [n, n ? `${n} Mbps` : '제한 없음']);
 const FINISH = [['end', '끝에서 한꺼번에'], ['early', '받는 즉시']];
 const MOTW = [['create', '임시 파일을 만들 때'], ['done', '다 받았을 때']];
 /** 기기 색으로 고를 수 있는 것. 배경과의 대비는 화면이 맞춘다. */
 const FACES = [['#7f9cd0', '파랑'], ['#58ada5', '청록'], ['#6fa877', '초록'], ['#c9a24e', '노랑'], ['#d0885a', '주황'], ['#cf6f78', '빨강'], ['#c07aa8', '분홍'], ['#9a83cf', '보라']];
-const XFER_DEFAULT = { cc: 'cubic', window: 'default', limitMbps: 0, quicLog: true, compress: true, codec: 'auto', finish: 'end', motw: 'create', net: 'normal', lanXz: false, noBcj: false, noFastSwitch: false };
+const XFER_DEFAULT = { cc: 'auto', ccMoved: true, window: 'default', limitMbps: 0, quicLog: true, compress: true, codec: 'auto', finish: 'end', motw: 'create', net: 'normal', lanXz: false, noBcj: false, noFastSwitch: false };
 const nameIn = (list, v) => (list.find((x) => x[0] === v) || list[0])[1];
 
 const Settings = {
@@ -289,7 +289,7 @@ const Settings = {
     const best = Math.max(0, ...S.bench.map((r) => r.mbps)), off = !list.length || S.benchRunning, short = (s) => s.replace('창 ', '');
     return {
       menus: [this.menu('bt', b.target, list.length ? list : [['', '고를 수 있는 PC가 없어요']], (v) => { b.target = v; }, off), this.menu('bs', b.size, [[104857600, '100 MB'], [314572800, '300 MB'], [1073741824, '1 GB']], (v) => { b.size = v; }, S.benchRunning), this.menu('bl', b.secs, [[10, '최대 10초'], [20, '최대 20초'], [60, '최대 60초']], (v) => { b.secs = v; }, S.benchRunning)],
-      off, running: S.benchRunning, live: b.live, one: () => { if (!off) this.runBench([null]); }, all: () => { if (!off) this.runBench(CCS.map((c) => c[0])); }, stop: () => { b.stop = true; invoke('bench_cancel'); },
+      off, running: S.benchRunning, live: b.live, one: () => { if (!off) this.runBench([null]); }, all: () => { if (!off) this.runBench(CCS.slice(1).map((c) => c[0])); }, stop: () => { b.stop = true; invoke('bench_cancel'); },
       rows: S.bench.map((r, i) => ({ i, best: r.mbps === best && best > 0, mbps: fmtMbps(r.mbps), cc: r.cc, sub: `RTT ${r.rttMs.toFixed(1)} ms(최소 ${r.rttMinMs.toFixed(1)}) · 손실 ${r.lossPct.toFixed(2)}% · ${PATHS[r.path] || r.path} · 창 ${short(r.window)}/${short(r.peerWindow)}${r.limitMbps ? ` · 상한 ${r.limitMbps} Mbps` : ''} · ${hb(r.bytes)}`, who: `${r.peer} · ${(r.at || '').slice(5, 16)}` })),
       clear: S.bench.length ? async () => { await invoke('bench_clear'); S.bench = []; Stage.run(); } : null,
     };

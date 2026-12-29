@@ -26,7 +26,7 @@ cargo build --release -p p2ps-cli
 앱 자동 시험(`app_e2e.py`)은 따로 더 필요해요 (Python 3.12 이상):
 ```bash
 apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev libssl-dev pkg-config \
-  webkit2gtk-driver xvfb openbox dbus-x11 iproute2
+  webkit2gtk-driver xvfb openbox dbus-x11 iproute2 xdotool x11-utils
 cargo build -p p2ps-desktop && sudo -E python3 -I tools/app_e2e.py
 ```
 시험 세트는 저장소에 없어요(용량). `testset/out/<세트 이름>/` 아래 파일을 두고 `ROOT=`로 가리켜요.

@@ -25,7 +25,7 @@ use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
@@ -828,8 +828,8 @@ async fn send_inner(conn: &Connection, files: Arc<Vec<LocalFile>>, progress: Arc
     let bcj_on = compressing && peer.caps.iter().any(|c| c == bcj::CAP_BCJ_X86) && !bcj::test_disabled();
     let (pe, warmed) = take_warm(key, files.len());
     let warm_note = bcj_on.then(|| format!("미리 열어 둔 파일 {warmed}/{}개 (나머지는 보내면서 작업자가 나눠 엶)", files.len()));
-    // 파일마다: 압축해도 연달아 안 줄면(사진·영상·ZIP) 그 파일은 원본으로 보낸다.
-    let skip: Arc<Vec<AtomicU8>> = Arc::new((0..files.len()).map(|_| AtomicU8::new(0)).collect());
+    // 파일마다: 압축해도 연달아 안 줄면(사진·영상·ZIP) 원본으로 보내면서 가끔만 다시 떠본다.
+    let skip: Arc<Vec<Skip>> = Arc::new((0..files.len()).map(|_| Skip::default()).collect());
     let sclock = Arc::new(SendClock::default());
     // (v0.6.0, C29) QUIC에 넘긴 회선 바이트(쓰기 직전에 더함)와 중계 상한 때문에 기다린 시간(µs).
     let queued = Arc::new(AtomicU64::new(0));
@@ -870,7 +870,7 @@ async fn send_inner(conn: &Connection, files: Arc<Vec<LocalFile>>, progress: Arc
                     let len = chunk_len(lf.entry.size, cs, ci);
                     let offset = ci * cs as u64;
                     let path = lf.path.clone();
-                    let tried = if skip[fi].load(Ordering::Relaxed) >= 2 {
+                    let tried = if skip[fi].send_raw() {
                         Codec::Raw
                     } else {
                         match ctrl.lock().expect("ctrl").pick() {
@@ -970,11 +970,7 @@ async fn send_inner(conn: &Connection, files: Arc<Vec<LocalFile>>, progress: Arc
                     StepClock::add(&sclock.compress, Duration::from_secs_f64(job.comp_secs));
                     sclock.chunks.fetch_add(1, Ordering::Relaxed);
                     if tried != Codec::Raw {
-                        if job.shrunk {
-                            skip[fi].store(0, Ordering::Relaxed);
-                        } else {
-                            let _ = skip[fi].fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| Some(v.saturating_add(1)));
-                        }
+                        skip[fi].note(job.shrunk);
                     }
                     if job.fresh {
                         ctrl.lock().expect("ctrl").note_fresh();
@@ -1028,6 +1024,9 @@ async fn send_inner(conn: &Connection, files: Arc<Vec<LocalFile>>, progress: Arc
                         });
                         if c.enabled() {
                             *progress.live.lock().expect("live") = c.live();
+                        }
+                        if c.take_missed() {
+                            reprobe(lf.path.clone(), offset, len, ctrl.clone());
                         }
                     }
                     progress.done.fetch_add(len, Ordering::Relaxed);
@@ -1222,6 +1221,51 @@ async fn relay_gate(pp: &PeerProg, path_now: &AtomicU8, queued: &AtomicU64, data
         let _ = tokio::time::timeout(Duration::from_millis(100), pp.notify.notified()).await;
     }
     t.elapsed()
+}
+
+/// 파일 하나의 "안 줄어듦" 상태. 작업자들이 같이 본다.
+///
+/// 두 번 연달아 안 줄면 원본으로 보내되, (v0.7.3) [`Skip::EVERY`]청크마다 하나는 다시 압축해 보고 줄면 압축으로 돌아온다.
+/// v0.7.2까지는 한 번 멈추면 파일 끝까지 원본이라, 안 줄어드는 구간이 하나 끼어 있는 큰 파일(게임 `.pak`, 가상 디스크)에서
+/// 뒤의 줄어드는 데이터를 통째로 원본으로 보냈다 (12/29 실측: 1.32 GB 중 1.11 GB. ZIP으로는 2.6배 줄던 파일).
+#[derive(Default)]
+struct Skip {
+    misses: AtomicU8,
+    raws: AtomicU32,
+}
+
+impl Skip {
+    const EVERY: u32 = 4;
+
+    /// 이번 청크를 압축해 보지 않고 원본으로 보낼지.
+    fn send_raw(&self) -> bool {
+        self.misses.load(Ordering::Relaxed) >= 2 && self.raws.fetch_add(1, Ordering::Relaxed) % Self::EVERY != Self::EVERY - 1
+    }
+
+    /// 압축해 본 청크가 줄었는지 적는다.
+    fn note(&self, shrunk: bool) {
+        if shrunk {
+            self.misses.store(0, Ordering::Relaxed);
+            self.raws.store(0, Ordering::Relaxed);
+        } else {
+            let _ = self.misses.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| Some(v.saturating_add(1)));
+        }
+    }
+}
+
+/// (v0.7.3) 코덱 재기가 빗나갔을 때([`Ctrl::take_missed`]): 방금 줄어든 청크의 앞 128 KiB로 뒤에서 다시 잰다. 보내기는 안 멈춘다.
+fn reprobe(path: PathBuf, offset: u64, len: u64, ctrl: Arc<Mutex<Ctrl>>) {
+    tokio::task::spawn_blocking(move || {
+        let mut buf = vec![0u8; len.min(compress::PROBE_BYTES as u64) as usize];
+        let read = File::open(&path).and_then(|mut f| f.seek(SeekFrom::Start(offset)).and_then(|_| f.read_exact(&mut buf)));
+        if read.is_err() {
+            return;
+        }
+        let p = compress::probe(&[buf], &compress::PROBE_LADDER);
+        let mut c = ctrl.lock().expect("ctrl");
+        let sub = p.subset(&compress::PROBE_LADDER, c.ladder());
+        c.reprobe(sub);
+    });
 }
 
 /// 시험 전용 스위치 `P2PS_TEST_CORRUPT_COMPRESSED=1`: 파일마다 두 번째 청크가 압축됐으면 한 바이트를 뒤집어 보낸다.
@@ -1452,13 +1496,14 @@ fn start_estimates(files: Arc<Vec<LocalFile>>, key: u64) {
     });
 }
 
-/// 파일 하나: 처음·1/3·2/3에서 128 KiB씩 zstd 3으로 줄여 본다.
+/// 파일 하나: 고르게 세 곳(16 MiB부터는 열두 곳, v0.7.3)에서 128 KiB씩 zstd 3으로 줄여 본다.
 fn estimate_file(lf: &LocalFile) -> Option<u16> {
     let (size, spot) = (lf.entry.size, compress::PROBE_BYTES as u64);
+    let spots = if size >= 16 << 20 { compress::SCOUT_SPOTS } else { compress::PROBE_SPOTS } as u64;
     let mut f = testsw::open_source(&lf.path).ok()?;
     let (mut orig, mut packed) = (0usize, 0usize);
-    for k in 0..compress::PROBE_SPOTS as u64 {
-        let off = (size * k / compress::PROBE_SPOTS as u64).min(size.saturating_sub(spot));
+    for k in 0..spots {
+        let off = (size * k / spots).min(size.saturating_sub(spot));
         let mut buf = vec![0u8; spot.min(size - off) as usize];
         f.seek(SeekFrom::Start(off)).ok()?;
         f.read_exact(&mut buf).ok()?;
@@ -1524,7 +1569,8 @@ fn fill_estimates(files: &[LocalFile], mut est: Vec<u16>) -> Vec<u16> {
     est
 }
 
-/// 코덱 속도 재기용 조각 (파일 처음·1/3·2/3, 각 128 KiB). 못 읽으면 `None` (재지 않고 zstd 3으로 시작).
+/// 코덱 속도 재기용 조각 (전체에서 고르게 [`compress::SCOUT_SPOTS`]곳을 떠보고 줄어드는 것 3개, 각 128 KiB).
+/// 못 읽으면 `None` (재지 않고 zstd 3으로 시작).
 ///
 /// (v0.6.2) PE 실행 파일의 조각은 x86 필터를 씌운 뒤 잰다 — 보낼 때도 필터를 거치므로 xz·zstd 비교가 실제와 맞게.
 /// (상대가 `bcj-x86`을 모르면 필터 없이 보내서 압축률을 약 5% 높게 보지만, 받는 쪽 압축률로 곧 고쳐진다.)
@@ -1541,7 +1587,7 @@ fn read_probe_spots(paths: &[PathBuf], sizes: &[u64]) -> Option<Vec<Vec<u8>>> {
         }
         out.push(buf);
     }
-    (!out.is_empty()).then_some(out)
+    (!out.is_empty()).then(|| compress::pick_samples(out))
 }
 
 /// 회선 추정 기억의 열쇠: (상대 기기 ID, 경로 종류 [`path_code`]) — v0.6.0. v0.5.x는 (ID, RTT < 3 ms)였다.
@@ -2888,6 +2934,29 @@ mod write_tests {
         assert!(WARM.lock().unwrap().as_ref().unwrap().stop.load(Ordering::Relaxed), "보내기 시작하면 멈춤");
         assert_eq!(take_warm(key ^ 1, files.len()).1, 0, "다른 파일 목록");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// (v0.7.3) 줄어듦 → 안 줄어듦 → 줄어듦으로 섞인 파일: 뒤에서 다시 압축으로 돌아온다. 안 줄어드는 파일은 넷에 하나만 떠본다.
+    #[test]
+    fn skip_comes_back_when_data_shrinks_again() {
+        let run = |shrinks: &dyn Fn(u32) -> bool, n: u32| {
+            let s = Skip::default();
+            (0..n)
+                .filter(|&i| {
+                    let tried = !s.send_raw();
+                    if tried {
+                        s.note(shrinks(i));
+                    }
+                    tried
+                })
+                .collect::<Vec<u32>>()
+        };
+        let mixed = run(&|i| !(200..300).contains(&i), 1200);
+        let after = mixed.iter().filter(|i| **i >= 300).count();
+        assert!(after >= 900 - Skip::EVERY as usize, "뒤 900청크 중 {after}개만 압축");
+        assert!(mixed.iter().filter(|i| (200..300).contains(*i)).count() <= 2 + 100 / Skip::EVERY as usize);
+        assert_eq!(run(&|_| false, 802).len(), 2 + 200, "사진·ZIP: 처음 둘과 넷에 하나");
+        assert_eq!(run(&|_| true, 50).len(), 50);
     }
 
     /// (v0.6.3, ①) 파일별 예상 비율: 텍스트는 줄고 무작위는 안 줄어듦. 못 잰 파일은 확장자 평균 → 전체 평균.

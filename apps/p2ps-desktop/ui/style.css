@@ -153,6 +153,12 @@ main > .up { z-index: 8; }
 .gend, .gtip { fill: var(--bg); stroke: var(--text); stroke-width: 2.5; }
 .gmax, .gval { position: absolute; font-size: 12.5px; line-height: 18px; white-space: nowrap; font-variant-numeric: tabular-nums; pointer-events: none; }
 .gmax { color: var(--muted); }
+.gwire { stroke: var(--text); stroke-width: 1.5; stroke-dasharray: 2 4; }
+.gstats { position: absolute; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); text-align: center; white-space: nowrap; font-variant-numeric: tabular-nums; pointer-events: none; }
+.gstats b, .gstats small { display: block; }
+.gstats b { font-size: 15px; line-height: 22px; font-weight: 600; }
+.gstats small { font-size: 12.5px; line-height: 18px; color: var(--muted); }
+.gstats i { display: inline-block; width: 14px; margin-right: 5px; vertical-align: 4px; border-top: 2px dotted var(--text); opacity: 0.75; }
 .gval { transform: translateX(-50%); padding: 0 7px; border-radius: 6px; background: var(--soft); font-weight: 600; }
 
 /* 확인 코드 */

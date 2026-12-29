@@ -176,9 +176,8 @@ pub async fn run(app: &AppHandle, ep: &Endpoint, peer_hex: &str, max_bytes: u64,
     let max_bytes = max_bytes.clamp(1 << 20, MAX_BYTES);
     let max_secs = max_secs.clamp(3, 120);
     let mut x: Xfer = prefs::xfer(app);
-    if let Some(cc) = cc {
-        x.cc = cc;
-    }
+    // 속도 시험은 무엇으로 쟀는지가 분명해야 하므로 "자동"이면 CUBIC.
+    x.cc = cc.unwrap_or(x.cc).or_cubic();
     let addr = EndpointAddr::new(id).with_addrs(st.nearby.addrs_of(&id).into_iter().map(TransportAddr::Ip));
     let name = st
         .trusted_valid(peer_hex)

@@ -482,6 +482,12 @@ function answerOffer(yes) {
 
 // ───────────── 진행 · 끝 ─────────────
 
+/** 그래프 아래의 숫자 네 칸: 속도 · 회선 · 시간 · 양 (v0.7.3, v0.6.x 전송 화면에 있던 것). */
+function speedCells(speed, wire) {
+  const zip = squeezed(speed, wire);
+  return [[fmtMBps(speed / 1e6), `${zip ? '체감 ' : ''}${fmtMbps(speed * 8 / 1e6)}`], [`회선 ${fmtMbps((wire || speed) * 8 / 1e6)}`, zip ? `압축 ${(speed / wire).toFixed(1)}배` : '압축 안 됨', true]];
+}
+
 on('progress', (p) => {
   if (p.phase !== 'transferring' && p.phase !== 'finishing') return;
   const send = p.role === 'send', finishing = p.phase === 'finishing';
@@ -494,7 +500,13 @@ on('progress', (p) => {
     const left = p.eta != null ? `${hd(p.eta)} 남음` : p.etaCalc ? '계산 중' : '', speed = p.speed != null ? fmtMBps(p.speed / 1e6) : '';
     text = [left, speed].filter(Boolean).join(' · ') || (send ? '보내는 중' : '받는 중');
   }
-  Stage.progress({ speed: p.speed, pct: p.total ? (p.done * 100) / p.total : 0, finishing, text, note: p.path === 'relay' && !finishing ? '느릴 수 있어요. 직통이 되면 저절로 바뀌어요.' : '' });
+  const zip = squeezed(p.speed, p.wireSpeed);
+  if (p.done === 0 || !Stage.started) S.zipped = false;
+  if (p.speed > p.wireSpeed * 1.3) S.zipped = true;
+  const stats = finishing || p.speed == null ? null : [...speedCells(p.speed, p.wireSpeed), [p.eta != null ? `${hd(p.eta)} 남음` : '계산 중', p.elapsed != null ? `${hd(p.elapsed)} 지남` : ''], [hb(p.done), `${hb(p.total)} 중`]];
+  // 잘 줄어들다가 안 줄어드는 곳에 오면 속도가 뚝 떨어져 보인다 → 까닭을 한 줄로
+  const why = finishing ? '' : p.path === 'relay' ? '느릴 수 있어요. 직통이 되면 저절로 바뀌어요.' : S.zipped && !zip && p.speed != null ? '압축이 안 되는 부분이라 회선 속도 그대로예요' : '';
+  Stage.progress({ speed: p.speed, wire: p.wireSpeed, stats, pct: p.total ? (p.done * 100) / p.total : 0, finishing, text, note: why });
 });
 
 on('notice', (p) => toast(p.message, 7000));
@@ -516,7 +528,10 @@ on('done', (p) => {
     return;
   }
   const exe = !send && p.files.some((f) => /\.(exe|msi|bat|cmd|ps1|scr|com)$/i.test(f.name));
-  const texts = { small, note: exe ? '실행 파일은 열 때 Windows가 한 번 더 물어봐요' : '' };
+  const speed = p.mbPerS != null ? p.mbPerS * 1e6 : null;
+  const stats = speed ? [...speedCells(speed, speed / (p.compressRatio || 1)), [took(p.secs), send ? '확인까지' : '저장까지'], [hb(p.bytes), `파일 ${p.files.length}개`]] : [];
+  if (speed) stats[0][1] = `평균 ${fmtMbps(speed * 8 / 1e6)}`;
+  const texts = { small, stats, busyEnd: false, note: exe ? '실행 파일은 열 때 Windows가 한 번 더 물어봐요' : '' };
   if (send) Stage.sent('done', null, texts); else Stage.got('rdone', null, texts);
 });
 

@@ -217,6 +217,9 @@ const ETA_STEP_PER_SEC: f64 = 0.3;
 const ETA_FIX: (f64, f64) = (0.2, 1.5);
 /// 파일 하나에서 이만큼 오갈 때까지는 예상 쪽에 무게를 둔다 (첫 청크 하나로 비율이 튀지 않게).
 const ETA_PRIOR: f64 = 2.0 * 1024.0 * 1024.0;
+/// (v0.7.3) 파일 하나의 실제 비율은 최근에 오간 쪽에 무게를 둔다: 원본이 이만큼(또는 파일의 1/16) 오갈 때마다 옛 값의 무게가
+/// 1/e로 준다. 앞은 잘 줄고 뒤는 안 줄어드는 큰 파일에서 앞의 비율로 끝까지 어림했다 (12/29 실측: 120초 남았는데 "43초").
+const ETA_RECENT: f64 = 32.0 * 1024.0 * 1024.0;
 
 /// [`EtaMeter::update`]에 넣는 지금 상태.
 #[derive(Debug, Clone, Copy)]
@@ -241,20 +244,31 @@ pub struct EtaInput<'a> {
 /// (12/26 중계 실측: 실제 146초 남았는데 37초로 뚝 떨어짐).
 ///
 /// - 예상 비율(zstd 3 조각)과 실제(zstd 19·xz·문맥)의 차이 = 줄어드는 파일 전체의 실제 ÷ 예상으로 맞춘다.
-/// - 이미 오간 게 있는 파일은 그 파일의 실제 비율에 무게를 옮긴다 ([`ETA_PRIOR`]).
-fn wire_left(files: &[FileState]) -> f64 {
+/// - 이미 오간 게 있는 파일은 그 파일의 실제 비율에 무게를 옮긴다 ([`ETA_PRIOR`]). (v0.7.3) 그 비율은 최근 것 위주
+///   (`recent`: 파일별로 무게를 줄여 가며 더한 원본·회선 바이트, [`EtaMeter::note_recent`]).
+fn wire_left(files: &[FileState], recent: &[Recent]) -> f64 {
     let est = |f: &FileState| f.est as f64 / EST_RAW as f64;
     let shrinks = || files.iter().filter(|f| f.est < EST_RAW);
     let (real, expected) = shrinks().fold((0f64, 0f64), |(r, e), f| (r + f.wire as f64, e + f.raw as f64 * est(f)));
     let fix = if expected > 0.0 { (real / expected).clamp(ETA_FIX.0, ETA_FIX.1) } else { 1.0 };
     files
         .iter()
-        .map(|f| {
+        .zip(recent)
+        .map(|(f, n)| {
             let prior = if f.est < EST_RAW { (est(f) * fix).min(1.0) } else { 1.0 };
-            let ratio = (f.wire as f64 + prior * ETA_PRIOR) / (f.raw as f64 + ETA_PRIOR);
+            let ratio = (n.wire + prior * ETA_PRIOR) / (n.raw + ETA_PRIOR);
             f.size.saturating_sub(f.raw) as f64 * ratio
         })
         .sum()
+}
+
+/// 파일 하나의 최근 비율 재료 ([`ETA_RECENT`]).
+#[derive(Debug, Clone, Copy, Default)]
+struct Recent {
+    /// 지난번에 본 합계.
+    seen: (u64, u64),
+    raw: f64,
+    wire: f64,
 }
 
 /// 남은 시간 계산기 (v0.6.2 ④, v0.6.3 ①): **남은 회선 바이트 ÷ 회선 속도**.
@@ -274,11 +288,21 @@ pub struct EtaMeter {
     last_done: u64,
     shown: Option<(Instant, f64)>,
     relay: Option<bool>,
+    recent: Vec<Recent>,
 }
 
 impl EtaMeter {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    fn note_recent(&mut self, files: &[FileState]) {
+        self.recent.resize(files.len(), Recent::default());
+        for (f, n) in files.iter().zip(&mut self.recent) {
+            let (raw, wire) = (f.raw.saturating_sub(n.seen.0) as f64, f.wire.saturating_sub(n.seen.1) as f64);
+            let keep = (-raw / ETA_RECENT.max(f.size as f64 / 16.0)).exp();
+            *n = Recent { seen: (f.raw, f.wire), raw: n.raw * keep + raw, wire: n.wire * keep + wire };
+        }
     }
 
     /// 0.5초쯤마다 부른다 (데이터를 보내기 시작한 때부터 — 첫 확인 전에도).
@@ -291,6 +315,7 @@ impl EtaMeter {
         }
         self.relay = x.relay.or(self.relay);
         let by_wire = !x.files.is_empty();
+        self.note_recent(x.files);
         let bytes = if by_wire { x.wire } else { x.done };
         if self.samples.is_empty() {
             self.samples.push_back((now, bytes));
@@ -330,7 +355,7 @@ impl EtaMeter {
                 None => Eta::Calculating,
             };
         };
-        let left = if by_wire { x.in_flight as f64 + wire_left(x.files) } else { x.total.saturating_sub(x.done) as f64 };
+        let left = if by_wire { x.in_flight as f64 + wire_left(x.files, &self.recent) } else { x.total.saturating_sub(x.done) as f64 };
         let raw = left / r;
         if raw > 100.0 * 3600.0 {
             self.shown = None;
@@ -694,6 +719,30 @@ mod tests {
         assert!(n > 100 && med < 0.2 && bad < 0.05, "가운데 {med:.2} · 2배 넘게 {bad:.2}");
         let (old_med, _, _) = eta_error(&simulate(&files, 48_000.0, false).0);
         assert!(old_med > 0.3 && med < old_med / 2.0, "원본 기준 {old_med:.2} vs {med:.2}");
+    }
+
+    /// (v0.7.3) 12/29 실측 모양: 1.32 GB 파일 하나, 앞 219 MB는 4배 줄고 나머지는 원본, 회선 약 9 MB/s.
+    /// v0.7.2는 앞의 비율을 끝까지 끌고 가서 120초 남았을 때 43초, 90초 남았을 때 63초로 보였다.
+    #[test]
+    fn eta_follows_a_file_that_stops_shrinking() {
+        let (size, head, bps) = (1_325_400_064u64, 219_152_384u64, 8.98e6);
+        let wire_at = |raw: u64| raw.min(head) / 4 + raw.saturating_sub(head);
+        let end = wire_at(size) as f64 / bps;
+        let (t0, mut m, mut now, mut out) = (Instant::now(), EtaMeter::new(), 0.0, vec![]);
+        while now < end {
+            let w = now * bps;
+            let raw = if w < head as f64 / 4.0 { (w * 4.0) as u64 } else { head + (w - head as f64 / 4.0) as u64 } / MIB * MIB;
+            let st = [FileState { size, est: 700, raw, wire: wire_at(raw) }];
+            let e = m.update(t0 + Duration::from_secs_f64(now), EtaInput { done: raw, total: size, wire: wire_at(raw), files: &st, in_flight: 0, relay: Some(false) });
+            if let Eta::Left(d) = e {
+                out.push((now, d.as_secs_f64() / (end - now)));
+            }
+            now += TICK;
+        }
+        let at = |s: f64| out.iter().find(|x| x.0 >= s).unwrap().1;
+        assert!(at(20.0) > 0.7, "14초 뒤 표시÷실제 {:.2}", at(20.0));
+        assert!((0.85..1.15).contains(&at(40.0)), "{:.2}", at(40.0));
+        assert!((0.9..1.1).contains(&at(80.0)), "{:.2}", at(80.0));
     }
 
     /// 반대로 뒤쪽 파일이 훨씬 잘 줄어드는 경우. 세트 2의 크기·예상 비율(3.8·3.5·4.1·10.6·10.2배)과, 전체가 예상보다 35% 더

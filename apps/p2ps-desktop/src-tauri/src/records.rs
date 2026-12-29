@@ -5,6 +5,7 @@
 use std::sync::Arc;
 
 use p2ps_core::progress::Progress;
+use crate::prefs::Cc;
 use serde::{Deserialize, Serialize};
 
 use crate::state::Role;
@@ -118,6 +119,17 @@ pub struct Record {
     /// 걸린 시간을 둘로 나눈 것 (v0.5.3, 초): 받은 쪽 [데이터 받기, 저장], 보낸 쪽 [데이터 보내기, 도착·받는 쪽 저장(v0.5.4에서 이름 바꿈)].
     #[serde(default)]
     pub split: Option<[f64; 2]>,
+    /// 보낸 쪽: 이 연결에 실제로 쓴 혼잡 제어 (v0.7.3, 설정이 "자동"이면 고른 것). 전에는 [`Record::method`]의 첫 낱말뿐.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cc: Option<Cc>,
+}
+
+impl Record {
+    /// 이 전송에 쓴 혼잡 제어 (모르면 `None`).
+    pub fn used_cc(&self) -> Option<Cc> {
+        let first = self.method.as_deref().and_then(|m| m.split(' ').next());
+        self.cc.or_else(|| [Cc::Cubic, Cc::Bbr3, Cc::NewReno].into_iter().find(|c| Some(c.label()) == first))
+    }
 }
 
 /// QUIC 상태 요약: RTT·혼잡 창·잃은 패킷.
@@ -216,6 +228,7 @@ impl LegacyItem {
             quic: None,
             compress: None,
             split: None,
+            cc: None,
         }
     }
 }
@@ -237,6 +250,8 @@ pub struct Draft {
     /// 이 PC의 전송 방식 (시작할 때 정해짐).
     pub method: Option<String>,
     pub quic: QuicAgg,
+    /// 보낼 때: 이 연결에 쓴 혼잡 제어 (v0.7.3).
+    pub cc: Option<Cc>,
 }
 
 pub fn now_full() -> String {

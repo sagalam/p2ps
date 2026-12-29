@@ -34,6 +34,9 @@ const linear = (x) => x;
 const fall = (x) => x * x;
 const damp = (x) => 2.1 * Math.exp(-4.2 * x) * Math.sin(x * Math.PI * 2.2);
 
+/** 압축해서 회선보다 빠르게 가고 있는지 (체감, 회선 바이트/초). */
+const squeezed = (speed, wire) => wire > 0 && speed > wire * 1.05;
+
 // ───────────── 색 ─────────────
 
 const hex = (s) => [1, 3, 5].map((i) => parseInt(s.slice(i, i + 2), 16));
@@ -123,7 +126,8 @@ const Stage = {
   devs: [], sel: null, q: '',
   at: 0, goal: 0,         // 목록이 밀린 정도(px)와 가려는 곳
   pct: 0, started: false, // 진행률, 진행 막대로 바뀌었는지
-  speeds: [], drawn: 0, wire: { over: false, pin: false, x: null }, // 속도 표본 [진행률, 바이트/초], 그래프에 그려진 진행률, 선 위의 마우스
+  speeds: [], drawn: 0, wire: { over: false, pin: false, x: null }, // 속도 표본 [진행률, 체감 바이트/초, 회선 바이트/초], 그래프에 그려진 진행률, 선 위의 마우스
+  stats: [], busyEnd: false, // 그래프 아래의 숫자 네 칸 [굵은 글, 작은 글], 다 보내고 확인만 남음
   big: '', small: '', note: '',
   code: '··· ···',
   file: { name: '', sub: '' },
@@ -537,10 +541,12 @@ const Stage = {
   },
   /** 진행률. 파일 확인이 끝나기 전에는 100%를 보이지 않는다. */
   progress(p) {
-    if (!this.started) this.speeds = [];
+    if (!this.started) { this.speeds = []; this.stats = []; }
     this.started = true;
     this.pct = p.pct;
-    if (p.speed > 0 && !p.finishing) { const last = this.speeds[this.speeds.length - 1]; if (last && last[0] >= p.pct) last[1] = p.speed; else this.speeds.push([p.pct, p.speed]); }
+    if (p.speed > 0 && !p.finishing) { const last = this.speeds[this.speeds.length - 1], w = p.wire > 0 ? p.wire : p.speed; if (last && last[0] >= p.pct) { last[1] = p.speed; last[2] = w; } else this.speeds.push([p.pct, p.speed, w]); }
+    if (p.stats) this.stats = p.stats;
+    this.busyEnd = p.finishing;
     this.big = `${Math.floor(Math.min(p.finishing ? 100 : 99, p.pct))}%`;
     this.small = p.text;
     this.note = p.note;
@@ -719,28 +725,34 @@ const Stage = {
   },
   sendBad() { const v = this.leave ? this.was : this.view; return v === 'fail' || v === 'declined'; },
 
-  /** 속도 그래프. 가로 = 진행률(원래 선과 같은 자리), 세로 = 속도(0부터). `gv`가 0이면 원래의 일직선과 똑같다. */
+  /** 속도 그래프. 가로 = 진행률, 세로 = 속도(0부터). `gv`가 0이면 원래의 일직선과 똑같다.
+   *  (v0.7.3) 열리면 두 기기에서 `GAP`만큼 떨어진 자리에서, 0이 아니라 처음 잰 속도에서 시작한다. */
   graph() {
-    const { L, k } = this, x0 = L.a + 44, x1 = L.b - 44, y0 = L.mid, gv = k.gv, all = this.speeds, now = this.drawn, X = (p) => lerp(x0, x1, p / 100);
-    const none = { on: this.graphable(), open: gv > 0, wx: x0, wy: r2(y0 - 16 - 78 * gv), ww: x1 - x0, wh: r2(32 + 78 * gv), up: r2(-70 * gv), pin: this.wire.pin, dot: false, tip: false };
-    if (gv <= 0 || !all.length) return { ...none, open: false };
+    const { L, k } = this, gv = k.gv, GAP = 26, H = 84, x0 = L.a + 44 + GAP * gv, x1 = L.b - 44 - GAP * gv, y0 = L.mid, all = this.speeds, now = this.drawn, X = (p) => lerp(x0, x1, p / 100);
+    const none = { on: this.graphable(), open: gv > 0, wx: L.a + 44, wy: r2(y0 - 16 - (H + 12) * gv), ww: L.b - L.a - 88, wh: r2(32 + (H + 58) * gv), up: r2(-(H + 8) * gv), down: r2((this.busyEnd ? 48 : 26) * gv), small: r2(this.busyEnd ? 1 : 1 - clamp(gv * 2)), pin: this.wire.pin, dot: false, tip: false, wired: false, stats: false };
+    if (gv <= 0 || !all.length) return { ...none, open: false, up: 0, down: 0, small: 1 };
     // 표본이 많으면 진행률로 60칸에 나눠 칸마다 평균
     const pts = [];
-    for (const [p, v] of all) { const c = Math.floor(p * 0.6), q = pts[pts.length - 1]; if (q && q.c === c) { q.n += 1; q.p += (p - q.p) / q.n; q.v += (v - q.v) / q.n; } else pts.push({ c, p, v, n: 1 }); }
-    const max = Math.max(...pts.map((q) => q.v)), Y = (v) => y0 - 64 * (v / max) * gv, at = (p) => { const i = pts.findIndex((q) => q.p >= p); if (i < 0) return pts[pts.length - 1].v; if (!i) return pts[0].v; const [a, b] = [pts[i - 1], pts[i]]; return lerp(a.v, b.v, (p - a.p) / (b.p - a.p || 1)); };
-    const done = this.pct >= 100 && now > 99.5, seen = pts.filter((q) => q.p > 1.5 && q.p < now - 0.8), xy = [[x0, y0], [X(Math.min(1.5, now)), Y(at(1.5))], ...seen.map((q) => [X(q.p), Y(q.v)]), ...(done ? [[X(98.5), Y(at(98.5))], [x1, y0]] : [[X(now), Y(at(now))]])];
-    // 점 사이의 가운데를 지나는 부드러운 선
-    let d = `M${r2(xy[0][0])} ${r2(xy[0][1])}`;
-    for (let i = 1; i < xy.length - 1; i++) d += `Q${r2(xy[i][0])} ${r2(xy[i][1])} ${r2((xy[i][0] + xy[i + 1][0]) / 2)} ${r2((xy[i][1] + xy[i + 1][1]) / 2)}`;
-    const end = xy[xy.length - 1];
-    d += `L${r2(end[0])} ${r2(end[1])}`;
-    const px = this.wire.over && this.wire.x !== null ? clamp((this.wire.x - x0) / (x1 - x0)) * 100 : null, tip = px !== null && px <= now && gv > 0.9, v = tip ? at(px) : 0;
-    const top = r2(y0 - 64 * gv);
-    return { ...none, d, area: `${d}L${r2(end[0])} ${y0}L${x0} ${y0}Z`, ao: r2(0.2 * gv), top: `M${x0} ${top}H${x1}`, go: r2(gv), max: `최고 ${fmtMBps(max / 1e6)}`, maxX: r2(L.cw - x1), maxY: r2(top - 21), maxO: r2(tip && px > 70 ? 0 : clamp(gv * 2 - 1)),
-      dot: !done, dx: r2(end[0]), dy: r2(end[1]), tip, tx: r2(X(px || 0)), ty: r2(Y(v)), ly: r2(Y(v) - 27), hair: `M${r2(X(px || 0))} ${r2(Y(v))}V${y0}`, text: fmtMBps(v / 1e6) };
+    for (const [p, v, w] of all) { const c = Math.floor(p * 0.6), q = pts[pts.length - 1]; if (q && q.c === c) { q.n += 1; q.p += (p - q.p) / q.n; q.v += (v - q.v) / q.n; q.w += (w - q.w) / q.n; } else pts.push({ c, p, v, w, n: 1 }); }
+    const max = Math.max(...pts.map((q) => q.v)), Y = (v) => y0 - H * (v / max) * gv;
+    const at = (p, n = 'v') => { const i = pts.findIndex((q) => q.p >= p); if (i < 0) return pts[pts.length - 1][n]; if (!i) return pts[0][n]; const [a, b] = [pts[i - 1], pts[i]]; return lerp(a[n], b[n], (p - a.p) / (b.p - a.p || 1)); };
+    // 점 사이의 가운데를 지나는 부드러운 선. 처음 잰 속도에서 시작해 지금까지
+    const curve = (n) => {
+      const xy = [[X(0), Y(at(0, n))], ...pts.filter((q) => q.p > 0.8 && q.p < now - 0.8).map((q) => [X(q.p), Y(q[n])]), [X(now), Y(at(now, n))]], end = xy[xy.length - 1];
+      let d = `M${r2(xy[0][0])} ${r2(xy[0][1])}`;
+      for (let i = 1; i < xy.length - 1; i++) d += `Q${r2(xy[i][0])} ${r2(xy[i][1])} ${r2((xy[i][0] + xy[i + 1][0]) / 2)} ${r2((xy[i][1] + xy[i + 1][1]) / 2)}`;
+      return { d: `${d}L${r2(end[0])} ${r2(end[1])}`, end };
+    };
+    const { d, end } = curve('v'), wired = pts.some((q) => squeezed(q.v, q.w)), top = r2(y0 - H * gv);
+    const px = this.wire.over && this.wire.x !== null ? clamp((this.wire.x - x0) / (x1 - x0)) * 100 : null, tip = px !== null && px <= now && gv > 0.9, v = tip ? at(px) : 0, w = tip ? at(px, 'w') : 0, tx = X(px || 0);
+    return { ...none, d, area: `${d}L${r2(end[0])} ${y0}L${r2(x0)} ${y0}Z`, ao: r2(0.2 * gv), top: `M${r2(x0)} ${top}H${r2(x1)}`, go: r2(gv), max: `최고 ${fmtMBps(max / 1e6)} · ${fmtMbps(max * 8 / 1e6)}`, maxX: r2(L.cw - x1), maxY: r2(top - 21), maxO: r2(tip && tx > x1 - 280 ? 0 : clamp(gv * 2 - 1)),
+      wired, wd: wired ? curve('w').d : '', wo: r2(0.75 * gv), stats: this.stats.length > 0, so: r2(clamp(gv * 2 - 1)), rows: this.stats.map(([big, small, key], i) => ({ i, big, small, key: !!key && wired })),
+      dot: this.pct < 100, dx: r2(end[0]), dy: r2(end[1]), tip, tx: r2(tx), ty: r2(Y(v)), ly: r2(top - 23), lx: r2(clamp(tx, x0 + 60, x1 - 60)), hair: `M${r2(tx)} ${top}V${y0}`, text: `${fmtMBps(v / 1e6)} · ${squeezed(v, w) ? `회선 ${fmtMbps(w * 8 / 1e6)}` : fmtMbps(v * 8 / 1e6)}` };
   },
-  wireMove(e) { const r = e.currentTarget.getBoundingClientRect(); Object.assign(this.wire, { over: e.pointerType !== 'touch', x: this.L.a + 44 + e.clientX - r.left }); this.run(); },
-  wireOut() { Object.assign(this.wire, { over: false, x: null }); this.run(); },
+  wireMove(e) { clearTimeout(this.wireT); const r = e.currentTarget.getBoundingClientRect(); Object.assign(this.wire, { over: e.pointerType !== 'touch', x: this.L.a + 44 + e.clientX - r.left }); this.run(); },
+  /** 선에서 바로 아래 버튼으로 내려가는 동안에는 접지 않는다 (접히면 버튼이 위로 올라가 버려 못 누른다). */
+  wireOut() { this.wire.x = null; clearTimeout(this.wireT); this.wireT = setTimeout(() => { this.wire.over = false; this.run(); }, 140); this.run(); },
+  wireHold() { if (this.wire.over) clearTimeout(this.wireT); },
 
   values(t) {
     const { L, k } = this, MID = L.mid, v = this.view, sv = this.leave ? this.was : v, recvSide = this.recvSide();
@@ -795,7 +807,7 @@ const Stage = {
     const rows = this.on.rec ? this.on.rec() : null, gf = this.graph();
     if (gf.open) Object.assign(recv.go, { d: gf.d, dash: '100 200', move: 'none' });
     return {
-      gf, wireMove: (e) => this.wireMove(e), wireOut: () => this.wireOut(), wireTap: () => { this.wire.pin = !this.wire.pin; this.run(); }, bigY: r2(L.big + gf.up),
+      gf, wireMove: (e) => this.wireMove(e), wireOut: () => this.wireOut(), wireHold: () => this.wireHold(), wireTap: () => { this.wire.pin = !this.wire.pin; this.run(); }, bigY: r2(L.big + gf.up), smallY: r2(L.small + gf.down),
       L, t, on, wait: animate ? 'block' : 'none', me: this.me,
       // 위 줄
       tabs: !busy || st > 0.02, noTabs: busy && st <= 0.02, sendOn: !recvSide, recvOn: recvSide, tabX: r2(lerp(0, 104, sw)), tabC: t.tab, tabO: r2(1 - st), sendFg: mix(t.text, t.muted, sw * (1 - st)), recvFg: mix(t.text, t.muted, (1 - sw) * (1 - st)),
