@@ -494,7 +494,7 @@ on('progress', (p) => {
     const left = p.eta != null ? `${hd(p.eta)} 남음` : p.etaCalc ? '계산 중' : '', speed = p.speed != null ? fmtMBps(p.speed / 1e6) : '';
     text = [left, speed].filter(Boolean).join(' · ') || (send ? '보내는 중' : '받는 중');
   }
-  Stage.progress({ pct: p.total ? (p.done * 100) / p.total : 0, finishing, text, note: p.path === 'relay' && !finishing ? '느릴 수 있어요. 직통이 되면 저절로 바뀌어요.' : '' });
+  Stage.progress({ speed: p.speed, pct: p.total ? (p.done * 100) / p.total : 0, finishing, text, note: p.path === 'relay' && !finishing ? '느릴 수 있어요. 직통이 되면 저절로 바뀌어요.' : '' });
 });
 
 on('notice', (p) => toast(p.message, 7000));
@@ -829,7 +829,7 @@ Object.assign(Stage.on, {
   home: () => { Stage.shut(); leave(Stage.recvSide() ? 'recv' : 'send'); },
   vis: () => setDiscoverMode(S.discover.mode === 'off' ? 'ten-minutes' : 'off'),
   begin: () => { Stage.to('fo', 0, 260); Stage.first = false; startNetwork(true); startTour(520); },
-  extra: (t) => ({ ...Settings.values(t), ...Dialog.values(t), ...Mini.values(t) }),
+  extra: (t, h) => ({ ...Settings.values(h), ...Dialog.values(h), ...Mini.values(t) }),
   rec: recordPane,
   panel: (name) => { if (name === 'rec') S.record = null; panelChanged(name); },
   view: (v) => {

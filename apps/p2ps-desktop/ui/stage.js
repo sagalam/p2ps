@@ -59,6 +59,7 @@ function dress(t, pair) {
 // ───────────── 자리 ─────────────
 
 const TOP = 253, ROW = 62;   // 고를 PC 목록: 첫 줄의 y, 한 줄 높이. 늘 홀수 줄이 보인다
+const SPREAD = 112;          // PC가 적을 때 줄 사이가 벌어지는 한계
 const SMID = 121;            // 고른 PC의 y
 
 /** 창 크기에 맞춘 자리 (§4.11 가). 무대는 760~1000 × 580~700 안에서 늘고 줄고, 창이 더 크면 가운데에 그대로. */
@@ -122,6 +123,7 @@ const Stage = {
   devs: [], sel: null, q: '',
   at: 0, goal: 0,         // 목록이 밀린 정도(px)와 가려는 곳
   pct: 0, started: false, // 진행률, 진행 막대로 바뀌었는지
+  speeds: [], drawn: 0, wire: { over: false, pin: false, x: null }, // 속도 표본 [진행률, 바이트/초], 그래프에 그려진 진행률, 선 위의 마우스
   big: '', small: '', note: '',
   code: '··· ···',
   file: { name: '', sub: '' },
@@ -139,9 +141,10 @@ const Stage = {
   //   보내기: hot 창 강조 · f 아이콘 채움 · u 업로드→파일 · p 가운데→왼쪽 · s 고른 PC 있음 · m 보내는 중으로 · cc 카드 · cl/cr 양쪽 선 · cb 테두리 · sh/kick 발사
   //   받기:   ru 다운로드→이 PC · q 가운데→오른쪽 · i 보내는 PC가 나타남 · r 칸 앞까지 · b 칸 테두리 · o 코드 카드 · a 받는 PC까지 · g 받는 중으로 · kb/kr 발사
   //   설정과 창: gr 탭 줄의 밑줄 · pv 미리보기 · kl 로고 · md 창 · tr 튜토리얼 한 장의 움직임 · tp 장이 넘어감
+  //   보내는 중: gv 선이 속도 그래프가 됨 · tw 티켓 점선이 채워짐
   //   아이콘: fd 파일 고르기 창이 열려 폴더가 됨 · gt 톱니 · ct 시계 바늘
   //   같이:   sw 보내기↔받기 · j 자리 옮김 · st 설정·최근 전송 · pg 안의 화면 바뀜 · fo 첫 실행 안내
-  k: { sw: 0, j: 0, fo: 1, st: 0, pg: 1, hot: 0, f: 0, u: 0, p: 0, s: 0, m: 0, cc: 0, cl: 0, cb: 0, cr: 0, sh: 1, kick: 0, ru: 0, q: 0, i: 0, r: 0, b: 0, o: 0, a: 0, g: 0, kb: 0, kr: 0, gr: 0, pv: 1, kl: 0, md: 0, tr: 1, tp: 1, fd: 0, gt: 0, ct: 0 },
+  k: { sw: 0, j: 0, fo: 1, st: 0, pg: 1, hot: 0, f: 0, u: 0, p: 0, s: 0, m: 0, cc: 0, cl: 0, cb: 0, cr: 0, sh: 1, kick: 0, ru: 0, q: 0, i: 0, r: 0, b: 0, o: 0, a: 0, g: 0, kb: 0, kr: 0, gr: 0, pv: 1, kl: 0, md: 0, tr: 1, tp: 1, fd: 0, gt: 0, ct: 0, gv: 0, tw: 0 },
   from: { x: 0, y: 0, z: 104 },
 
   // ───────────── 움직임 ─────────────
@@ -156,13 +159,14 @@ const Stage = {
   bump(name, wait, ms = 560) { if (this.still()) return; this.jobs[name] = { damp: true, a: 0, b: 0, t: performance.now() + wait, ms }; this.run(); },
   put(values) { for (const [name, v] of Object.entries(values)) { this.k[name] = v; delete this.jobs[name]; } },
   /** 탭을 바꿀 때 하던 움직임을 멈춘다. 설정을 여닫는 움직임은 지우지 않는다 (지우면 반쯤 덮인 채 남는다, §4.11). */
-  calm() { for (const name of Object.keys(this.jobs)) if (!['st', 'pg', 'fo', 'gr', 'pv', 'kl', 'md', 'tr', 'tp', 'gt', 'ct'].includes(name)) delete this.jobs[name]; },
+  calm() { for (const name of Object.keys(this.jobs)) if (!['st', 'pg', 'fo', 'gr', 'pv', 'kl', 'md', 'tr', 'tp', 'gt', 'ct', 'gv', 'tw'].includes(name)) delete this.jobs[name]; },
   run() { if (this.raf) return; this.last = performance.now(); this.raf = requestAnimationFrame((t) => this.tick(t)); },
   tick(now) {
     this.raf = 0;
     const dt = clamp(now - this.last, 1, 50);
     this.last = now;
     let busy = false;
+    this.glow();
     for (const [name, j] of Object.entries(this.jobs)) {
       const x = clamp((now - j.t) / j.ms);
       if (now >= j.t) this.k[name] = j.damp ? damp(x) : lerp(j.a, j.b, j.ease(x));
@@ -183,6 +187,7 @@ const Stage = {
       const nt = d.t + (t - d.t) * quick;
       if (Math.abs(t - nt) < 0.01) d.t = t; else { d.t = nt; busy = true; }
     }
+    if (this.k.gv > 0) { const d = this.pct - this.drawn; if (Math.abs(d) < 0.05 || this.still()) this.drawn = this.pct; else { this.drawn += d * (1 - Math.exp(-dt / 170)); busy = true; } } else this.drawn = this.pct;
     if (this.k.fd && this.k.u >= 1 && !this.jobs.u) this.put({ fd: 0 });
     if (this.k.p === 0 && this.leave) { this.leave = false; this.clearPick(); }
     if (this.dropSel && this.k.m === 0) { this.dropSel = false; this.unpick(); this.to('s', 0, 220); }
@@ -191,6 +196,20 @@ const Stage = {
     if (this.ending && this.ready()) { const fn = this.ending; this.ending = null; fn(); busy = true; }
     this.paint();
     if (busy || Object.keys(this.jobs).length) this.run();
+  },
+  /** 저절로 켜지고 꺼지는 두 움직임: 티켓을 기다리는 점선(PC를 고르면 꺼짐), 선 위에 마우스를 올린 동안의 그래프. */
+  glow() {
+    const go = (name, on, up, down, ease) => { if (this[`_${name}`] === on) return; this[`_${name}`] = on; this.to(name, on, on ? up : down, 0, ease); };
+    if (!this.graphable()) this.wire = { over: false, pin: false, x: null };
+    go('tw', this.waitShown() ? 1 : 0, 850, 260, linear);
+    go('gv', this.wire.over || this.wire.pin ? 1 : 0, 320, 260, inOut);
+  },
+  /** 티켓을 받은 PC를 기다리는 중이라고 보일지. 목록에서 PC를 고르면 그쪽으로 보낼 것이라 끈다 (티켓은 그대로 쓸 수 있다). */
+  waitShown() { return this.waiting && !this.sel; },
+  /** 선을 그래프로 바꿀 수 있는 화면: 주고받는 중과 완료. */
+  graphable() {
+    if (!this.started || Mini.on) return false;
+    return this.recvSide() ? ['rmoving', 'rdone'].includes(this.view) && this.k.g >= 1 : ['moving', 'done'].includes(this.view) && this.k.m >= 1 && this.k.cc <= 0.01;
   },
   /** 전송이 그림보다 먼저 끝나면, 선이 다 이어진 다음에 완료를 보인다. */
   ready() { return this.recvSide() ? this.k.g >= 1 : this.k.m >= 1 && this.k.cc <= 0.01 && !this.jobs.cc; },
@@ -227,8 +246,11 @@ const Stage = {
   max() { return Math.max(0, (this.shown().length - this.L.vis) * ROW); },
   target(d, shown) {
     if (d === this.sel) return SMID;
-    const row = shown.indexOf(d);
-    return row < 0 ? null : TOP + ROW / 2 + row * ROW - this.at;
+    const row = shown.indexOf(d), n = shown.length, room = this.L.vis * ROW;
+    if (row < 0) return null;
+    // 다 보이는 만큼만 있으면 목록 자리에 고르게 퍼진다. 찾는 중에는 찾기 칸 바로 아래부터 촘촘히.
+    if (n < this.L.vis && !this.q.trim()) { const gap = Math.min(room / n, SPREAD); return TOP + room / 2 + (row - (n - 1) / 2) * gap; }
+    return TOP + ROW / 2 + row * ROW - this.at;
   },
   /** 멈출 때는 늘 한 대씩 맞춤. */
   snap(x) { return clamp(Math.round(x / ROW) * ROW, 0, this.max()); },
@@ -515,8 +537,10 @@ const Stage = {
   },
   /** 진행률. 파일 확인이 끝나기 전에는 100%를 보이지 않는다. */
   progress(p) {
+    if (!this.started) this.speeds = [];
     this.started = true;
     this.pct = p.pct;
+    if (p.speed > 0 && !p.finishing) { const last = this.speeds[this.speeds.length - 1]; if (last && last[0] >= p.pct) last[1] = p.speed; else this.speeds.push([p.pct, p.speed]); }
     this.big = `${Math.floor(Math.min(p.finishing ? 100 : 99, p.pct))}%`;
     this.small = p.text;
     this.note = p.note;
@@ -623,16 +647,19 @@ const Stage = {
 
   // ───────────── 그리기 ─────────────
 
-  theme() {
-    const base = this.dark ? THEMES.dark : THEMES.light;
-    if (this.look.colors !== 'device') return dress(base, PAIRS[this.look.colors]);
+  /** 무대의 색. `home`이면 설정 · 최근 전송 · 대화 상자의 색: 보내기 · 받기 어느 쪽에서 열어도, 상대가 누구든 같다. */
+  theme(home) {
+    const base = this.dark ? THEMES.dark : THEMES.light, me = this.look.colors === 'device' ? this.me.color : '', sw = home ? 0 : this.k.sw;
+    // 이 PC의 색을 정했으면 탭의 밑줄과 스위치는 늘 그 색이다. 두 색을 섞으면 탭을 바꾸는 동안 다른 색이 스친다.
+    const own = (t) => { const m = me ? dress(base, [me, me]) : null; return { ...t, tab: m ? m.blue : mix(t.blue, t.teal, sw), minebtn: m ? m.btn : home ? t.btn : t.rbtn }; };
+    if (this.look.colors !== 'device') return own(dress(base, PAIRS[this.look.colors]));
     // 기기 색: 왼쪽(보내는 쪽)과 오른쪽(받는 쪽)이 각자 고른 색. 색을 모르는 쪽은 그 자리의 기본 색.
-    const me = this.me.color, sel = this.sel;
-    let peer = (this.recvSide() ? this.peerColor : sel && sel.color) || '';
+    const sel = this.sel;
+    let peer = home ? '' : (this.recvSide() ? this.peerColor : sel && sel.color) || '';
     if (me && peer && !apart(me, peer)) peer = ''; // 두 PC가 비슷한 색이면 상대는 기본 색으로 (선이 한 가지 색이 되지 않게)
-    if (!me && !peer) return base;
-    const free = (mine, other) => (me && !apart(me, mine) ? other : mine), sw = this.k.sw;
-    return dress(base, [hexmix(me || base.blue, peer || free(base.blue, base.teal), sw), hexmix(peer || free(base.teal, base.blue), me || base.teal, sw)]);
+    if (!me && !peer) return own(base);
+    const free = (mine, other) => (me && !apart(me, mine) ? other : mine);
+    return own(dress(base, [hexmix(me || base.blue, peer || free(base.blue, base.teal), sw), hexmix(peer || free(base.teal, base.blue), me || base.teal, sw)]));
   },
   start() {
     this.update = View.mount('t-app', document.body);
@@ -648,10 +675,10 @@ const Stage = {
     this.paint();
   },
   paint() {
-    const t = this.theme(), key = JSON.stringify(t);
+    const t = this.theme(), h = this.theme(true), key = JSON.stringify([t, h]);
     document.documentElement.toggleAttribute('data-still', this.still());
-    if (key !== this.themeKey) { this.themeKey = key; for (const [n, v] of Object.entries(t)) document.documentElement.style.setProperty(`--${n}`, v); document.documentElement.style.colorScheme = this.dark ? 'dark' : 'light'; }
-    this.update({ ...this.values(t), ...this.on.extra(t) });
+    if (key !== this.themeKey) { this.themeKey = key; for (const [n, v] of Object.entries(t)) document.documentElement.style.setProperty(`--${n}`, v); for (const n of ['blue', 'teal', 'hot', 'rhot', 'btn', 'btnfg', 'rbtn', 'rbtnfg']) document.documentElement.style.setProperty(`--h-${n}`, h[n]); document.documentElement.style.colorScheme = this.dark ? 'dark' : 'light'; }
+    this.update({ ...this.values(t), ...this.on.extra(t, h) });
   },
 
   devices(t, curve, cx) {
@@ -660,6 +687,7 @@ const Stage = {
     // 위아래에 더 있을 때만 끝의 한 대를 희미하게
     const upF = clamp(this.at / ROW), dnF = clamp((max - this.at) / ROW), hi = L.bottom;
     const ink = (x, F) => `rgba(0, 0, 0, ${r2(lerp(1, x, F))}) `;
+    const gf = this.graph();
     return this.devs.map((d) => {
       const on = d === sel, lost = d.y === null, y0 = lost ? 0 : d.y, q = d.t;
       const near = on ? clamp(1 - Math.abs(y0 - SMID) / 30) : 1;
@@ -679,7 +707,7 @@ const Stage = {
       const own = this.look.colors === 'device' && d.color ? onBg(d.color, t.bg) : '';
       return {
         id: d.id, name: d.name, code: d.code, sub: d.gone ? '지금은 안 보여요' : d.sub, icon: d.icon, on, label: `${d.name} @${d.code}, ${d.sub}`,
-        d: curve(nx, y), dKick: curve(nx + push, y), dash: `${r2(len)} 200`, go: on && this.started ? 'stroke-dasharray 0.5s linear' : 'none',
+        d: curve(nx, y), dKick: on && gf.open ? gf.d : curve(nx + push, y), dash: `${on && gf.open ? 100 : r2(len)} 200`, go: on && this.started && !gf.open ? 'stroke-dasharray 0.5s linear' : 'none',
         o0: on && !sbad ? r2(m * gone) : 0, o1: lost || shoot || len < 0.5 ? 0 : r2(lineO * (1 - q)), o2: lost || len < 0.5 || (sbad && on) ? 0 : r2(lineO * q), w2: r2(lerp(2, lerp(3, 4, m), q) + flash),
         x: r2(nx), y: r2(top0), h: r2(h), w: on ? (m > 0 ? 88 : near < 0.9 ? L.lw + 2 : L.lw - L.sb - 16) : L.lw + 2, mask, z: on ? 5 : q > 0.02 ? 3 : 2, bg: on && m === 0 && near < 0.9 && y > 150 && y < TOP + 24 ? t.bg : 'transparent',
         o: r2(show), v: show < 0.04 ? 'hidden' : 'visible', textO: on ? r2(away) : 1, kick: r2(push), size: r2(size), icon2: r2(size * (on ? lerp(0.46, 0.43, m) : 0.46)),
@@ -690,6 +718,29 @@ const Stage = {
     });
   },
   sendBad() { const v = this.leave ? this.was : this.view; return v === 'fail' || v === 'declined'; },
+
+  /** 속도 그래프. 가로 = 진행률(원래 선과 같은 자리), 세로 = 속도(0부터). `gv`가 0이면 원래의 일직선과 똑같다. */
+  graph() {
+    const { L, k } = this, x0 = L.a + 44, x1 = L.b - 44, y0 = L.mid, gv = k.gv, all = this.speeds, now = this.drawn, X = (p) => lerp(x0, x1, p / 100);
+    const none = { on: this.graphable(), open: gv > 0, wx: x0, wy: r2(y0 - 16 - 78 * gv), ww: x1 - x0, wh: r2(32 + 78 * gv), up: r2(-70 * gv), pin: this.wire.pin, dot: false, tip: false };
+    if (gv <= 0 || !all.length) return { ...none, open: false };
+    // 표본이 많으면 진행률로 60칸에 나눠 칸마다 평균
+    const pts = [];
+    for (const [p, v] of all) { const c = Math.floor(p * 0.6), q = pts[pts.length - 1]; if (q && q.c === c) { q.n += 1; q.p += (p - q.p) / q.n; q.v += (v - q.v) / q.n; } else pts.push({ c, p, v, n: 1 }); }
+    const max = Math.max(...pts.map((q) => q.v)), Y = (v) => y0 - 64 * (v / max) * gv, at = (p) => { const i = pts.findIndex((q) => q.p >= p); if (i < 0) return pts[pts.length - 1].v; if (!i) return pts[0].v; const [a, b] = [pts[i - 1], pts[i]]; return lerp(a.v, b.v, (p - a.p) / (b.p - a.p || 1)); };
+    const done = this.pct >= 100 && now > 99.5, seen = pts.filter((q) => q.p > 1.5 && q.p < now - 0.8), xy = [[x0, y0], [X(Math.min(1.5, now)), Y(at(1.5))], ...seen.map((q) => [X(q.p), Y(q.v)]), ...(done ? [[X(98.5), Y(at(98.5))], [x1, y0]] : [[X(now), Y(at(now))]])];
+    // 점 사이의 가운데를 지나는 부드러운 선
+    let d = `M${r2(xy[0][0])} ${r2(xy[0][1])}`;
+    for (let i = 1; i < xy.length - 1; i++) d += `Q${r2(xy[i][0])} ${r2(xy[i][1])} ${r2((xy[i][0] + xy[i + 1][0]) / 2)} ${r2((xy[i][1] + xy[i + 1][1]) / 2)}`;
+    const end = xy[xy.length - 1];
+    d += `L${r2(end[0])} ${r2(end[1])}`;
+    const px = this.wire.over && this.wire.x !== null ? clamp((this.wire.x - x0) / (x1 - x0)) * 100 : null, tip = px !== null && px <= now && gv > 0.9, v = tip ? at(px) : 0;
+    const top = r2(y0 - 64 * gv);
+    return { ...none, d, area: `${d}L${r2(end[0])} ${y0}L${x0} ${y0}Z`, ao: r2(0.2 * gv), top: `M${x0} ${top}H${x1}`, go: r2(gv), max: `최고 ${fmtMBps(max / 1e6)}`, maxX: r2(L.cw - x1), maxY: r2(top - 21), maxO: r2(tip && px > 70 ? 0 : clamp(gv * 2 - 1)),
+      dot: !done, dx: r2(end[0]), dy: r2(end[1]), tip, tx: r2(X(px || 0)), ty: r2(Y(v)), ly: r2(Y(v) - 27), hair: `M${r2(X(px || 0))} ${r2(Y(v))}V${y0}`, text: fmtMBps(v / 1e6) };
+  },
+  wireMove(e) { const r = e.currentTarget.getBoundingClientRect(); Object.assign(this.wire, { over: e.pointerType !== 'touch', x: this.L.a + 44 + e.clientX - r.left }); this.run(); },
+  wireOut() { Object.assign(this.wire, { over: false, x: null }); this.run(); },
 
   values(t) {
     const { L, k } = this, MID = L.mid, v = this.view, sv = this.leave ? this.was : v, recvSide = this.recvSide();
@@ -741,22 +792,24 @@ const Stage = {
       log: !!B.log, folder: !!B.folder, again: !recvSide,
     };
     const busy = SENDING.includes(v) || v === 'offer' || v === 'await' || GOT.includes(v), on = this.on, bar = this.bar, barO = clamp(1 - st * 2) * (busy ? 0 : 1);
-    const rows = this.on.rec ? this.on.rec() : null;
+    const rows = this.on.rec ? this.on.rec() : null, gf = this.graph();
+    if (gf.open) Object.assign(recv.go, { d: gf.d, dash: '100 200', move: 'none' });
     return {
+      gf, wireMove: (e) => this.wireMove(e), wireOut: () => this.wireOut(), wireTap: () => { this.wire.pin = !this.wire.pin; this.run(); }, bigY: r2(L.big + gf.up),
       L, t, on, wait: animate ? 'block' : 'none', me: this.me,
       // 위 줄
-      tabs: !busy || st > 0.02, noTabs: busy && st <= 0.02, sendOn: !recvSide, recvOn: recvSide, tabX: r2(lerp(0, 104, sw)), tabC: mix(t.blue, t.teal, sw), tabO: r2(1 - st), sendFg: mix(t.text, t.muted, sw * (1 - st)), recvFg: mix(t.text, t.muted, (1 - sw) * (1 - st)),
+      tabs: !busy || st > 0.02, noTabs: busy && st <= 0.02, sendOn: !recvSide, recvOn: recvSide, tabX: r2(lerp(0, 104, sw)), tabC: t.tab, tabO: r2(1 - st), sendFg: mix(t.text, t.muted, sw * (1 - st)), recvFg: mix(t.text, t.muted, (1 - sw) * (1 - st)),
       goSend: () => this.tab(false), goRecv: () => this.tab(true), goHome: () => on.home(), stuck: this.stuck(), topDim: this.stuck() ? 0.4 : 1,
       recOn: this.panel && this.sheet === 'rec', setOn: this.panel && this.sheet === 'set', recFg: mix(t.muted, t.text, side1 ? k.st : 0), setFg: mix(t.muted, t.text, st), gearTurn: r2(k.gt * 90), clockTurn: r2(k.ct * 360), openRec: () => this.sheetTo('rec'), openSet: () => this.sheetTo('set'), goMini: () => Mini.set(true), barBig: !Mini.on && !!bar && barO > 0.02 && (!bar.recv || (recvSide && sw > 0.5)), peerIcon: recvSide ? this.peerIcon : sel ? sel.icon : DESKTOP,
       bar: bar && barO > 0.02 && (!bar.recv || (recvSide && sw > 0.5)) ? { ...bar, o: r2(barO * (bar.recv ? clamp(sw * 2 - 1) : 1)), fg: t[bar.tone], icon: bar.done ? 'M8.8 12l2.3 2.3 4.2-4.6' : 'M12 8v4.5M12 15.5v.01' } : null,
       // 보내기
       vStage: !recvSide && p > 0, vSendSide: !recvSide, cursor: v === 'pick' ? (this.drag && this.drag.on ? 'grabbing' : 'grab') : 'default', wheel: (e) => this.wheel(e), down: (e) => this.down(e), move: (e) => this.move(e), up: () => this.up(),
-      gx1: r2(sx), gx2: r2(lerp(L.lx, L.b - 44, m)), slot: { d: curve(L.lx, SMID), o: shoot || none ? 0 : r2(0.55 * grow * grow * (1 - s) * away * gone) }, ticketLine: { d: curve(L.lx, L.ticket + 49), c: this.waiting ? t.blue : t.inline, o: shoot ? 0 : r2((this.waiting ? 1 : 0.4) * ui) }, noLine: { d: curve(L.lx, MID), o: none ? r2(0.55 * grow * away * gone) : 0 },
+      gx1: r2(sx), gx2: r2(lerp(L.lx, L.b - 44, m)), slot: { d: curve(L.lx, SMID), o: shoot || none ? 0 : r2(0.55 * grow * grow * (1 - s) * away * gone) }, ticketLine: { d: curve(L.lx, L.ticket + 49), o: shoot ? 0 : r2(0.4 * ui), on: k.tw > 0 && !shoot, o2: r2(ui * clamp(k.tw * 8)), dash: `${r2(k.tw * 100)} 200` }, noLine: { d: curve(L.lx, MID), o: none ? r2(0.55 * grow * away * gone) : 0 },
       devices: this.devices(t, curve, cx), vPick: p > 0.4 && m < 0.5, vList: !none, vNone: none, ui: r2(ui), emptyO: r2(ui * (1 - s)), chosenO: r2(ui * s), vChosen: s > 0.02 && !!sel,
       q: this.q, search: (e) => { this.q = e.target.value; this.at = this.goal = 0; this.run(); }, searchKey: (e) => { if (e.key === 'Enter' && !e.isComposing) { const x = this.shown()[0]; if (x) this.toggle(x); } if (e.key === 'Escape' && this.q) { e.stopPropagation(); this.q = ''; this.run(); } },
       vNoHit: count === 0 && !none, noHit: this.q.trim() ? '찾는 PC가 없어요' : '모두 골랐어요', listUp: more(-1), listDown: more(1), thumb: { y: r2(TOP + (total ? this.at / total : 0) * room), h: r2(Math.min(1, total ? room / total : 1) * room), o: total > room && !none ? r2(ui * 0.7) : 0 },
       help: this.help, helpIcon: this.help ? 'M6 15l6-6 6 6' : 'M6 9l6 6 6-6', toggleHelp: () => { this.help = !this.help; this.run(); },
-      tk: { waiting: this.waiting, text: this.waiting ? `${this.refused ? '거절했어요 · ' : ''}받는 PC를 기다리는 중` : none ? '티켓으로 보내기' : '혹은 티켓으로 보내기', fg: this.waiting ? t.text : t.muted, bd: this.waiting ? t.blue : t.edge, ticket: this.ticketText || '티켓 만드는 중', off: !this.ticketText, copy: this.copied ? '복사했어요' : '티켓 복사' },
+      tk: { waiting: this.waitShown(), text: this.waitShown() ? `${this.refused ? '거절했어요 · ' : ''}받는 PC를 기다리는 중` : none ? '티켓으로 보내기' : '혹은 티켓으로 보내기', fg: this.waitShown() ? t.text : t.muted, bd: mix(t.edge, t.blue, shoot ? (this.waitShown() ? 1 : 0) : clamp(k.tw * 5 - 4)), ticket: this.ticketText || '티켓 만드는 중', off: !this.ticketText, copy: this.copied ? '복사했어요' : '티켓 복사' },
       fx: r2(cx - size / 2), fy: r2(cy - size / 2), fs: r2(size), fl: r2(cx - 95), flt: r2(cy + size / 2 + 10), fring: mix(t.inline, t.blue, f), ffg: mix(t.text, t.blue, f), fill: r2(f), ficon: r2(1 - clamp(mi * 2)), picon: r2(clamp(mi * 2 - 1)), meIcon: iconOf(this.me.kind), file: this.file,
       fileLabel: v === 'send' || v === 'drag' ? '파일 고르기' : v === 'pick' ? '다른 파일 고르기' : `${this.me.name}, 이 PC`, fileO: r2(clamp((p - 0.55) / 0.45) * (1 - clamp(m * 2.5)) * gone), moveO: r2(clamp((m - 0.55) / 0.45) * gone), ...upGlyph(u, sw, k.fd),
       vTxtS: sw < 0.5 && p < 0.3, vTxtR: sw > 0.5, txtSy: r2(-18 * clamp(sw * 2.1)), txtRy: r2(-18 * (1 - clamp(sw * 2.1 - 1.1))), sendO: r2((1 - clamp(sw * 2.1)) * (1 - clamp(u * 5)) * (1 - clamp(hot * 2)) * clamp(1 - p * 5)), dragO: r2((1 - clamp(u * 5)) * clamp(hot * 2 - 1) * clamp(1 - p * 5)), dragBg: mix(t.bg, t.hot, 0.45), hot: r2(hot), vHot: hot > 0.01 && !recvSide, drop: this.drop, vDrop: !!this.drop && v !== 'drag',
@@ -765,7 +818,7 @@ const Stage = {
       // 받기
       recvSide, r: recv, ...downGlyph(ru, sw, this.me.kind), ticket: this.ticket, typeTicket: (e) => this.setTicket(e.target.value), ticketKey: (e) => { if (e.key === 'Enter' && !e.isComposing) on.receive(); }, tapRecv: () => { if (this.view === 'recv') on.openRecv(); else if (this.view === 'ticket') on.leave('recv'); },
       from: { name: this.peerName || '보내는 PC', sub: !this.peerName ? '' : GOT.includes(rv) ? '보내는 PC' : this.peerSub, icon: this.peerIcon }, offer: { ...offer, blocked: !!offer.block, allowO: offer.block ? 0.4 : 1, ask: !offer.auto && !offer.wait, line: offer.block || offer.place || (offer.renamed ? '일부 파일은 이름을 바꿔 저장해요' : ''), fg: offer.block ? t.red : t.muted, icon: offer.block ? 'M12 4a8 8 0 1 0 0 16a8 8 0 1 0 0-16zM12 8v5M12 16v.01' : 'M4 6h5l2 2.5h9V19H4z' },
-      gotBig: recv.done ? '다 받았어요' : this.big, gotEnd: recv.done ? '처음으로' : '그만두기', gotCls: recv.done ? 'b recv' : 'b line', gotGo: () => (this.view === 'rdone' ? on.leave('recv') : on.stop()), vis: this.vis, visBg: this.vis.on ? t.rbtn : t.inline,
+      gotBig: recv.done ? '다 받았어요' : this.big, gotEnd: recv.done ? '처음으로' : '그만두기', gotCls: recv.done ? 'b recv' : 'b line', gotGo: () => (this.view === 'rdone' ? on.leave('recv') : on.stop()), vis: this.vis, visBg: this.vis.on ? t.minebtn : t.inline,
       // 덮는 것
       vRec: side1 && k.st > 0.004, recO: r2(k.st), recX: r2(396 * (1 - k.st)), recShut: () => this.shut(), scrim: this.dark ? 'rgba(6, 7, 10, 0.5)' : 'rgba(24, 28, 38, 0.22)', pgO: r2(pg), pgY: r2(8 * (1 - pg)), rc: rows, vFirst: fo > 0.01, firstO: r2(fo),
     };

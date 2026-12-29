@@ -112,12 +112,12 @@ const Mini = {
     const devs = Stage.devs.filter((d) => !d.temp), info = Stage.bar, hint = !ticket ? '' : Stage.ticketErr || (Stage.linking ? Stage.slow : Stage.auto ? '복사해 둔 티켓을 넣었어요' : '');
     return { wide: false, mini: {
       grab: (e) => this.down(e), drag: (e) => this.move(e),
-      stuck: Stage.stuck(), dim: Stage.stuck() ? 0.45 : 1, tabX: recv ? 59 : 0, tabW: recv ? 46 : 59, tabC: recv ? t.teal : t.blue, sendFg: recv ? t.muted : t.text, recvFg: recv ? t.text : t.muted,
-      pin: this.pin, pinIcon: this.pin ? PIN.on : PIN.off, pinText: this.pin ? '맨 위 고정 풀기' : '맨 위에 고정', pinFg: this.pin ? t.blue : t.muted, flip: () => this.flipPin(), grow: () => this.set(false), close: () => invoke('close_window'),
+      stuck: Stage.stuck(), dim: Stage.stuck() ? 0.45 : 1, tabX: recv ? 59 : 0, tabW: recv ? 46 : 59, tabC: t.tab, sendFg: recv ? t.muted : t.text, recvFg: recv ? t.text : t.muted,
+      pin: this.pin, pinIcon: this.pin ? PIN.on : PIN.off, pinText: this.pin ? '맨 위 고정 풀기' : '맨 위에 고정', pinFg: this.pin ? t.tab : t.muted, flip: () => this.flipPin(), grow: () => this.set(false), close: () => invoke('close_window'),
       bar: info && ((home && !info.recv) || v === 'recv') ? { text: info.text, btn: info.btn, go: info.go, fg: t[info.tone], close: info.close } : null,
       vSend: !recv, vRecv: recv, s: spot(home ? SPOT.sendHome : v === 'pick' ? SPOT.pick : a), r: spot(v === 'recv' ? SPOT.recvHome : b),
       home, drag2: v === 'drag', title: v === 'drag' ? '여기에 놓으세요' : '파일 고르기', sub: v === 'drag' ? Stage.drop : '이 창에 끌어다 놓아도 돼요', recvHome: v === 'recv', ticket,
-      pick: v === 'pick', none: !devs.length, tk: Stage.waiting ? `${Stage.refused ? '거절했어요 · ' : ''}받는 PC를 기다리는 중` : devs.length ? '혹은 티켓으로 보내기' : '티켓으로 보내기', tkFg: Stage.waiting ? t.text : t.muted, tkBd: Stage.waiting ? t.blue : t.edge,
+      pick: v === 'pick', none: !devs.length, tk: Stage.waitShown() ? `${Stage.refused ? '거절했어요 · ' : ''}받는 PC를 기다리는 중` : devs.length ? '혹은 티켓으로 보내기' : '티켓으로 보내기', tkFg: Stage.waitShown() ? t.text : t.muted, tkBd: Stage.waitShown() ? t.blue : t.edge,
       devs: devs.map((d) => { const is = d === sel, c = is ? t.teal : Stage.look.colors === 'device' && d.color ? onBg(d.color, t.bg) : t.inline; return { id: d.id, name: d.name, code: d.code, sub: d.gone ? '지금은 안 보여요' : d.sub, icon: d.icon, on: is, ring: c, fg: is ? t.teal : t.text, bg: is ? t.rhot : 'transparent', label: `${d.name} @${d.code}, ${d.sub}`, go: (e) => this.pick(d, e) }; }),
       nodes: code || far || ticket, top: recv ? peer : mine, bottom: recv ? mine : peer, ay: a[1], by: b[1], peerY: (recv ? a : b)[1], peerC: recv ? t.blue : t.teal, peerBg: recv ? t.hot : done ? t.rhot : t.bg, peerO: peer.on ? 1 : 0, topO: recv && !peer.on ? 0 : 1, check: done && Stage.look.check, part: v === 'rpart', checkY: b[1] + 38,
       code: !!say, codeId: recv ? 'recv-code' : 'send-code', say, lines, link: code || ticket, far, bar2: bar, half: ticket ? k.b > 0 : true,

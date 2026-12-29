@@ -58,7 +58,7 @@ const Dialog = {
   /** 파일이 바로 들어오면 하던 창을 치운다. 답을 기다리는 신뢰 신청은 남긴다. */
   clear() { this.under = []; if (this.now && this.now.kind !== 'asked') this.close(); },
   is(kind) { return !!this.now && !this.closing && this.now.kind === kind; },
-  esc() { const v = this.make(Stage.theme()); if (v) (v.esc || (() => this.close()))(); },
+  esc() { const v = this.make(Stage.theme(true)); if (v) (v.esc || (() => this.close()))(); },
   tab(e) {
     const all = [...View.refs.dialog.querySelectorAll('button:not([tabindex="-1"]), input')];
     if (!all.length) return;
@@ -164,7 +164,7 @@ const Dialog = {
         const pick = m.list.find((c) => c.id === m.pick), go = () => { if (pick) this.request(pick, m.ticket); };
         return {
           title: '기기 추가', input: { value: m.value, type: (e) => this.find(e.target.value), key: (e) => { if (e.key === 'Enter' && !e.isComposing) go(); } }, note: m.note,
-          cands: m.list.map((c) => { const on = c.id === m.pick; return { id: c.id, name: nameOf(c.name), code: c.id.slice(0, 6), from: c.from, icon: iconOf(faceOf(c.id).kind), on, ring: on ? t.teal : t.inline, go: () => { m.pick = c.id; Stage.run(); } }; }),
+          cands: m.list.map((c) => { const on = c.id === m.pick; return { id: c.id, name: nameOf(c.name), code: c.id.slice(0, 6), from: c.from, icon: iconOf(faceOf(c.id).kind), on, ring: on ? t.blue : t.inline, go: () => { m.pick = c.id; Stage.run(); } }; }),
           buttons: [no(), b('신청', go, 'send', { off: !pick, id: 'ta-send' })],
         };
       }

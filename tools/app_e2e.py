@@ -1126,6 +1126,74 @@ def t_mini(e):
     e.refresh()
 
 
+def t_look(e):
+    """색 통일, PC가 적을 때 퍼짐, 티켓을 기다리는 표시, 선 위의 속도 그래프 (v0.7.2)"""
+    if e.old_b:
+        return "이번 버전만"
+    a, ua, b, ub = e.a, e.ua, e.b, e.ub
+    base = a.invoke("app_info")["prefs"]
+    a.js("return Settings.face({ color: '#cf6f78' })")
+    wait_for("기기 색", lambda: a.state()["prefs"]["look"]["colors"] == "device" and a.state()["prefs"]["me"]["color"] == "#cf6f78")
+    try:
+        # 탭을 바꾸는 동안에도 밑줄은 내 색 하나뿐. 설정의 색은 어느 탭에서 열어도 같다
+        a.js("window.__c = []; const f = () => { const q = document.querySelector('.tabline'); if (q) { const c = getComputedStyle(q).backgroundColor; if (!__c.includes(c)) __c.push(c); } if (!window.__stop) requestAnimationFrame(f); }; f()")
+        seen = []
+        for tab in ("recv", "send", "recv"):
+            ua.click(f"#tab-{tab}")
+            wait_for(tab, lambda: ua.view() == tab and a.js("return !Stage.jobs.sw"))
+            ua.settings("look")
+            seen.append(a.js("const c = (s) => getComputedStyle(document.querySelector(s)).backgroundColor; return [c('.subbar nav > span'), c('.side button[aria-pressed=true] > span'), c('#settings .sw[aria-checked=true]')]"))
+            a.js("Stage.shut()")
+        line = a.js("window.__stop = true; return __c")
+        expect(len(line) == 1, f"밑줄 색이 바뀜: {line}")
+        expect(seen[0] == seen[1] == seen[2] and seen[0][0] == seen[0][1] == line[0], f"설정의 색이 다름: {seen} / {line}")
+    finally:
+        a.invoke("set_prefs", prefs=base)
+        a.js("S.prefs = arguments[0]; Stage.look = { ...S.prefs.look }; meChanged()", base)
+    # 보이는 PC가 하나면 목록 자리의 가운데
+    e.see_each_other()
+    ua.drop(e.files[3])
+    wait_for("한 대", lambda: a.js("return Stage.shown().length") == 1)
+    wait_for("가운데", lambda: abs(a.js("return Stage.devs[0].y - (TOP + Stage.L.vis * ROW / 2)")) < 1, 5)
+    # 티켓을 복사하면 점선이 차고, PC를 고르면 꺼지고, 내리면 다시 켜진다
+    ua.ticket()
+    # 스크립트로 누르면 WebKit이 클립보드를 막는다 → 복사는 된 것으로
+    a.js("navigator.clipboard.writeText = async (x) => { window.__clip = x; }")
+    ua.click("#ticket-copy")
+    wait_for("점선이 참", lambda: a.js("return Stage.k.tw") == 1 and ua.visible("#ticket-wait") and "기다리는 중" in ua.text(".tk-text"), 5)
+    dev = f".dev[data-id='{e.idb}']"
+    ua.click(dev)
+    wait_for("고르면 꺼짐", lambda: a.js("return Stage.k.tw") == 0 and not ua.visible("#ticket-wait") and "기다리는 중" not in ua.text(".tk-text") and not ua.visible(".live"), 5)
+    ua.click(dev)
+    wait_for("내리면 다시", lambda: a.js("return Stage.k.tw") == 1 and "기다리는 중" in ua.text(".tk-text"), 5)
+    # 전송 중 그래프: 마우스를 올리면 열리고, 떠나면 닫히고, 누르면 남는다. 양쪽 다
+    p = a.invoke("app_info")["prefs"]
+    a.invoke("set_prefs", prefs={**p, "xfer": {**p["xfer"], "limitMbps": 50}})
+    point = "const w = document.querySelector('#wire'), r = w.getBoundingClientRect(); w.dispatchEvent(new PointerEvent(arguments[0], { bubbles: true, clientX: r.left + r.width * arguments[1], clientY: r.top + r.height - 10, pointerType: 'mouse' }))"
+    try:
+        ua.push(e.idb)
+        ub.wait_offer()
+        ub.answer_offer(True)
+        for x, u in ((a, ua), (b, ub)):
+            wait_for("그래프를 열 수 있음", lambda: u.visible("#wire") and x.js("return Stage.speeds.length > 2 && Stage.pct > 15"))
+            flat = u.text("#graph-max")
+            x.js(point, "pointermove", 0.08)
+            wait_for("그래프", lambda: x.js("return Stage.k.gv") == 1 and "최고" in u.text("#graph-max") and "MB/s" in u.text("#graph-tip"), 5)
+            x.js(point, "pointerleave", 0.08)
+            wait_for("닫힘", lambda: x.js("return Stage.k.gv") == 0 and not u.visible("#graph-max"), 5)
+            expect(not flat, "올리기 전부터 그래프")
+        ua.click("#wire")
+        ua.wait_screen("done")
+        ub.wait_screen("done")
+        expect(a.js("return Stage.k.gv") == 1 and ua.visible("#graph-max"), "눌러 둔 그래프가 완료 화면에서 사라짐")
+        a.shot("look-graph")
+        e.check_received(b, e.files[3:4])
+        ua.click("#send-end")
+        wait_for("첫 화면", lambda: ua.view() == "send" and a.js("return !Stage.wire.pin && Stage.k.gv === 0"))
+    finally:
+        a.invoke("set_prefs", prefs=base)
+
+
 def t_notify(e):
     """알림: 종류별 시험, 2초에 한 번, 언제 넘겼는지 로그에"""
     if e.old_b:
